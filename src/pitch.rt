@@ -97,6 +97,14 @@ fn target(base: u32, cents: i16) -> u64 {
     (factor * base as u64 * CLOCK + FACTOR / 2) / FACTOR
 }
 
+// Reuse the same bounded fixed-point semitone table as recorded bends.
+pub(crate) fn rate_shift(base:u32,semitones:i16)->Result<u32,&'static str>{
+    if !(-12..=12).contains(&semitones) {return Err("granular pitch needs a source root within one octave");}
+    let value=((target(base,semitones*100)+CLOCK/2)/CLOCK) as u32;
+    if !(8000..=96000).contains(&value){return Err("granular root pitch outside sample playback rate; use a closer source");}
+    Ok(value)
+}
+
 fn rate_at(a: u64, b: u64, elapsed: usize, span: usize) -> u64 {
     if b >= a { a + ((b - a) * elapsed as u64 + span as u64 / 2) / span as u64 }
     else { a - ((a - b) * elapsed as u64 + span as u64 / 2) / span as u64 }

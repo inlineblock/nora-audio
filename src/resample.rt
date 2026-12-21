@@ -306,30 +306,48 @@ fn layer_with_clock(
     check: &impl Fn() -> Result<(), &'static str>,
     mut position: impl FnMut(usize) -> (i64, i64, i64), mut observe: impl FnMut((i64, i64)),
 ) -> Result<(), &'static str> {
-    let frames = count as i64;
     audio::layer_window_from(mix, out_frames, cursor, take, placement, check, |at| {
-        let (base, remainder, divisor) = position(at);
-        let phase = (remainder * filter.phases + divisor / 2) / divisor;
-        let weights = &filter.windows[phase as usize];
-        let mut next = base - filter.radius;
-        let mut left = 0;
-        let mut right = 0;
-        for weight in weights {
-            let clamped = if next < 0 { 0 } else if next >= frames { frames - 1 } else { next };
-            let index = (first + clamped as usize) * channels;
-            left += sample(index) * *weight;
-            if channels == 2 { right += sample(index + 1) * *weight; }
-            next += 1;
-        }
-        // Wide path bound: 8× input headroom × 8× FIR L1 × 2^35 × 2^20.
-        if wide {
-            left = audio::rounded_ratio(left, Q);
-            right = audio::rounded_ratio(right, Q);
-        }
-        let frame = (left, if channels == 1 { left } else { right });
+        let phase=position(at);
+        let frame=filtered_frame(filter,first,count,channels,phase,&sample,wide);
         observe(frame);
         frame
     })
+}
+
+// One tap/phase calculation shared by existing playback and grain windows.
+fn filtered_frame(filter:&Filter,first:usize,count:usize,channels:usize,
+    position:(i64,i64,i64),sample:&impl Fn(usize)->i64,wide:bool)->(i64,i64) {
+    let frames=count as i64;
+    let (base,remainder,divisor)=position;
+    let phase = (remainder * filter.phases + divisor / 2) / divisor;
+    let weights = &filter.windows[phase as usize];
+    let mut next = base - filter.radius;
+    let mut left = 0;
+    let mut right = 0;
+    for weight in weights {
+        let clamped = if next < 0 { 0 } else if next >= frames { frames - 1 } else { next };
+        let index = (first + clamped as usize) * channels;
+        left += sample(index) * *weight;
+        if channels == 2 { right += sample(index + 1) * *weight; }
+        next += 1;
+    }
+    // Wide path bound: 8× input headroom × 8× FIR L1 × 2^35 × 2^20.
+    if wide {
+        left = audio::rounded_ratio(left, Q);
+        right = audio::rounded_ratio(right, Q);
+    }
+    (left, if channels == 1 { left } else { right })
+}
+
+impl Filter {
+    pub(crate) fn tap_radius(&self)->usize {self.radius as usize}
+    pub(crate) fn mono_frame(&self,source:&impl SampleSource,position:(i64,i64,i64))->i64{
+        if let Some(samples)=source.pcm16() {
+            filtered_frame(self,0,source.sample_count(),1,position,&|i|samples[i] as i64,false).0
+        } else {
+            filtered_frame(self,0,source.sample_count(),1,position,&|i|source.sample_q20(i),true).0
+        }
+    }
 }
 
 pub fn selftest() -> Result<(), &'static str> {

@@ -29,12 +29,13 @@ pub(crate) struct Play {
 }
 
 #[derive(Drop)]
-struct RateCache {
+pub(crate) struct RateCache {
     rates: Vec<resample::Filter>,
 }
 
 impl RateCache {
-    fn get(&mut self, from: u32, to: u32, dynamic: bool) -> Result<&resample::Filter, &'static str> {
+    pub(crate) fn empty()->Self{Self{rates:Vec::new()}}
+    pub(crate) fn get(&mut self, from: u32, to: u32, dynamic: bool) -> Result<&resample::Filter, &'static str> {
         let index = match self.rates.iter().position(|f| f.matches_mode(from, to, dynamic)) {
             Some(i) => {
                 let prior = self.rates.remove(i);
@@ -185,7 +186,7 @@ pub(crate) fn render_selected(
     let mut active = Vec::new();
     let mut at = 0;
     let mut position = 0;
-    let mut rate_cache = RateCache { rates: Vec::new() };
+    let mut rate_cache = RateCache::empty();
     let mut signal = graph::StreamGraph::new(ready.graph, block.min(script.frames))?;
     while position < script.frames {
         check()?;
@@ -251,9 +252,8 @@ pub(crate) fn render_selected(
                 } else {
                     let note=layer.note.as_ref().ok_or("missing score note")?;
                     let voice=note.synth.as_ref().ok_or("missing score voice")?;
-                    let table=tables.get(voice.table())?;
-                    let pcm = voice.window(script.rate, cursor, count, ready.plan.synth_bend.as_ref(),
-                        ready.plan.synth_envelope.as_ref(),(table,note.authored_span()),&check)?;
+                    let pcm=timeline::voice_window(note,voice,&ready.plan,&tables,&mut rate_cache,
+                        script.rate,cursor,count,&check)?;
                     audio::layer_window_from(mix, ready.plan.play_frames, cursor, count, &placement, &check, |offset| {
                         let value = pcm.sample_q20(offset - cursor);
                         (value, value)

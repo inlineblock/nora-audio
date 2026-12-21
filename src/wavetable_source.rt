@@ -38,6 +38,40 @@ impl Declaration {
     }
 }
 
+// Both held recording carriers obtain and verify the same local
+// descriptor and typed PCM reads. Metadata can admit a region without
+// decoding; the prepared carrier owns the same opened-file identity.
+#[derive(Drop)]
+pub(crate) struct OpenedWave {
+    file:std::fs::File,
+    layout:wave::Layout,
+    version:(u64,i64,i64),
+}
+impl OpenedWave {
+    #[unconfined]
+    pub(crate) fn open(root:RefPath<'_>,path:&str,input:&mut usize,
+        check:&impl Fn()->Result<(),&'static str>)->Result<Self,&'static str>{
+        check()?;
+        let (mut file,length)=mcp::open_source(root,path)?;
+        let version=stream::version(&file)?;
+        let layout=mcp::read_layout(&mut file,length,input)?;
+        let opened=Self{file,layout,version};
+        opened.current()?;
+        Ok(opened)
+    }
+    pub(crate) fn layout(&self)->&wave::Layout {&self.layout}
+    #[unconfined]
+    pub(crate) fn current(&self)->Result<(),&'static str>{
+        if self.version!=stream::version(&self.file)? {return Err("held recording source changed during processing");}
+        Ok(())
+    }
+    #[unconfined]
+    pub(crate) fn range(&mut self,first:usize,count:usize,input:&mut usize,
+        memory:usize)->Result<crate::master::SourceAudio,&'static str>{
+        mcp::read_clip(&mut self.file,&self.layout,first,count,input,memory,false)
+    }
+}
+
 #[derive(Drop)]
 pub(crate) struct Entry {
     file:std::fs::File,
@@ -51,11 +85,11 @@ impl Entry {
     #[unconfined]
     pub(crate) fn open(root:RefPath<'_>,spec:&Declaration,input:&mut usize,
         memory:usize,work:usize,check:&impl Fn()->Result<(),&'static str>)->Result<Self,&'static str> {
-        check()?;
         // Same bounded regular-file/no-follow guarded open as mix layers.
-        let (mut file,length)=mcp::open_source(root,spec.path())?;
-        let version=stream::version(&file)?;
-        let layout=mcp::read_layout(&mut file,length,input)?;
+        let opened=OpenedWave::open(root,spec.path(),input,check)
+            .map_err(|error|if error=="held recording source changed during processing"
+                  {"wavetable source changed while reading header"}else{error})?;
+        let layout=opened.layout();
         if layout.channels!=1 {return Err("wavetable WAV must be mono");}
         if layout.sample_bytes>*input {return Err("wavetable exceeds remaining input budget");}
         let row_encoded=spec.cycle.checked_mul(layout.frame_bytes()).ok_or("wavetable row exceeds integer range")?;
@@ -65,7 +99,9 @@ impl Entry {
         if staging>memory{return Err("wavetable decoded staging exceeds remaining memory");}
         let info=wavetable::Shape::estimate(layout.frames(),spec.cycle,memory-staging,work)?;
         *input-=layout.sample_bytes;
-        if version!=stream::version(&file)? {return Err("wavetable source changed while reading header");}
+        opened.current().map_err(|error|if error=="held recording source changed during processing"
+            {"wavetable source changed while reading header"}else{error})?;
+        let OpenedWave{file,layout,version}=opened;
         Ok(Self{file,layout,version,info,row_decoded,row_encoded})
     }
 
@@ -97,10 +133,43 @@ impl Entry {
     }
 }
 
-// One nominated banking scope per job. The layer-to-table lookup follows
-// the already bounded layer plan; persistent sample bytes are never owned
-// by a Strike or copied for an alternate note clock.
-#[derive(Clone, Copy)]
+// Both held file voices use this one per-root typed prepared bank.
+// Shape keys do not include any note clock, envelope, scan or morph.
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+enum ShapeKey {
+    Wavetable(usize),
+    Granular { first:usize, end:Option<usize>, root:u8 },
+}
+
+#[derive(Clone,Copy)]
+pub(crate) enum Request<'a>{
+    Wavetable(&'a Declaration),
+    Granular(&'a crate::granular_source::Declaration),
+}
+impl<'a> Request<'a> {
+    pub(crate) fn path(&self)->&'a str{
+        match self{
+            Self::Wavetable(s)=>s.path(),
+            Self::Granular(s)=>s.path(),
+        }
+    }
+    fn key(&self)->ShapeKey {
+        match self {
+            Self::Wavetable(s)=>ShapeKey::Wavetable(s.cycle),
+            Self::Granular(s)=>ShapeKey::Granular{first:s.first,end:s.end,root:s.root},
+        }
+    }
+    fn label(&self)->&'static str {
+        match self {Self::Wavetable(_)=>"wavetable",Self::Granular(_)=>"granular"}
+    }
+}
+
+type Keys=std::collections::BTreeMap<String,std::collections::BTreeMap<ShapeKey,usize>>;
+fn lookup(keys:&Keys,spec:Request<'_>)->Option<usize>{
+    keys.get(spec.path()).and_then(|r|r.get(&spec.key())).copied()
+}
+
+#[derive(Clone,Copy)]
 pub(crate) struct Cost {
     pub(crate) files:usize,
     pub(crate) input:usize,
@@ -108,12 +177,46 @@ pub(crate) struct Cost {
     pub(crate) work:usize,
 }
 #[derive(Drop)]
+enum Pending {
+    Wavetable(Entry),
+    Granular(crate::granular_source::Entry),
+}
+#[derive(Drop)]
+enum PreparedEntry {
+    Wavetable(Table),
+    Granular(crate::granular_source::Prepared),
+}
+impl Pending {
+    #[unconfined]
+    fn open(root:RefPath<'_>,spec:Request<'_>,left:&mut usize,memory:usize,work:usize,
+        check:&impl Fn()->Result<(),&'static str>)->Result<Self,&'static str>{
+        match spec {
+            Request::Wavetable(s)=>Ok(Self::Wavetable(Entry::open(root,s,left,memory,work,check)?)),
+            Request::Granular(s)=>Ok(Self::Granular(crate::granular_source::Entry::open(root,s,left,memory,work,check)?)),
+        }
+    }
+    fn estimate(&self)->(usize,usize,usize) {
+        match self {
+            Self::Wavetable(w)=>w.estimate(),
+            Self::Granular(g)=>(g.shape.retained,g.shape.peak_prepare_scratch,g.shape.phase.prepare_ops),
+        }
+    }
+    #[unconfined]
+    fn prepare(self,check:&impl Fn()->Result<(),&'static str>)->Result<PreparedEntry,&'static str>{
+        match self{
+            Self::Wavetable(w)=>Ok(PreparedEntry::Wavetable(w.prepare(&crate::voice::sine,check)?)),
+            Self::Granular(g)=>Ok(PreparedEntry::Granular(g.prepare(check)?)),
+        }
+    }
+}
+
+#[derive(Drop)]
 pub(crate) struct Bank {
-    keys:std::collections::BTreeMap<String,std::collections::BTreeMap<usize,usize>>,
-    entries:Vec<Entry>,
+    keys:Keys,
+    entries:Vec<Pending>,
     pub(crate) cost:Cost,
     peak_row:usize,
-    table_bytes:usize,
+    retained:usize,
 }
 
 #[derive(Drop)]
@@ -125,20 +228,15 @@ pub(crate) struct Table {
 
 #[derive(Drop)]
 pub(crate) struct Prepared {
-    keys:std::collections::BTreeMap<String,std::collections::BTreeMap<usize,usize>>,
-    tables:Vec<Table>,
-    table_bytes:usize,
-}
-
-fn lookup(keys:&std::collections::BTreeMap<String,std::collections::BTreeMap<usize,usize>>,
-          spec:&Declaration)->Option<usize> {
-    keys.get(spec.path()).and_then(|t|t.get(&spec.cycle)).copied()
+    keys:Keys,
+    tables:Vec<PreparedEntry>,
+    retained:usize,
 }
 
 impl Bank {
     pub(crate) fn empty()->Self{
         Self{keys:std::collections::BTreeMap::new(),entries:Vec::new(),
-             cost:Cost{files:0,input:0,resident:0,work:0},peak_row:0,table_bytes:0}
+             cost:Cost{files:0,input:0,resident:0,work:0},peak_row:0,retained:0}
     }
 
     #[unconfined]
@@ -147,32 +245,49 @@ impl Bank {
           check:&impl Fn()->Result<(),&'static str>)->Result<Self,crate::recipe::Diagnostic> {
         let mut bank=Self::empty();
         for layer in &script.layers {
-            let Some(spec)=layer.note.as_ref().and_then(|note|note.synth.as_ref()).and_then(|voice|voice.table()) else {continue;};
+            let Some(spec)=layer.note.as_ref().and_then(|note|note.synth.as_ref()).and_then(|voice|voice.prepared_source()) else {continue;};
             if lookup(&bank.keys,spec).is_some() || prior.map_or(false,|p|lookup(&p.keys,spec).is_some()){continue;}
+            let field=spec.label();
             if bank.entries.len()+prior.map_or(0,|p|p.tables.len())>=crate::preflight::SOURCE_SLOTS {
-                return Err(crate::recipe::Diagnostic::new(layer.line,"wavetable","source table exceeds planning metadata budget"));
+                return Err(crate::recipe::Diagnostic::new(layer.line,field,"source table exceeds planning metadata budget"));
             }
             let limit=per_file.min(input-bank.cost.input);
             let mut remaining=limit;
-            let entry=Entry::open(root,spec,&mut remaining,memory-bank.table_bytes,work-bank.cost.work,check)
-                .map_err(|e|crate::recipe::Diagnostic::new(layer.line,"wavetable",e))?;
+            let entry=Pending::open(root,spec,&mut remaining,memory-bank.retained,work-bank.cost.work,check)
+                .map_err(|e|crate::recipe::Diagnostic::new(layer.line,field,e))?;
             let (held,row,ops)=entry.estimate();
-            // Keep previous tables throughout prep. Charge the largest single
-            // row workspace once; no table makes repeated notes open a source.
+            // Sparse phase index and decoded granular source remain resident;
+            // a wavetable retains its mip levels. Peak staging is one whole
+            // admitted operation, never duplicated by notes or aliases.
             let largest=bank.peak_row.max(row);
-            if held>memory-bank.table_bytes || largest>memory-bank.table_bytes-held {
-                return Err(crate::recipe::Diagnostic::new(layer.line,"wavetable","wavetable set exceeds decoded memory budget"));
+            if held>memory-bank.retained || largest>memory-bank.retained-held {
+                let reason=match spec {
+                    Request::Wavetable(_)=>"wavetable set exceeds decoded memory budget",
+                    Request::Granular(_)=>"granular set exceeds decoded memory budget",
+                };
+                return Err(crate::recipe::Diagnostic::new(layer.line,field,reason));
             }
             let id=bank.entries.len();
             bank.keys.entry(spec.path().to_string()).or_insert_with(std::collections::BTreeMap::new)
-                .insert(spec.cycle,id);
+                .insert(spec.key(),id);
             bank.entries.push(entry);
-            bank.table_bytes+=held;
+            bank.retained+=held;
             bank.peak_row=largest;
-            bank.cost=Cost{files:id+1,input:bank.cost.input+limit-remaining,resident:bank.table_bytes+largest,
+            bank.cost=Cost{files:id+1,input:bank.cost.input+limit-remaining,resident:bank.retained+largest,
                            work:bank.cost.work+ops};
         }
         Ok(bank)
+    }
+
+    pub(crate) fn grain_shape(&self,spec:&crate::granular_source::Declaration, prior:Option<&Prepared>)
+        ->Result<crate::granular_source::Shape,&'static str>{
+        if let Some(pick)=lookup(&self.keys,Request::Granular(spec)) {
+            return match self.entries.get(pick) {
+                Some(Pending::Granular(g))=>Ok(g.shape),
+                _=>Err("source bank entry is not granular"),
+            };
+        }
+        Ok(prior.ok_or("missing admitted granular source shape")?.granular(spec)?.shape)
     }
 
     #[unconfined]
@@ -181,41 +296,57 @@ impl Bank {
         let mut tables=Vec::with_capacity(self.entries.len());
         for entry in self.entries{
             check()?;
-            tables.push(entry.prepare(&crate::voice::sine,check)?);
+            tables.push(entry.prepare(check)?);
         }
-        Ok(Prepared{keys,tables,table_bytes:self.table_bytes})
+        Ok(Prepared{keys,tables,retained:self.retained})
     }
 }
 
 impl Prepared {
     pub(crate) fn empty()->Self {
-        Self{keys:std::collections::BTreeMap::new(),tables:Vec::new(),table_bytes:0}
+        Self{keys:std::collections::BTreeMap::new(),tables:Vec::new(),retained:0}
     }
-    pub(crate) fn retained_bytes(&self)->usize {self.table_bytes}
+    pub(crate) fn retained_bytes(&self)->usize {self.retained}
 
     pub(crate) fn extend(&mut self,other:Self)->Result<(),&'static str>{
         let start=self.tables.len();
         for (name,cycles) in other.keys {
             let entries=self.keys.entry(name).or_insert_with(std::collections::BTreeMap::new);
-            for (cycle,slot) in cycles {
-                if entries.insert(cycle,start+slot).is_some(){return Err("duplicate prepared wavetable");}
+            for (shape,slot) in cycles {
+                if entries.insert(shape,start+slot).is_some(){return Err("duplicate prepared held source");}
             }
         }
         self.tables.extend(other.tables);
-        self.table_bytes+=other.table_bytes;
+        self.retained+=other.retained;
         Ok(())
     }
 
     pub(crate) fn get(&self,decl:Option<&Declaration>)->Result<Option<&wavetable::Prepared>,&'static str> {
         let Some(spec)=decl else {return Ok(None);};
-        let index=lookup(&self.keys,spec).ok_or("missing prepared wavetable reference")?;
-        Ok(Some(&self.tables.get(index).ok_or("missing prepared wavetable")?.data))
+        let index=lookup(&self.keys,Request::Wavetable(spec)).ok_or("missing prepared wavetable reference")?;
+        match self.tables.get(index){
+            Some(PreparedEntry::Wavetable(w))=>Ok(Some(&w.data)),
+            _=>Err("missing prepared wavetable"),
+        }
+    }
+    pub(crate) fn granular(&self,spec:&crate::granular_source::Declaration)
+        ->Result<&crate::granular_source::Prepared,&'static str>{
+        let index=lookup(&self.keys,Request::Granular(spec)).ok_or("missing prepared granular reference")?;
+        match self.tables.get(index){
+            Some(PreparedEntry::Granular(g))=>Ok(g),
+            _=>Err("missing prepared granular recording"),
+        }
     }
 
     #[unconfined]
     pub(crate) fn check_sources(&self)->Result<(),&'static str> {
         for table in &self.tables{
-            if table.version!=stream::version(&table.file)? {return Err("wavetable source changed during render");}
+            match table{
+                PreparedEntry::Granular(t)=>t.check_source()?,
+                PreparedEntry::Wavetable(t)=>{
+                    if t.version!=stream::version(&t.file)? {return Err("wavetable source changed during render");}
+                }
+            }
         }
         Ok(())
     }

@@ -1,19 +1,20 @@
 // Native parameterized finite and held voices. Pure data and fixed-point sound math;
 // no loader, executable, external dependency, or random system input.
-use crate::{held_profile, master, pitch, wavetable, wavetable_source};
+use crate::{granular_plan, granular_source, held_profile, master, pitch, wavetable, wavetable_source};
 use std::sync::Arc;
 // Normalized phase-clock rate, not an audio resampling rate. A full octave still fits the shared clock.
 pub(crate) const PHASE_RATE: u32 = 48_000;
 pub(crate) const MAX_WORK: usize = 24_000_000;
 
 #[derive(Clone, Copy)]
-enum Kind { Pluck, Sub, Harmonic, Fm, Wavetable }
+enum Kind { Pluck, Sub, Harmonic, Fm, Wavetable, Granular }
 
 #[derive(Clone, Drop)]
 enum HeldOscillator {
     Additive(Arc<held_profile::Profile>),
     Fm(held_profile::Operator),
     Wavetable(Arc<wavetable_source::Declaration>),
+    Granular(Arc<granular_source::Declaration>),
 }
 
 #[derive(Clone, Drop)]
@@ -37,12 +38,22 @@ impl Model {
             Some(&"harmonic") => Kind::Harmonic,
             Some(&"fm") => Kind::Fm,
             Some(&"wavetable") => Kind::Wavetable,
-            _ => return Err("voice must be pluck, sub, harmonic, fm or wavetable"),
+            Some(&"granular") => Kind::Granular,
+            _ => return Err("voice must be pluck, sub, harmonic, fm, wavetable or granular"),
         };
         let fm = matches!(kind, Kind::Fm);
         let additive = matches!(kind, Kind::Harmonic);
         let table_kind=matches!(kind,Kind::Wavetable);
-        let held = fm || additive || table_kind;
+        let grain_kind=matches!(kind,Kind::Granular);
+        let held = fm || additive || table_kind || grain_kind;
+        let mut grain_source=None;
+        let mut grain_root=None;
+        let mut grain_first=0;
+        let mut grain_end=None;
+        let mut grain_ms=80;
+        let mut hop_ms=20;
+        let mut grain_scan=None;
+        let mut scatter_ms=0;
         let mut table=None;
         let mut cycle=None;
         let mut morph=None;
@@ -70,6 +81,16 @@ impl Model {
                 morph=Some(value);
                 continue;
             }
+            if grain_kind && name=="source" {
+                if grain_source.is_some(){return Err("duplicate granular source");}
+                grain_source=Some(value);
+                continue;
+            }
+            if grain_kind && name=="scan_milli" {
+                if grain_scan.is_some(){return Err("duplicate granular scan");}
+                grain_scan=Some(value.parse::<i32>().map_err(|_|"granular scan_milli must be a signed integer")?);
+                continue;
+            }
             let n = value.parse::<u32>().map_err(|_| "voice values must be unsigned integers")?;
             let field = match name {
                 "low" if (12..=96).contains(&n) => { model.low = n as u8; 1 },
@@ -82,7 +103,13 @@ impl Model {
                 "ratio_milli" if fm && n > 0 && n <= u16::MAX as u32 => { ratio_milli = n as u16; 512 },
                 "index_milli" if fm && n <= u16::MAX as u32 => { index_milli = n as u16; 1024 },
                 "cycle" if table_kind => {cycle=Some(n as usize);2048},
-                "variation" if n <= 1000 => { model.variation = n; 64 },
+                "root" if grain_kind && (12..=96).contains(&n) => {grain_root=Some(n as u8);4096},
+                "in" if grain_kind => {grain_first=n as usize;8192},
+                "out" if grain_kind => {grain_end=Some(n as usize);16384},
+                "grain_ms" if grain_kind => {grain_ms=n;32768},
+                "hop_ms" if grain_kind => {hop_ms=n;65536},
+                "scatter_ms" if grain_kind => {scatter_ms=n;131072},
+                "variation" if !grain_kind && n <= 1000 => { model.variation = n; 64 },
                 "seed" => { model.seed = n; 128 },
                 _ => return Err("unknown voice parameter or value outside range"),
             };
@@ -97,6 +124,12 @@ impl Model {
                 cycle.ok_or("wavetable voice needs cycle=FRAMES")?,morph.unwrap_or("0:0"))?;
             model.oscillator=Some(HeldOscillator::Wavetable(Arc::new(spec)));
         }
+        if grain_kind {
+            let spec=granular_source::Declaration::new(grain_source.ok_or("granular voice needs source=FILE.wav")?,
+                grain_root.ok_or("granular voice needs the source's root=MIDI")?,grain_first,grain_end,
+                granular_plan::Spec{grain_ms,hop_ms,scan_milli:grain_scan.unwrap_or(1000),scatter_ms,seed:u64::from(model.seed)})?;
+            model.oscillator=Some(HeldOscillator::Granular(Arc::new(spec)));
+        }
         Ok(model)
     }
 
@@ -109,6 +142,7 @@ impl Model {
         match &self.oscillator {
             Some(HeldOscillator::Additive(profile)) => profile.bytes() + 4 * core::mem::size_of::<usize>(),
             Some(HeldOscillator::Wavetable(spec)) => spec.retained_bytes(),
+            Some(HeldOscillator::Granular(spec)) => spec.retained_bytes(),
             _ => 0, // FM operator data is inline in the Model; it makes no heap allocation.
         }
     }
@@ -120,7 +154,20 @@ impl Model {
         }
     }
 
+    pub(crate) fn prepared_source(&self)->Option<wavetable_source::Request<'_>> {
+        match &self.oscillator {
+            Some(HeldOscillator::Wavetable(s))=>Some(wavetable_source::Request::Wavetable(s.as_ref())),
+            Some(HeldOscillator::Granular(s))=>Some(wavetable_source::Request::Granular(s.as_ref())),
+            _=>None,
+        }
+    }
     pub(crate) fn summary(&self) -> String {
+        if let Some(HeldOscillator::Granular(g))=&self.oscillator {
+            return format!("{{\"instrument\":1,\"voice\":\"granular\",\"source\":\"{}\",\"root\":{},\"in\":{},\"out\":{},\"keys\":[{},{}],\"grain_ms\":{},\"hop_ms\":{},\"scan_milli\":{},\"scatter_ms\":{},\"attack_ms\":{},\"decay_ms\":{},\"sustain_milli\":{},\"release_ms\":{},\"seed\":{}}}",
+                g.path(),g.root,g.first,g.end.map_or_else(||"null".to_string(),|n|n.to_string()),self.low,self.high,
+                g.grains.grain_ms,g.grains.hop_ms,g.grains.scan_milli,g.grains.scatter_ms,self.attack_ms,
+                self.decay_ms,self.sustain_milli,self.release_ms,self.seed);
+        }
         if let Some(HeldOscillator::Additive(profile)) = &self.oscillator {
             return format!("{{\"instrument\":1,\"voice\":\"harmonic\",\"keys\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"sustain_milli\":{},\"release_ms\":{},\"partial_count\":{},\"profile_bytes\":{},\"variation\":{},\"seed\":{}}}",
                 self.low, self.high, self.attack_ms, self.decay_ms, self.sustain_milli, self.release_ms,
@@ -153,6 +200,8 @@ impl Strike {
         millis(rate, self.model.attack_ms + self.model.decay_ms)
     }
 
+    pub(crate) fn prepared_source(&self)->Option<wavetable_source::Request<'_>> { self.model.prepared_source() }
+    pub(crate) fn key(&self)->u8 {self.key}
     pub(crate) fn held(&self, rate: u32, note_off: usize,
                       available: usize) -> Result<Option<held_profile::Envelope>, &'static str> {
         if self.model.oscillator.is_none() { return Ok(None); }
@@ -188,6 +237,7 @@ impl Strike {
                     if peak==0 || peak>=(1u64<<31) {return Err("wavetable fundamental must be below Nyquist");}
                     if bend.is_some(){ 48 } else { 36 }
                 }
+                HeldOscillator::Granular(_) => return Err("granular plan not bound to admitted source")
             };
             return frames.checked_mul(cost).ok_or("held voice work estimate exceeds integer range");
         }
@@ -304,6 +354,7 @@ impl Strike {
                 let table=wave_context.0.ok_or("missing prepared wavetable")?;
                 (&[][..],1,None,Some((table,table.choose_band(peak)?,spec.as_ref())))
             }
+            HeldOscillator::Granular(_) => return Err("granular carrier context not bound")
         };
         let mut pitch = bend.map(|clock| clock.phase_provider(first,PHASE_RATE));
         let mut samples = Vec::with_capacity(length);
@@ -346,7 +397,7 @@ impl Strike {
     }
 }
 
-fn step(key: u8, rate: u32) -> u64 {
+pub(crate) fn step(key: u8, rate: u32) -> u64 {
     const HZ_Q24: [u64; 12] = [137167144, 145323527, 153964914, 163120144, 172819773, 183096171, 193983636, 205518503, 217739269, 230686720, 244404066, 258937088];
     let freq = HZ_Q24[(key % 12) as usize] << (key / 12);
     ((freq << 8) + rate as u64 / 2) / rate as u64

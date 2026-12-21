@@ -356,7 +356,7 @@ impl Instrument {
 
     pub(crate) fn sources(&self) -> impl Iterator<Item=&str> {
         self.zones.iter().flat_map(|zone| zone.takes.iter().map(|take| take.path.as_str()))
-            .chain(self.model.as_ref().and_then(|voice|voice.table()).map(|decl|decl.path()).into_iter())
+            .chain(self.model.as_ref().and_then(|voice|voice.prepared_source()).map(|decl|decl.path()).into_iter())
     }
 
     fn zone_summary(zone:&Zone) -> String {

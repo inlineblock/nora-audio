@@ -143,11 +143,19 @@ pub(crate) fn prepare(
     let mut voice_bytes_peak = 0;
     for layer in &script.layers {
         if let Some(voice) = layer.note.as_ref().and_then(|note| note.synth.as_ref()) {
-            let plan = timeline::plan_shape(script, voice.frames(script.rate), script.rate, layer)
+            let plan = timeline::voice_shape(script,layer,voice,&wavetables,None)
                 .map_err(|reason| Diagnostic::layer(layer.line, reason))?;
-            synth_units += voice.work(script.rate,plan.play_frames,plan.synth_bend.as_ref())
+            synth_units += timeline::voice_work(voice,script.rate,&plan)
                 .map_err(|reason| Diagnostic::layer(layer.line, reason))?;
-            voice_bytes_peak = voice_bytes_peak.max(plan.play_frames.min(block) * 8);
+            filter_units+=timeline::voice_filter_work(&plan);
+            let grain_mem=plan.granular.as_ref().map_or(0,|g|g.edit.bound.live_pcm_bytes_upper);
+            voice_bytes_peak = voice_bytes_peak.max(plan.play_frames.min(block) * 8+grain_mem);
+            if let Some(grain)=&plan.granular {
+                if grain.filter_setup>0 {
+                    rates.insert((grain.peak as usize,plan.synth_bend.is_some()));
+                    extra_setup+=grain.filter_setup*((plan.play_frames+block-1)/block);
+                }
+            }
             frame_visits += plan.play_frames;
             if plan.amp.is_some() { amp_units += plan.play_frames * 4; }
             prepared.push(stream::Prepared { source: None, plan });

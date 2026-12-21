@@ -1,5 +1,5 @@
 // Plan each layer before touching the mix. No cropped or repeated PCM copies.
-use crate::{audio, effects, held_profile, note_amp, pitch, recipe, resample, sustain};
+use crate::{audio, effects, granular_carrier, granular_source, held_profile, master, note_amp, pitch, recipe, resample, sustain, wavetable_source};
 
 pub(crate) struct Plan {
     pub source_count: usize,
@@ -12,6 +12,7 @@ pub(crate) struct Plan {
     pub bend: Option<pitch::Clock>,
     pub synth_bend: Option<pitch::Clock>,
     pub synth_envelope: Option<held_profile::Envelope>,
+    pub(crate) granular:Option<granular_carrier::Admitted>,
     pub amp: Option<note_amp::Prepared<effects::Automation>>,
 }
 
@@ -32,6 +33,13 @@ pub(crate) fn plan(
 pub(crate) fn plan_shape(
     script: &recipe::Recipe, frames: usize, input_rate: u32, layer: &recipe::Layer,
 ) -> Result<Plan, &'static str> {
+    plan_shape_lifted(script,frames,input_rate,layer,None)
+}
+
+fn plan_shape_lifted(
+    script:&recipe::Recipe,frames:usize,input_rate:u32,layer:&recipe::Layer,
+    grain_shape:Option<granular_source::Shape>,
+)->Result<Plan,&'static str>{
     let available = script.frames-layer.start;
     let synth_envelope = if let Some(note) = layer.note.as_ref() {
         if let Some(voice) = note.synth.as_ref() {
@@ -51,13 +59,22 @@ pub(crate) fn plan_shape(
         None => input_rate,
     };
     let sustain = layer.note.as_ref().and_then(|note| note.sustain);
-    let (bend,synth_bend)=if let Some(note)=&layer.note {
+    let (bend,synth_bend,granular)=if let Some(note)=&layer.note {
         if let Some(voice)=note.synth.as_ref() {
-            let contour=note.bend_clock(crate::voice::PHASE_RATE)?;
-            let _=voice.peak_step(script.rate,contour.as_ref())?;
-            (None,contour)
-        } else { (note.bend_clock(input_rate)?,None) }
-    } else { (None,None) };
+            if let Some(wavetable_source::Request::Granular(spec))=voice.prepared_source(){
+                let source=grain_shape.ok_or("missing admitted granular recording")?;
+                let gate=synth_envelope.as_ref().ok_or("missing held granular note gate")?;
+                let shifted=pitch::rate_shift(source.rate,i16::from(voice.key())-i16::from(spec.root))?;
+                let contour=note.bend_clock(shifted)?;
+                let planned=granular_carrier::Admitted::plan(source,spec,shifted,script.rate,contour.as_ref(),gate)?;
+                (None,contour,Some(planned))
+            }else{
+                let contour=note.bend_clock(crate::voice::PHASE_RATE)?;
+                let _=voice.peak_step(script.rate,contour.as_ref())?;
+                (None,contour,None)
+            }
+        } else { (note.bend_clock(input_rate)?,None,None) }
+    } else { (None,None,None) };
     let (length, fade_out, source_count) = if let Some(envelope) = &synth_envelope {
         // The oscillator releases from the authored gate; don't double-fade.
         (envelope.frames(),0,envelope.frames())
@@ -112,7 +129,54 @@ pub(crate) fn plan_shape(
             else if sustain.is_some() {length-fade_out} else {length};
         note.amp_clock(hold)?
     } else { None };
-    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend, synth_bend, synth_envelope, amp })
+    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend, synth_bend, synth_envelope, granular, amp })
+}
+
+pub(crate) fn voice_shape(script:&recipe::Recipe,layer:&recipe::Layer,voice:&crate::voice::Strike,
+   sources:&wavetable_source::Bank,prior:Option<&wavetable_source::Prepared>)->Result<Plan,&'static str>{
+    let shape=match voice.prepared_source(){
+        Some(wavetable_source::Request::Granular(spec))=>Some(sources.grain_shape(spec,prior)?),
+        _=>None
+    };
+    plan_shape_lifted(script,voice.frames(script.rate),script.rate,layer,shape)
+}
+
+pub(crate) fn voice_work(voice:&crate::voice::Strike,rate:u32,plan:&Plan)->Result<usize,&'static str>{
+    if let Some(grain)=&plan.granular {Ok(grain.edit.bound.weighted_work)}
+    else{voice.work(rate,plan.play_frames,plan.synth_bend.as_ref())}
+}
+
+pub(crate) fn voice_filter_work(plan:&Plan)->usize {
+    plan.granular.as_ref().map_or(0,|g|g.edit.bound.resample_work+g.filter_setup)
+}
+
+pub(crate) fn voice_window(
+    note:&crate::instrument::Note,voice:&crate::voice::Strike,plan:&Plan,
+    sources:&wavetable_source::Prepared,rates:&mut crate::stream::RateCache,
+    rate:u32,first:usize,length:usize,check:&impl Fn()->Result<(),&'static str>,
+)->Result<master::SourceAudio,&'static str>{
+    if let Some(grain)=&plan.granular{
+        let Some(wavetable_source::Request::Granular(spec))=voice.prepared_source()
+            else{return Err("prepared granular note has no typed source");};
+        let prepared=sources.granular(spec)?;
+        let envelope=plan.synth_envelope.as_ref().ok_or("missing held granular envelope")?;
+        let dynamic=plan.synth_bend.is_some();
+        let filter=if grain.input!=rate || dynamic {Some(rates.get(grain.peak,rate,dynamic)?)}else{None};
+        let mut audio=vec![0i64;length];
+        let mut step=0;
+        while step<length{
+            check()?;
+            let n=(length-step).min(crate::effects::MAX_BLOCK_FRAMES);
+            let c=granular_carrier::Clock{input:grain.input,output:rate,bend:plan.synth_bend.as_ref()};
+            granular_carrier::render_into(&grain.edit,&prepared.phases,&prepared.audio,c,filter,envelope,
+                first+step,&mut audio[step..step+n],&crate::voice::sine,check)?;
+            step+=n;
+        }
+        Ok(master::pcm24_source_q20(rate,1,audio))
+    }else{
+        let table=sources.get(voice.table())?;
+        voice.window(rate,first,length,plan.synth_bend.as_ref(),plan.synth_envelope.as_ref(),(table,note.authored_span()),check)
+    }
 }
 
 pub(crate) fn placement<'a>(layer: &recipe::Layer, plan: &'a Plan, index: usize) -> audio::Placement<'a> {
