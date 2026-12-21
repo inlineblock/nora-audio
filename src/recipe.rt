@@ -18,6 +18,8 @@ pub struct Layer {
     pub(crate) line: usize,
     pub path: String,
     pub(crate) note: Option<instrument::Note>,
+    // An explicit recorded pair was placed by its source-frame arrival.
+    pub(crate) transition_source_rate: Option<u32>,
     pub(crate) bus: usize,
     pub start: usize,
     pub gain: i64,
@@ -307,7 +309,8 @@ fn join_previous(recipe: &mut Recipe, next: &mut Layer, overlap: usize) -> Resul
     Ok(())
 }
 
-fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, after_pending_note: bool, max_plays: usize) -> Result<usize, &'static str> {
+fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, after_pending_note: bool,
+    max_plays: usize, transition_source_rate: Option<u32>) -> Result<usize, &'static str> {
     if words.len() < 6 { return Err("expected layer PATH START GAIN PAN FADE [options]"); }
     let start = start_frame(recipe, words[2])?;
     let gain = words[3].parse::<i64>().map_err(|_| "invalid gain")?;
@@ -363,6 +366,7 @@ fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, afte
     let mut layer = Layer {
         line, path: words[1].to_string(), bus: bus.unwrap_or(0), start, gain, pan, resample, source_in, source_out,
         fade_in, fade_out, plays, seam, from_previous: false, required_end: None, note: None,
+        transition_source_rate,
     };
     if let Some(overlap) = xfade {
         if after_pending_note { return Err("xfade requires a preceding audio layer, not a note"); }
@@ -496,8 +500,30 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
                 after_pending_note = false;
                 notes += 1;
             }
+            "transition" if header => {
+                if words.len()!=9 || !words[8].starts_with("bus=") {
+                    return Err("expected transition INSTRUMENT FROM TO ARRIVAL GAIN PAN FADE bus=BUS");
+                }
+                let take=instruments.transition(words[1],words[2],words[3])?;
+                let arrival=if let Some(tick)=words[4].strip_prefix("tick=") {
+                    score.cue(tick,recipe.rate,recipe.frames)?
+                } else { start_frame(&recipe,words[4])? };
+                // Select the first mix sample not before the declared source
+                // marker, then emit one ordinary clip through add_layer.
+                let lead=crate::resample::convert_count(take.arrival-take.first,take.rate,recipe.rate)?;
+                let play=crate::resample::convert_count(take.end-take.first,take.rate,recipe.rate)?;
+                if lead>=play { return Err("recorded transition arrival is outside the rendered source span at this rate"); }
+                let start=arrival.checked_sub(lead).ok_or("recorded transition starts before frame zero")?.to_string();
+                let first=format!("in={}",take.first);
+                let end=format!("out={}",take.end);
+                let authored=["layer",take.path.as_str(),start.as_str(),words[5],words[6],words[7],
+                              first.as_str(),end.as_str(),words[8],"resample"];
+                let length=if take.rate==recipe.rate {9} else {10};
+                used=add_layer(&mut recipe,&authored[..length],used,number+1,after_pending_note,max_plays,Some(take.rate))?;
+                after_pending_note=false;
+            }
             "layer" if header => {
-                used = add_layer(&mut recipe, &words, used, number + 1, after_pending_note, max_plays)?;
+                used = add_layer(&mut recipe, &words, used, number + 1, after_pending_note, max_plays, None)?;
                 after_pending_note = false;
             }
             _ if !header => return Err("expected mix RATE FRAMES before bus, curve, effect, cue or layer"),
@@ -521,6 +547,7 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
                 "pattern" if header => Diagnostic::new(line, "note", reason),
                 "clock" if header => Diagnostic::new(line, "clock", reason),
                 "tempo" if header => Diagnostic::new(line, "tempo", reason),
+                "transition" if header => Diagnostic::new(line, "recorded transition", reason),
                 "layer" if header => Diagnostic::layer(line, reason),
                 "mix" => Diagnostic::new(line, match reason {
                     "invalid sample rate" => "rate",

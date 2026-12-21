@@ -108,9 +108,19 @@ struct Zone {
 }
 
 #[derive(Drop)]
+pub(crate) struct RecordedTransition {
+    pub(crate) path: String,
+    pub(crate) rate: u32,
+    pub(crate) first: usize,
+    pub(crate) arrival: usize,
+    pub(crate) end: usize,
+}
+
+#[derive(Drop)]
 pub(crate) struct Instrument {
     recorded: bool,
     zones: Vec<Zone>,
+    transitions: BTreeMap<(u8,u8),RecordedTransition>,
     keys: Vec<Vec<usize>>,
     metadata_bytes: usize,
     model: Option<voice::Model>,
@@ -145,6 +155,30 @@ fn spend(left: &mut usize, bytes: usize) -> Result<(), &'static str> {
 
 fn key_partition(indices: &[usize], zones: &[Zone], floor: u8) -> usize {
     indices.partition_point(|id| zones[*id].hard<floor)
+}
+
+fn pair(from: &str, to: &str) -> Result<(u8,u8), &'static str> {
+    let order=(midi(from)?,midi(to)?);
+    if order.0==order.1 { return Err("a recorded transition needs two distinct MIDI keys"); }
+    Ok(order)
+}
+
+fn add_transition(bank: &mut Instrument, left: &mut usize, words: &[&str]) -> Result<(), &'static str> {
+    if words.len()!=8 || !file_open::source_name(words[3]) {
+        return Err("expected transition FROM TO FILE RATE IN ARRIVAL OUT with a scoped WAV or FLAC");
+    }
+    let order=pair(words[1],words[2])?;
+    let rate=words[4].parse::<u32>().ok().filter(|v|(8000..=96000).contains(v))
+        .ok_or("invalid recorded transition source rate")?;
+    let first=frames(words[5])?;
+    let arrival=frames(words[6])?;
+    let end=frames(words[7])?;
+    if first>=arrival || arrival>=end { return Err("recorded transition needs IN < ARRIVAL < OUT in source frames"); }
+    if bank.transitions.contains_key(&order) { return Err("duplicate ordered recorded transition"); }
+    let bytes=3*core::mem::size_of::<((u8,u8),RecordedTransition)>()+2*words[3].len()+96;
+    spend(left,bytes)?;
+    bank.transitions.insert(order,RecordedTransition {path:words[3].to_string(),rate,first,arrival,end});
+    Ok(())
 }
 
 fn add_zone(bank: &mut Instrument, left: &mut usize, words: &[&str]) -> Result<(), &'static str> {
@@ -231,7 +265,7 @@ impl Parser {
     pub(crate) fn new(limit: usize) -> Result<Self,&'static str> {
         let mut left=limit;
         spend(&mut left,core::mem::size_of::<Instrument>())?;
-        Ok(Self { bank:Instrument { recorded:false,zones:Vec::new(),keys:Vec::new(),metadata_bytes:0,
+        Ok(Self { bank:Instrument { recorded:false,zones:Vec::new(),transitions:BTreeMap::new(),keys:Vec::new(),metadata_bytes:0,
             model:None,strikes:0,last:[None;KEY_COUNT] }, declared:false,initial:limit,left,source_bytes:0 })
     }
 
@@ -251,6 +285,7 @@ impl Parser {
             return Ok(());
         }
         if words[0]=="voice" {
+            if !self.bank.transitions.is_empty() { return Err("cannot mix a synth voice with recorded transitions"); }
             if self.bank.model.is_some() || !self.bank.zones.is_empty() || self.bank.recorded {
                 return Err("voice needs one model, with linear dynamics and no samples");
             }
@@ -259,13 +294,17 @@ impl Parser {
             self.bank.model=Some(model);
             return Ok(());
         }
+        if words[0]=="transition" {
+            if self.bank.model.is_some() { return Err("cannot mix a synth voice with recorded transitions"); }
+            return add_transition(&mut self.bank,&mut self.left,&words);
+        }
         if self.bank.model.is_some() { return Err("cannot mix voice and recorded zones"); }
         add_zone(&mut self.bank,&mut self.left,&words)
     }
 
     pub(crate) fn finish(mut self) -> Result<Instrument,&'static str> {
-        if self.bank.zones.is_empty() && self.bank.model.is_none() {
-            return Err("instrument needs at least one zone or a voice");
+        if self.bank.zones.is_empty() && self.bank.transitions.is_empty() && self.bank.model.is_none() {
+            return Err("instrument needs at least one zone, a recorded transition, or a voice");
         }
         self.bank.metadata_bytes=self.initial-self.left;
         Ok(self.bank)
@@ -337,6 +376,11 @@ pub(crate) struct Bank {
 impl Bank {
     pub(crate) fn new() -> Self { Self { instruments:BTreeMap::new(),remaining:MAX_BYTES } }
     pub(crate) fn contains(&self,name:&str) -> bool { self.instruments.contains_key(name) }
+    pub(crate) fn transition(&self, alias:&str, from:&str, to:&str) -> Result<&RecordedTransition,&'static str> {
+        let instrument=self.instruments.get(alias).ok_or("define the transition instrument alias before use")?;
+        let order=pair(from,to)?;
+        instrument.transitions.get(&order).ok_or("no recording for this ordered transition on the instrument")
+    }
 }
 
 #[unconfined]
@@ -365,6 +409,7 @@ impl Instrument {
 
     pub(crate) fn sources(&self) -> impl Iterator<Item=&str> {
         self.zones.iter().flat_map(|zone| zone.takes.iter().map(|take| take.path.as_str()))
+            .chain(self.transitions.values().map(|take| take.path.as_str()))
             .chain(self.model.as_ref().and_then(|voice|voice.prepared_source()).map(|decl|decl.path()).into_iter())
     }
 
@@ -407,8 +452,10 @@ impl Instrument {
             index+=1;
         }
         let next=if index==self.zones.len() { "null".to_string() } else { index.to_string() };
-        Ok(format!("{{\"instrument\":1,\"dynamics\":\"{}\",\"zone_count\":{},\"zones\":[{}],\"next_offset\":{}}}",
-            if self.recorded { "recorded" } else { "linear" },self.zones.len(),list,next))
+        let transitions=if self.transitions.is_empty() { String::new() }
+            else { format!(",\"transition_count\":{}",self.transitions.len()) };
+        Ok(format!("{{\"instrument\":1,\"dynamics\":\"{}\",\"zone_count\":{},\"zones\":[{}],\"next_offset\":{}{}}}",
+            if self.recorded { "recorded" } else { "linear" },self.zones.len(),list,next,transitions))
     }
 }
 
@@ -472,6 +519,7 @@ pub(crate) fn play(
         let remaining = recipe.frames - start;
         recipe.layers.push(recipe::Layer {
             line, path: String::new(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
+            transition_source_rate: None,
             resample: false, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
             plays: 1, seam: 0, from_previous: false, required_end: None,
             note: Some(Note { semitones: 0, duration: duration.unwrap_or(remaining).min(remaining),
@@ -509,6 +557,7 @@ pub(crate) fn play(
     };
     recipe.layers.push(recipe::Layer {
         line, path: take.path.to_string(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
+        transition_source_rate: None,
         resample: true, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
         plays: 1, seam: 0, from_previous: false, required_end: None, note: Some(note),
     });

@@ -40,6 +40,9 @@ fn plan_shape_lifted(
     script:&recipe::Recipe,frames:usize,input_rate:u32,layer:&recipe::Layer,
     grain_shape:Option<granular_source::Shape>,
 )->Result<Plan,&'static str>{
+    if layer.transition_source_rate.map_or(false, |declared| declared!=input_rate) {
+        return Err("recorded transition rate does not match the opened source");
+    }
     let available = script.frames-layer.start;
     let synth_envelope = if let Some(note) = layer.note.as_ref() {
         if let Some(voice) = note.synth.as_ref() {

@@ -22,6 +22,8 @@ is not verified.
   [try the hosted demo](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry).
   The standalone viewer opens local files without uploading them. It plays an
   embedded master when present, not a browser recreation of the native mix.
+  The current Studio viewer does not parse typed rack bindings, the keyed gate
+  or recorded-transition syntax; use the native CLI or MCP for those projects.
 - **Try the older downloadable binary:** [v0.1.0 for Linux x86-64](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0).
   That snapshot predates the indexed project format, library MCP/CLI and
   newer source features below.
@@ -33,6 +35,8 @@ is not verified.
   or [shape a single note](docs/note-amplitude.md) without changing the other notes on its bus.
   [Build a two-operator FM patch](docs/held-fm.md) or
   [check the root of a recorded sample](docs/sample-root.md) before mapping its notes.
+- [Place an already-recorded note transition](docs/recorded-transitions.md)
+  by an explicit destination marker. This does not infer legato or join separate notes.
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
 - [Morph a wavetable while a note holds](docs/wavetable.md). A shorter export keeps the same note clock.
@@ -53,7 +57,9 @@ is not verified.
 - Export [selected stem WAVs](docs/stem-export.md) from one unchanged song graph,
   including post-effect buses and live sidechains.
 - Build guitar and room effects from the same rack used for render, audition and
-  parameter sweeps. [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md) · [Phaser](docs/phaser.md).
+  parameter sweeps. [Bind a different automation curve on each use](docs/rack-curve-bindings.md)
+  or [key a gate from another bus](docs/noise-gate.md).
+  [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md) · [Phaser](docs/phaser.md).
 
 The source build scripts do not download or install toolchains. Apple Silicon
 instructions produce a local executable, not a notarized Mac download.

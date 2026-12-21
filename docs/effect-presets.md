@@ -47,11 +47,13 @@ Change the compressor threshold without touching the rest by writing
 - A stage is a [bus effect](bus-graph.md) without the `effect BUS` prefix.
   Use `$NAME` in a numeric slot, including `gain 0:$trim` and `out=$frames`.
   Frame counts and gain milli still need integers. A macro sets values at
-  recipe load, not per sample. Use gain points or a recipe-defined gain
-  curve for frame-accurate changes. Time is in frames, not beats.
-- Each use accepts optional `NAME=VALUE` overrides. Unknown, repeated or
-  out-of-range controls fail. Ordinary effect limits still apply. For
-  example, no EQ frequency may reach half the sample rate.
+  recipe load, not per sample. Numeric timing fields still use frames.
+  Recipe curves can use [beat-anchored points](beat-curves.md).
+- Each use accepts optional `NAME=VALUE` numeric overrides. A
+  [typed curve input](rack-curve-bindings.md) instead requires a named recipe
+  curve on every use. Unknown, repeated or out-of-range controls fail.
+  Ordinary effect limits still apply. For example, no EQ frequency may reach
+  half the sample rate.
 - Sidechain keys and named gain curves come from the recipe. Impulse
   recordings use literal WAV or FLAC basenames. No nested preset, script,
   absolute or parent path is allowed. A preset cannot change routing.

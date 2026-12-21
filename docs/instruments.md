@@ -88,7 +88,9 @@ Declare named instruments after the mix header. Use case-sensitive aliases
 of 1–64 ASCII letters, digits, underscores or hyphens. Start and duration
 count mix frames. An ordinary recorded note ends at the first of its natural
 end, explicit duration or mix end. A [held sample zone](sample-sustain.md)
-can loop through a sustain region and play its release.
+can loop through a sustain region and play its release. An explicit
+[recorded transition](recorded-transitions.md) is a separately authored pair
+with an arrival marker; it does not affect normal note selection or take order.
 Pan is -1000 to 1000. Note gain and final combined gain are -4000 to 4000.
 Gain defaults to 1000, pan to centered, bus to master. To layer two voices,
 put two notes at the same start frame. Single streaming renders and

@@ -1092,6 +1092,9 @@ fn sweep_site(target: &Json, script: &recipe::Recipe) -> Result<SweepTarget, &'s
         if layer.note.is_some() && !matches!(field, SweepField::Pan | SweepField::Gain) {
             return Err("notes can only sweep resolved gain and pan");
         }
+        if layer.transition_source_rate.is_some() && matches!(field, SweepField::Start | SweepField::SourceIn | SweepField::SourceOut) {
+            return Err("cannot sweep the computed start or authored crop of a recorded transition");
+        }
         if (layer.from_previous || layer.required_end.is_some())
             && matches!(field, SweepField::Start | SweepField::FadeIn | SweepField::FadeOut) {
             return Err("sweep cannot change a linked crossfade start or fade");
