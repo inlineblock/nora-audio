@@ -10,18 +10,22 @@ const MAX_MACROS: usize = 16;
 const MAX_PRESETS: usize = 16;
 
 #[derive(Drop)]
+enum ControlKind {
+    Numeric { default: String, min: f64, max: f64 },
+    Curve,
+}
+
+#[derive(Drop)]
 struct Control {
     name: String,
-    default: String, // Preserve the authored lexeme for integer-only slots.
-    min: f64,
-    max: f64,
+    kind: ControlKind,
     used: bool,
 }
 
 #[derive(Drop)]
 struct Stage {
     line: String,
-    // Numeric argument position, control index and optional "FRAME:" or "out=" prefix.
+    // Argument position, control index and optional literal prefix.
     bindings: Vec<(usize, usize, String)>,
 }
 
@@ -38,35 +42,51 @@ fn number(text: &str) -> Result<f64, &'static str> {
     text.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or("effect macros require finite numbers")
 }
 
-fn stage_wet_curve<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let index = match words.next()? { "moddelay" => 6, "phaser" => 5, _ => return None };
-    words.nth(index).and_then(|s| s.strip_prefix("wet_curve="))
+fn valid_symbol(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 32 &&
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn stage_cutoff_curve<'a>(mut words:impl Iterator<Item=&'a str>)->Option<&'a str> {
-    if words.next()? != "lowpass" {return None;}
-    words.nth(3).and_then(|s|s.strip_prefix("cutoff_curve="))
+// Indices include the stage opcode and exclude the effect BUS prefix.
+// These are the existing route fields, not new automation units or rules.
+fn curve_slot(op: &str) -> Option<(usize, &'static str)> {
+    match op {
+        "gain_curve" => Some((1, "")),
+        "lowpass" => Some((4, "cutoff_curve=")),
+        "width" => Some((1, "curve=")),
+        "moddelay" => Some((7, "wet_curve=")),
+        "phaser" => Some((6, "wet_curve=")),
+        _ => None,
+    }
 }
 
-fn stage_width_curve<'a>(mut words:impl Iterator<Item=&'a str>)->Option<&'a str> {
-    if words.next()? != "width" {return None;}
-    words.next().and_then(|word|word.strip_prefix("curve="))
+fn stage_curve<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<(&'static str, &'a str)> {
+    let (index, prefix) = curve_slot(words.next()?)?;
+    words.nth(index - 1).and_then(|word| word.strip_prefix(prefix)).map(|name| (prefix, name))
 }
 
 fn control(macros: &mut Vec<Control>, words: &[&str]) -> Result<(), &'static str> {
-    if words.len() != 5 { return Err("expected macro NAME DEFAULT MIN MAX"); }
-    let key = words[1];
-    if key.is_empty() || key.len() > 32 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err("effect macro names use 1..32 ASCII letters, digits, underscore or hyphen");
+    let curve = words[0] == "curve_macro";
+    let fields = if curve { 2 } else { 5 };
+    if words.len() != fields {
+        return Err(if curve { "expected curve_macro NAME" } else { "expected macro NAME DEFAULT MIN MAX" });
     }
+    let key = words[1];
+    if !valid_symbol(key) { return Err("effect macro names use 1..32 ASCII letters, digits, underscore or hyphen"); }
     if macros.len() >= MAX_MACROS || macros.iter().any(|m| m.name.as_str() == key) {
         return Err("duplicate effect macro or limit reached (maximum 16)");
     }
-    let default = number(words[2])?;
-    let min = number(words[3])?;
-    let max = number(words[4])?;
-    if default < min || default > max || min >= max { return Err("expected MIN <= DEFAULT <= MAX with MIN < MAX"); }
-    macros.push(Control { name: key.to_string(), default: words[2].to_string(), min, max, used: false });
+    let kind = if curve {
+        ControlKind::Curve
+    } else {
+        let default = number(words[2])?;
+        let min = number(words[3])?;
+        let max = number(words[4])?;
+        if default < min || default > max || min >= max { return Err("expected MIN <= DEFAULT <= MAX with MIN < MAX"); }
+        // Preserve the authored number spelling for integer-only fields.
+        ControlKind::Numeric { default: words[2].to_string(), min, max }
+    };
+    macros.push(Control { name: key.to_string(), kind, used: false });
     Ok(())
 }
 
@@ -84,22 +104,16 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
             header = true;
             continue;
         }
-        if words[0] == "macro" {
+        if matches!(words[0], "macro" | "curve_macro") {
             if !rack.stages.is_empty() { return Err("declare macros before effect stages"); }
             control(&mut rack.macros, &words)?;
             continue;
         }
         if rack.stages.len() >= effects::MAX_EFFECTS { return Err("too many effects in preset (maximum 16)"); }
-        // Host curves are unresolved at inspection. Validate the syntax with
-        // one placeholder knot; actual use always resolves the recipe curve.
-        let curve = match words[0] {
-            "gain_curve" => words.get(1).copied(),
-            "width" => stage_width_curve(words.iter().copied()),
-            "lowpass" => stage_cutoff_curve(words.iter().copied()),
-            _ => stage_wet_curve(words.iter().copied()),
-        };
-        if let Some(name) = curve {
-            if !declared.contains(&name) {
+        // Literal host curves and required controls resolve through the same
+        // effect parser. During inspection only, supply scratch definitions.
+        if let Some((_, name)) = stage_curve(words.iter().copied()) {
+            if !name.starts_with('$') && !declared.contains(&name) {
                 routing::add_curve(&mut curves, &["curve", name, "0:1000"], audio::MAX_FRAMES)?;
                 declared.push(name);
             }
@@ -107,11 +121,17 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
         let mut bindings = Vec::new();
         for (i, word) in words.iter().enumerate() {
             if let Some((prefix, key)) = word.split_once('$') {
+                let curve = curve_slot(words[0]) == Some((i, prefix));
                 let scalar = prefix.is_empty() && i != 0 && !(i == 1 && matches!(words[0], "reverb" | "gain_curve"));
                 let point = words[0] == "gain" && prefix.ends_with(':');
                 let stop = words[0] == "reverb" && i == 4 && prefix == "out=";
-                if !(scalar || point || stop) { return Err("effect macro must occupy a numeric field"); }
                 let index = rack.macros.iter().position(|m| m.name.as_str() == key).ok_or("unknown effect macro")?;
+                match &rack.macros[index].kind {
+                    ControlKind::Numeric { .. } if !curve && (scalar || point || stop) => {},
+                    ControlKind::Curve if curve => {},
+                    ControlKind::Numeric { .. } => return Err("effect macro must occupy a numeric field"),
+                    ControlKind::Curve => return Err("curve macro must occupy a named curve field"),
+                }
                 rack.macros[index].used = true;
                 bindings.push((i, index, prefix.to_string()));
             }
@@ -122,8 +142,20 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
     if rack.macros.iter().any(|m| !m.used) { return Err("unused effect macro"); }
     // Check defaults at the widest supported clock and duration. Normal
     // graph planning revalidates the actual clock, keys and dependencies.
+    let inspect_curve = if rack.macros.iter().any(|m| matches!(&m.kind, ControlKind::Curve)) {
+        // With one or more bound stages, at most MAX_EFFECTS-1 distinct
+        // literal curves occupy scratch slots. Reuse one collision-free
+        // placeholder for every required curve during inspection only.
+        let mut name = "nora_inspect_curve".to_string();
+        for i in 0..effects::MAX_EFFECTS {
+            if !declared.contains(&name.as_str()) { break; }
+            name = format!("nora_inspect_{}", i);
+        }
+        routing::add_curve(&mut curves, &["curve", name.as_str(), "0:1000"], audio::MAX_FRAMES)?;
+        Some(name)
+    } else { None };
     let mut buses = routing::new();
-    rack.apply(&mut buses, &curves, "master", &[], audio::MAX_FRAMES)?;
+    rack.apply(&mut buses, &curves, "master", &[], audio::MAX_FRAMES, inspect_curve.as_deref())?;
     for effect in &buses[0].effects {
         if let routing::EffectSpec::Room(room) = effect { room.validate(96000)?; }
         else { let _ = effect.bind(96000)?; }
@@ -133,22 +165,37 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
 
 impl Preset {
     fn apply(&self, buses: &mut [routing::Bus], curves: &[routing::Curve], bus: &str,
-             overrides: &[&str], frames: usize) -> Result<(), &'static str> {
+             overrides: &[&str], frames: usize, inspect_curve: Option<&str>) -> Result<(), &'static str> {
         let mut values = [None; MAX_MACROS];
         for option in overrides {
             let (key, value) = option.split_once('=').ok_or("expected effect macro NAME=VALUE")?;
             let index = self.macros.iter().position(|m| m.name.as_str() == key).ok_or("unknown effect macro override")?;
             if values[index].is_some() { return Err("duplicate effect macro override"); }
-            let control = &self.macros[index];
-            let n = number(value)?;
-            if n < control.min || n > control.max { return Err("effect macro override outside declared range"); }
+            match &self.macros[index].kind {
+                ControlKind::Numeric { min, max, .. } => {
+                    let n = number(value)?;
+                    if n < *min || n > *max { return Err("effect macro override outside declared range"); }
+                }
+                ControlKind::Curve => {
+                    if !valid_symbol(value) { return Err("curve macro override must name a recipe curve"); }
+                }
+            }
             values[index] = Some(value);
         }
+        for (index, control) in self.macros.iter().enumerate() {
+            if values[index].is_none() {
+                values[index] = Some(match &control.kind {
+                    ControlKind::Numeric { default, .. } => default.as_str(),
+                    ControlKind::Curve => inspect_curve.ok_or("provide a recipe curve for every curve macro")?,
+                });
+            }
+        }
         for stage in &self.stages {
-            let replacements: Vec<String> = stage.bindings.iter().map(|(_, index, prefix)| {
-                let value = values[*index].unwrap_or(self.macros[*index].default.as_str());
-                format!("{}{}", prefix, value)
-            }).collect();
+            let mut replacements = Vec::with_capacity(stage.bindings.len());
+            for (_, index, prefix) in &stage.bindings {
+                let value = values[*index].ok_or("missing prepared effect macro")?;
+                replacements.push(format!("{}{}", prefix, value));
+            }
             let mut words = vec!["effect", bus];
             words.extend(stage.line.split_whitespace());
             for ((i, _, _), value) in stage.bindings.iter().zip(replacements.iter()) {
@@ -178,36 +225,33 @@ impl Preset {
             format!("\"{}\"", stage.line.split_whitespace().next().unwrap_or(""))
         }).collect();
         let sources: Vec<String> = self.sources().iter().map(|name| format!("\"{}\"", name)).collect();
-        let macros: Vec<String> = self.macros.iter().map(|m| {
-            format!("{{\"name\":\"{}\",\"default\":{},\"min\":{},\"max\":{}}}",
-                    m.name, m.default.parse::<f64>().unwrap_or(0.0), m.min, m.max)
-        }).collect();
-        let mut wet_curves: Vec<&str> = Vec::new();
-        for stage in &self.stages {
-            if let Some(name) = stage_wet_curve(stage.line.split_whitespace()) {
-                if !wet_curves.contains(&name) { wet_curves.push(name); }
+        let mut macros = Vec::new();
+        let mut curve_macros = Vec::new();
+        for m in &self.macros {
+            match &m.kind {
+                ControlKind::Numeric { default, min, max } => macros.push(
+                    format!("{{\"name\":\"{}\",\"default\":{},\"min\":{},\"max\":{}}}",
+                            m.name, default.parse::<f64>().unwrap_or(0.0), min, max)),
+                ControlKind::Curve => curve_macros.push(m.name.as_str()),
             }
         }
-        let curves = if wet_curves.is_empty() { String::new() }
-            else { format!(",\"wet_curves\":[\"{}\"]", wet_curves.join("\",\"")) };
-        let mut cutoff_curves=Vec::new();
-        for stage in &self.stages {
-            if let Some(name)=stage_cutoff_curve(stage.line.split_whitespace()) {
-                if !cutoff_curves.contains(&name) {cutoff_curves.push(name);}
+        let literal_curves = |prefix, field| {
+            let mut names = Vec::new();
+            for stage in &self.stages {
+                if let Some((p, name)) = stage_curve(stage.line.split_whitespace()) {
+                    if p == prefix && !name.starts_with('$') && !names.contains(&name) { names.push(name); }
+                }
             }
-        }
-        let moving=if cutoff_curves.is_empty() {String::new()}
-            else {format!(",\"cutoff_curves\":[\"{}\"]",cutoff_curves.join("\",\""))};
-        let mut width_curves=Vec::new();
-        for stage in &self.stages {
-            if let Some(name)=stage_width_curve(stage.line.split_whitespace()) {
-                if !width_curves.contains(&name) {width_curves.push(name);}
-            }
-        }
-        let width=if width_curves.is_empty() {String::new()}
-            else {format!(",\"width_curves\":[\"{}\"]",width_curves.join("\",\""))};
-        format!("{{\"effect\":1,\"stages\":[{}],\"macros\":[{}],\"sources\":[{}]{}{}{}}}",
-                stages.join(","),macros.join(","),sources.join(","),curves,moving,width)
+            if names.is_empty() { String::new() }
+            else { format!(",\"{}\":[\"{}\"]", field, names.join("\",\"")) }
+        };
+        let wet = literal_curves("wet_curve=", "wet_curves");
+        let moving = literal_curves("cutoff_curve=", "cutoff_curves");
+        let width = literal_curves("curve=", "width_curves");
+        let controls = if curve_macros.is_empty() { String::new() }
+            else { format!(",\"curve_macros\":[\"{}\"]", curve_macros.join("\",\"")) };
+        format!("{{\"effect\":1,\"stages\":[{}],\"macros\":[{}],\"sources\":[{}]{}{}{}{}}}",
+                stages.join(","), macros.join(","), sources.join(","), wet, moving, width, controls)
     }
 }
 
@@ -238,5 +282,5 @@ pub(crate) fn add(cache: &mut Vec<(String, Preset)>, buses: &mut [routing::Bus],
             cache.len() - 1
         }
     };
-    cache[index].1.apply(buses, curves, words[1], &words[4..], frames)
+    cache[index].1.apply(buses, curves, words[1], &words[4..], frames, None)
 }
