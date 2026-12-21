@@ -117,8 +117,24 @@ For example, `{"action":"archive_create","name":"NightMix-1.0.1.norie","manifest
 promotes an installed NightMix 1.0.0 manifest. The new archive uses the
 edited resources and preserved rights rows. This doesn't edit the old manifest,
 original archive or previous install. It doesn't need a copy of the original
-archive in the working root. If you edit music or processing, regenerate the
-declared playback master before sharing; the archive builder does not mix audio.
+archive in the working root. If you edit music or processing, render the
+edited recipe again. Inspect the declared master in the working root and use
+`nora_library replace` with its current `revision` and the new render's
+`artifact` handle before calling `archive_create`. Reuse the manifest's master
+basename and check the rights and notes still describe the new edition.
+
+The archive builder checks declared members and rights, not whether the playback
+master matches the edited arrangement. For a master exported by Nora, verify
+the saved archive before sharing. From the matching source checkout, run the
+[native cold-master verifier](../tools/verify_generated_project_master.py):
+
+    python3 -B tools/verify_generated_project_master.py --nora /absolute/path/to/nora --archive /path/to/NightMix-1.0.1.norie
+
+The verifier imports into a fresh directory and rerenders the score using the
+embedded WAV's format and channel count. It exits nonzero if they differ and
+never alters the input archive. Use this byte-for-byte check for native WAV
+masters, not externally mastered audio. Check distribution rights separately.
+
 Use `archive_replace` when you instead have the current archive and matching
 new manifest in the same root and need that archive's revision guard.
 
