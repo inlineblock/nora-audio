@@ -24,7 +24,8 @@ is not verified.
 ## What current source can do
 
 - Compose with reusable note patterns, tempo maps, procedural voices and sample
-  instruments with held sustains and pitch bends. [Run the generated pack lesson](docs/library.md).
+  instruments with held sustains and pitch bends. [Shape a single note](docs/note-amplitude.md)
+  without changing other notes on the same bus. [Run the generated pack lesson](docs/library.md).
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
 - Render a full mix through bounded streamed MCP eval. Nora reads PCM16,

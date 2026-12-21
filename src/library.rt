@@ -387,6 +387,7 @@ fn read_events(root: RefPath<'_>, name: &str, args: &Json) -> Check<String> {
     let mut next = "null".to_string();
     let mut page = Vec::new();
     let mut bends = Vec::new();
+    let mut amps = Vec::new();
     for (index, (tick,key,velocity,duration)) in reader.notes.iter().enumerate().skip(offset) {
         if *tick >= hi as u64 { break; }
         if *tick < lo as u64 { continue; }
@@ -395,10 +396,14 @@ fn read_events(root: RefPath<'_>, name: &str, args: &Json) -> Check<String> {
         if let Some(text) = reader.bends[index].as_ref().and_then(|s| s.strip_prefix("bend=")) {
             bends.push(format!("[{},{}]", index, quoted(text)));
         }
+        if let Some(text) = reader.amps[index].as_ref().and_then(|s| s.strip_prefix("amp=")) {
+            amps.push(format!("[{},{}]", index, quoted(text)));
+        }
     }
     let bends = if bends.is_empty() { String::new() } else { format!(",\"bends\":[{}]",bends.join(",")) };
-    receipt(name, &data, &format!(",\"ppq\":{},\"event_count\":{},\"events\":[{}],\"next_offset\":{}{}",
-        reader.ticks,reader.notes.len(),page.join(","),next,bends))
+    let amps = if amps.is_empty() { String::new() } else { format!(",\"amps\":[{}]",amps.join(",")) };
+    receipt(name, &data, &format!(",\"ppq\":{},\"event_count\":{},\"events\":[{}],\"next_offset\":{}{}{}",
+        reader.ticks,reader.notes.len(),page.join(","),next,bends,amps))
 }
 
 #[derive(Drop)]

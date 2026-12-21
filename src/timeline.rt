@@ -1,5 +1,5 @@
 // Plan each layer before touching the mix. No cropped or repeated PCM copies.
-use crate::{audio, pitch, recipe, resample, sustain};
+use crate::{audio, effects, note_amp, pitch, recipe, resample, sustain};
 
 pub(crate) struct Plan {
     pub source_count: usize,
@@ -11,6 +11,7 @@ pub(crate) struct Plan {
     pub sustain: Option<sustain::Loop>,
     pub bend: Option<pitch::Clock>,
     pub synth_bend: Option<pitch::Clock>,
+    pub amp: Option<note_amp::Prepared<effects::Automation>>,
 }
 
 impl Plan {
@@ -94,10 +95,13 @@ pub(crate) fn plan_shape(
     if layer.required_end.map_or(false, |required| required != end) {
         return Err("xfade must equal the exact overlap with preceding layer");
     }
-    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend, synth_bend })
+    let amp = if let Some(note) = &layer.note {
+        note.amp_clock(if sustain.is_some() { length - fade_out } else { length })?
+    } else { None };
+    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend, synth_bend, amp })
 }
 
-pub(crate) fn placement(layer: &recipe::Layer, plan: &Plan, index: usize) -> audio::Placement {
+pub(crate) fn placement<'a>(layer: &recipe::Layer, plan: &'a Plan, index: usize) -> audio::Placement<'a> {
     let crossfade = if layer.seam == 0 { 0 } else { layer.seam - 1 };
     audio::Placement {
         start: layer.start + index * plan.stride,
@@ -105,6 +109,7 @@ pub(crate) fn placement(layer: &recipe::Layer, plan: &Plan, index: usize) -> aud
         pan: layer.pan,
         fade_in: if index == 0 { layer.fade_in } else { crossfade },
         fade_out: if index + 1 == layer.plays { plan.fade_out } else { crossfade },
+        amp: plan.amp.as_ref(),
     }
 }
 
@@ -131,7 +136,7 @@ pub(crate) fn render_sustain(
         let pcm = sustain::Window::assemble(looped, plan.input_rate, channels, first, span, check,
             |start, len, window| load(start, len, window))?;
         let placed = audio::Placement { start: placement.start + step, gain: placement.gain,
-            pan: placement.pan, fade_in: placement.fade_in, fade_out: placement.fade_out };
+            pan: placement.pan, fade_in: placement.fade_in, fade_out: placement.fade_out, amp: placement.amp };
         if step != 0 { audio::resume_mix_layer(mix)?; }
         if let Some(filter) = filter {
             if let Some(clock) = &plan.bend {

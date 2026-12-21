@@ -33,7 +33,7 @@ pub(crate) struct Curve {
     points: Vec<(usize, i16)>,
 }
 
-fn progress(text: &str) -> Result<usize, &'static str> {
+pub(crate) fn progress(text: &str) -> Result<usize, &'static str> {
     const ERR: &str = "bend position must be 0..100 percent with up to four decimals";
     let (integer, decimal) = text.split_once('.').unwrap_or((text, ""));
     if integer.is_empty() || integer.len() > 3 || decimal.len() > 4

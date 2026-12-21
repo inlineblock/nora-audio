@@ -118,7 +118,7 @@ pub fn layer(
     mix: &mut Mix, source: &Audio, start: usize, gain: i64, pan: i64, fade: usize,
 ) -> Result<(), &'static str> {
     let frames = audio::pcm_frames(source)?;
-    let placement = Placement { start, gain, pan, fade_in: fade, fade_out: fade };
+    let placement = Placement { start, gain, pan, fade_in: fade, fade_out: fade, amp: None };
     layer_range(mix, source, 0, frames, &placement)
 }
 
@@ -377,7 +377,7 @@ pub fn selftest() -> Result<(), &'static str> {
     let scaled_peak = 2 * quiet_stats.peak;
     assert!(scaled_peak + 1 >= hot_stats.peak && scaled_peak <= hot_stats.peak + 1);
 
-    let placement = Placement { start: 1, gain: 1000, pan: 0, fade_in: 0, fade_out: 0 };
+    let placement = Placement { start: 1, gain: 1000, pan: 0, fade_in: 0, fade_out: 0, amp: None };
     let mut range = audio::mixer(48000, 10)?;
     // Crop entirely on one side of the discontinuity. The FIR must not pull
     // opposing samples from outside the requested source range.

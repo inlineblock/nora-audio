@@ -157,7 +157,7 @@ impl<'a> Score<'a> {
             let when = self.frame(at, offset, pattern.ticks, session.rate);
             if when >= session.frames as u64 { return Err("start frame outside mix"); }
             let end = self.frame(at, offset + length, pattern.ticks, session.rate);
-            let horizon = if pattern.bends[row].is_some() { crate::audio::MAX_FRAMES } else { session.frames };
+            let horizon = if pattern.bends[row].is_some() || pattern.amps[row].is_some() { crate::audio::MAX_FRAMES } else { session.frames };
             let duration = (end - when).max(1).min(horizon as u64) as usize;
             self.events.push(Event { line, name: words[1], bus: words.get(4).copied(),
                 when: when as usize, duration, key, velocity, bend_pattern: index, bend_row: row });
@@ -177,6 +177,7 @@ impl<'a> Score<'a> {
             pattern::play_note(instruments, session, event.name, event.when, event.key, event.velocity,
                 event.duration, event.bus,
                 self.patterns[event.bend_pattern].1.bends[event.bend_row].as_ref().map(|x| x.as_str()),
+                self.patterns[event.bend_pattern].1.amps[event.bend_row].as_ref().map(|x| x.as_str()),
                 event.line)
                 .map_err(|reason| recipe::Diagnostic::new(event.line, "pattern", reason))?;
         }

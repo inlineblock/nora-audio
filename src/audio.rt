@@ -47,12 +47,13 @@ pub struct Mix {
     layers: usize,
 }
 
-pub(crate) struct Placement {
+pub(crate) struct Placement<'a> {
     pub start: usize,
     pub gain: i64,
     pub pan: i64,
     pub fade_in: usize,
     pub fade_out: usize,
+    pub amp: Option<&'a crate::note_amp::Prepared<crate::effects::Automation>>,
 }
 
 pub struct Stats {
@@ -137,7 +138,7 @@ pub fn layer(
     mix: &mut Mix, source: &Audio, start: usize, gain: i64, pan: i64, fade: usize,
 ) -> Result<(), &'static str> {
     let count = pcm_frames(source)?;
-    let placement = Placement { start, gain, pan, fade_in: fade, fade_out: fade };
+    let placement = Placement { start, gain, pan, fade_in: fade, fade_out: fade, amp: None };
     layer_range(mix, source, 0, count, &placement)
 }
 
@@ -206,6 +207,7 @@ pub(crate) fn layer_window_from(
     let left_gain = gain * if pan > 0 { 1000 - pan } else { 1000 };
     let right_gain = gain * if pan < 0 { 1000 + pan } else { 1000 };
     let fade_out_start = play_frames - fade_out;
+    let mut amp = placement.amp.map(|amp| (amp, amp.sampler.reader(amp.gain_clock(cursor))));
     for frame in 0..count {
         if frame & 255 == 0 { check()?; }
         let play_at = cursor + frame;
@@ -219,6 +221,14 @@ pub(crate) fn layer_window_from(
             let remaining = (play_frames - play_at - 1) as i64;
             left = fade_sample(left, remaining, fade_out as i64);
             right = fade_sample(right, remaining, fade_out as i64);
+        }
+        if let Some((amp, shape)) = &mut amp {
+            let scale = shape.gain(amp.gain_clock(play_at));
+            if scale != 1.0 {
+                use crate::effects::{self, fmul};
+                left = effects::channel_output(fmul(effects::channel_input(left), scale))?;
+                right = effects::channel_output(fmul(effects::channel_input(right), scale))?;
+            }
         }
         let out = &mut mix.frames[start + frame];
         out.0 += left;
@@ -325,7 +335,7 @@ pub(crate) fn selftest_fidelity() -> Result<(), &'static str> {
     // Prove both all-positive overload and late cancellation at the largest
     // permitted source magnitude, layer count and gain, without huge fixtures.
     let maximum = 64 * FULL_SCALE_Q20;
-    let placement = Placement { start: 0, gain: 4000, pan: 0, fade_in: 0, fade_out: 0 };
+    let placement = Placement { start: 0, gain: 4000, pan: 0, fade_in: 0, fade_out: 0, amp: None };
     let mut overloaded = mixer(48000, 1)?;
     let mut cancelled = mixer(48000, 1)?;
     for i in 0..MAX_EVENTS {

@@ -8,6 +8,7 @@ pub(crate) struct Pattern {
     pub(crate) ticks: u64,
     pub(crate) notes: Vec<(u64, u8, u8, u64)>,
     pub(crate) bends: Vec<Option<String>>,
+    pub(crate) amps: Vec<Option<String>>,
 }
 
 fn number(word: &str, min: u64, max: u64) -> Result<u64, &'static str> {
@@ -15,26 +16,35 @@ fn number(word: &str, min: u64, max: u64) -> Result<u64, &'static str> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<Pattern, &'static str> {
-    let mut pattern = Pattern { ticks: 0, notes: Vec::new(), bends: Vec::new() };
+    let mut pattern = Pattern { ticks: 0, notes: Vec::new(), bends: Vec::new(), amps: Vec::new() };
     for line in text.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         if words.is_empty() || words[0].starts_with('#') { continue; }
         match words.as_slice() {
             ["pattern","1",ppq] if pattern.ticks == 0 => pattern.ticks = number(ppq, 1, 9600)?,
-            ["note",at,key,v,duration,..] if pattern.ticks > 0 && words.len() <= 6 => {
+            ["note",at,key,v,duration,..] if pattern.ticks > 0 && words.len() <= 7 => {
                 if pattern.notes.len() >= audio::MAX_EVENTS { return Err("pattern exceeds event budget"); }
                 let tick = number(at, 0, 100_000_000)?;
                 if pattern.notes.last().map_or(false, |prev| prev.0 > tick) { return Err("pattern notes must be in time order"); }
                 pattern.notes.push((tick, number(key,0,127)? as u8, number(v,1,127)? as u8,
                                     number(duration,1,100_000_000)?));
-                let bend = if let Some(option) = words.get(5) {
-                    let contour = option.strip_prefix("bend=").ok_or("expected bend=PERCENT:CENTS,...")?;
-                    let _ = crate::pitch::Curve::read(contour)?;
-                    Some((*option).to_string())
-                } else { None };
+                let mut bend = None;
+                let mut amp = None;
+                for option in &words[5..] {
+                    if let Some(contour) = option.strip_prefix("bend=") {
+                        if bend.is_some() { return Err("duplicate note bend"); }
+                        let _ = crate::pitch::Curve::read(contour)?;
+                        bend = Some((*option).to_string());
+                    } else if let Some(contour) = option.strip_prefix("amp=") {
+                        if amp.is_some() { return Err("duplicate note amplitude"); }
+                        let _ = crate::note_amp::Authored::read(contour, crate::pitch::progress)?;
+                        amp = Some((*option).to_string());
+                    } else { return Err("expected bend=PERCENT:CENTS,... or amp=PERCENT:MILLI,..."); }
+                }
                 pattern.bends.push(bend);
+                pattern.amps.push(amp);
             }
-            _ => return Err("expected pattern 1 TICKS_PER_BEAT then note TICK KEY VELOCITY DURATION_TICKS [bend=PERCENT:CENTS,...]"),
+            _ => return Err("expected pattern 1 TICKS_PER_BEAT then note TICK KEY VELOCITY DURATION_TICKS [bend=PERCENT:CENTS,...] [amp=PERCENT:MILLI,...]"),
         }
     }
     if pattern.notes.is_empty() { return Err("empty pattern"); }
@@ -58,23 +68,25 @@ pub(crate) fn place(instruments: &mut [instrument::Instrument], session: &mut re
     let frame = |tick: u64| ((tick * scale + denominator/2) / denominator) as usize;
     for (i, &(at, key, velocity, length)) in pattern.notes.iter().enumerate() {
         let offset = frame(at);
-        let horizon = if pattern.bends[i].is_some() { audio::MAX_FRAMES } else { session.frames };
+        let horizon = if pattern.bends[i].is_some() || pattern.amps[i].is_some() { audio::MAX_FRAMES } else { session.frames };
         let duration = (frame(at+length)-offset).max(1).min(horizon);
-        play_note(instruments, session, words[1], start + offset, key, velocity, duration, words.get(5).copied(), pattern.bends[i].as_ref().map(|s| s.as_str()), line)?;
+        play_note(instruments, session, words[1], start + offset, key, velocity, duration, words.get(5).copied(), pattern.bends[i].as_ref().map(|s| s.as_str()),
+            pattern.amps[i].as_ref().map(|s| s.as_str()), line)?;
     }
     Ok(pattern.notes.len())
 }
 
 pub(crate) fn play_note(instruments: &mut [instrument::Instrument], session: &mut recipe::Recipe,
                         name: &str, frame: usize, key: u8, velocity: u8, duration: usize,
-                        bus: Option<&str>, bend: Option<&str>, line: usize) -> Result<(), &'static str> {
+                        bus: Option<&str>, bend: Option<&str>, amp: Option<&str>, line: usize) -> Result<(), &'static str> {
     let when = frame.to_string();
     let midi = key.to_string();
     let strike = velocity.to_string();
     let gate = format!("duration={}", duration);
-    let mut values = ["note", name, &when, &midi, &strike, &gate, "", ""];
+    let mut values = ["note", name, &when, &midi, &strike, &gate, "", "", ""];
     let mut count = 6;
     if let Some(bus) = bus { values[count] = bus; count += 1; }
     if let Some(bend) = bend { values[count] = bend; count += 1; }
+    if let Some(amp) = amp { values[count] = amp; count += 1; }
     instrument::play(instruments, session, &values[..count], line)
 }

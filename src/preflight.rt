@@ -134,6 +134,7 @@ pub(crate) fn prepare(
     let mut frame_visits = script.frames;
     let mut filter_units = 0;
     let mut synth_units = 0;
+    let mut amp_units = 0;
     let mut voice_bytes_peak = 0;
     for layer in &script.layers {
         if let Some(voice) = layer.note.as_ref().and_then(|note| note.synth.as_ref()) {
@@ -142,6 +143,7 @@ pub(crate) fn prepare(
             synth_units += voice.work(plan.play_frames,plan.synth_bend.as_ref());
             voice_bytes_peak = voice_bytes_peak.max(plan.play_frames.min(block) * 8);
             frame_visits += plan.play_frames;
+            if plan.amp.is_some() { amp_units += plan.play_frames * 4; }
             prepared.push(stream::Prepared { source: None, plan });
             continue;
         }
@@ -152,6 +154,7 @@ pub(crate) fn prepare(
             .map_err(|reason| Diagnostic::layer(layer.line, reason))?;
         let frames = plan.play_frames * layer.plays;
         frame_visits += frames;
+        if plan.amp.is_some() { amp_units += frames * 4; }
         filter_units += if let Some(clock) = &plan.bend {
             crate::pitch::work(clock, frames, layout.channels, script.rate, layer.plays)
         } else { cli::filter_work(plan.input_rate, layout.channels, script.rate, frames, layer.plays) };
@@ -190,7 +193,7 @@ pub(crate) fn prepare(
     }
     // If a bank might fall out of cache, reserve reconstruction per window.
     if rates.len() > stream::MAX_RATE_BANKS { filter_units += extra_setup; }
-    if graph.frame_work + frame_visits * 4 + filter_units + synth_units * 4 > stream::WORK_UNITS {
+    if graph.frame_work + frame_visits * 4 + filter_units + synth_units * 4 + amp_units > stream::WORK_UNITS {
         return Err(Diagnostic::new(0, "work", "render exceeds weighted processing budget"));
     }
     if window_bytes > stream::READ_BYTES || window_peak > stream::WINDOW_BYTES {

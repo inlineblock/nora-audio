@@ -33,6 +33,7 @@ mod score;
 mod stream;
 mod sustain;
 mod pitch;
+mod note_amp;
 
 #[unconfined]
 fn main() {

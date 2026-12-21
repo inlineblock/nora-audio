@@ -1,6 +1,6 @@
 // Instruments compile to ordinary Nora layers. Only pitch and the note gate
 // need the recording's header; all other choices are fixed before rendering.
-use crate::{audio, file_open, pitch, recipe, routing, sustain, voice};
+use crate::{audio, effects, file_open, note_amp, pitch, recipe, routing, sustain, voice};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::RefPath;
@@ -18,6 +18,7 @@ pub(crate) struct Note {
     pub(crate) sustain: Option<sustain::Loop>,
     bend: Option<pitch::Curve>,
     bend_duration: usize,
+    amp: Option<note_amp::Authored>,
 }
 
 impl Note {
@@ -43,6 +44,16 @@ impl Note {
         if let Some(curve) = &self.bend {
             let hold = self.choke_at.unwrap_or(self.duration).min(self.duration);
             Ok(Some(pitch::Clock::new(curve, clock, self.bend_duration, hold)?))
+        } else { Ok(None) }
+    }
+
+    pub(crate) fn amp_clock(&self, natural_hold: usize) -> Result<Option<note_amp::Prepared<effects::Automation>>, &'static str> {
+        if let Some(amp) = &self.amp {
+            let hold = self.choke_at.unwrap_or(self.duration).min(self.duration).min(natural_hold);
+            Ok(Some(amp.prepare(self.bend_duration, hold, |points| {
+                effects::scalar_automation_through(points, 4000, audio::MAX_FRAMES,
+                    "note amplitude requires in-range frames and gain 0..4000 milli")
+            })?))
         } else { Ok(None) }
     }
 
@@ -290,6 +301,8 @@ pub(crate) fn play(
     let mut duration = None;
     let mut bend = None;
     let mut bend_seen = false;
+    let mut amp = None;
+    let mut amp_seen = false;
     let mut bus = None;
     for word in &words[5..] {
         let (field, value) = option(word)?;
@@ -307,8 +320,12 @@ pub(crate) fn play(
                 bend = pitch::Curve::read(value)?;
                 bend_seen = true;
             }
+            "amp" if !amp_seen => {
+                amp = note_amp::Authored::read(value, pitch::progress)?;
+                amp_seen = true;
+            }
             "bus" if bus.is_none() => bus = Some(routing::find(&recipe.buses, value).ok_or("unknown note bus")?),
-            _ => return Err("unknown or duplicate note option; use gain, pan, duration, bend or bus"),
+            _ => return Err("unknown or duplicate note option; use gain, pan, duration, bend, amp or bus"),
         }
     }
     if bend.is_some() && duration.is_none() { return Err("a bend needs an explicit note duration"); }
@@ -316,17 +333,25 @@ pub(crate) fn play(
         if curve.points() > pitch::POINT_BUDGET - recipe.bend_points { return Err("bend point memory budget exceeded"); }
         recipe.bend_points += curve.points();
     }
+    if let Some(curve) = &amp {
+        if duration.is_none() { return Err("non-unity note amplitude needs an explicit duration"); }
+        if curve.count() > pitch::POINT_BUDGET - recipe.bend_points {
+            return Err("note control point memory budget exceeded");
+        }
+        recipe.bend_points += curve.count();
+    }
     if let Some(model) = &instrument.model {
         let model_strike = model.strike(key, strike, instrument.strikes)?;
         instrument.strikes += 1;
         let gain = audio::rounded_ratio(gain.unwrap_or(1000) * strike as i64, 127);
+        if let Some(curve) = &amp { curve.validate_static_gain(gain)?; }
         let remaining = recipe.frames - start;
         recipe.layers.push(recipe::Layer {
             line, path: String::new(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
             resample: false, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
             plays: 1, seam: 0, from_previous: false, required_end: None,
             note: Some(Note { semitones: 0, duration: duration.unwrap_or(remaining).min(remaining),
-                release: 0, choke_at: None, synth: Some(model_strike), sustain: None, bend, bend_duration: duration.unwrap_or(remaining) }),
+                release: 0, choke_at: None, synth: Some(model_strike), sustain: None, bend, bend_duration: duration.unwrap_or(remaining), amp }),
         });
         return Ok(());
     }
@@ -337,6 +362,7 @@ pub(crate) fn play(
     let level = if instrument.recorded { 127 } else { strike as i64 };
     let gain = audio::rounded_ratio(gain.unwrap_or(1000) * take.gain * level, 127000);
     if gain < -4000 || gain > 4000 { return Err("combined instrument gain exceeds 4000"); }
+    if let Some(curve) = &amp { curve.validate_static_gain(gain)?; }
     if zone.choke != 0 {
         if let Some(index) = instrument.last[zone.choke] {
             let previous = &mut recipe.layers[index];
@@ -355,6 +381,7 @@ pub(crate) fn play(
         sustain: take.sustain,
         bend,
         bend_duration: duration.unwrap_or(remaining),
+        amp,
     };
     recipe.layers.push(recipe::Layer {
         line, path: take.path.to_string(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
