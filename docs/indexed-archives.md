@@ -89,7 +89,7 @@ ledger intact.
 
 | Action | Options (plus `name`) | Result |
 | --- | --- | --- |
-| `archive_create` | `manifest` (scoped UTF-8 .txt in assets) or inline `text` | New file in the asset root, never replace |
+| `archive_create` | `manifest` (scoped UTF-8 .txt in assets) or inline `text` | New file in the asset root, never replace; use a higher version with a scoped manifest to save an edited install |
 | `archive_inspect` | optional `member`, `members`, or `retired:true` | Local revision and indexed metadata, or the selected reuse plan; no audio |
 | `archive_members` | `offset` default 0, `limit` default 32, max 64 | Data-free member page + `next_offset` |
 | `archive_get_notes` | none | `{name,bytes,text}` from the declared and checksummed Markdown only; no files written |
@@ -106,6 +106,21 @@ Inline text must fit within the same MCP request framing and host manifest
 limits. For a larger manifest, use the scoped .txt file. Both inputs use the
 same parser, order, dependency and rights checks; a matching manifest writes
 the same archive bytes. Inline text is not saved as a separate resource.
+
+## Save an edited portable copy as a newer edition
+
+After `archive_import`, start the next tool session with its returned
+directory as assets. Edit the resources there. Use `archive_create` with
+`manifest:"MANIFEST.txt"` and a higher `version` to save a new archive
+under the exact `NAME-VERSION.norp` or `NAME-VERSION.norie` filename.
+For example, `{"action":"archive_create","name":"NightMix-1.0.1.norie","manifest":"MANIFEST.txt","version":"1.0.1"}`
+promotes an installed NightMix 1.0.0 manifest. The new archive uses the
+edited resources and preserved rights rows. This doesn't edit the old manifest,
+original archive or previous install. It doesn't need a copy of the original
+archive in the working root. If you edit music or processing, regenerate the
+declared playback master before sharing; the archive builder does not mix audio.
+Use `archive_replace` when you instead have the current archive and matching
+new manifest in the same root and need that archive's revision guard.
 
 Use the revision from `inspect` or `archive_inspect` with the exact name.
 It is a local stale-write guard built from opened-file metadata, not a

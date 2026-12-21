@@ -32,3 +32,29 @@ serializes same-file changes, while different pattern files remain independent.
 You can preflight an actual recipe with the destination instrument afterward:
 a pattern can contain valid MIDI notes that this particular instrument cannot
 play.
+
+## Reproduce a sparse edit
+
+[Glass Ladder](../examples/glass_ladder_edit.py) generates an original eight-bar exercise and four synthetic WAV
+tones locally. Its sampled instrument maps two touch layers and two alternating
+takes per key range. The script uses a revision from a bounded instrument page,
+then edits the same phrase in two ways. It verifies identical PCM for the two
+edited masters and an unchanged backing stem.
+
+```sh
+python3 -B examples/glass_ladder_edit.py --nora /absolute/path/to/nora --output ./glass-ladder
+```
+
+Use an output directory that does not exist yet. The generated `assets` directory
+contains the editable scores, patterns, instrument maps and source WAVs. The
+`outputs` directory holds the renders. The numeric receipt reports this
+generated example's request byte sizes, excluding handshake and render calls.
+
+In a separate native production check, replacing a two-bar recorded-guitar phrase
+with an atomic typed edit took **539 request bytes and 206 request tokens**, versus
+**3,177 bytes and 1,649 tokens** for a revision-guarded full-text replacement with
+the same PCM output. That is **87.5% fewer request tokens** for this sparse edit.
+For this comparison only, successful request objects were serialized as compact
+JSON plus a newline and counted independently with `tiktoken 0.12.0` /
+`o200k_base`. Both lengths matched the observed request lengths. This measures
+the edit calls, not discovery, replies, the whole workflow or billed tokens.

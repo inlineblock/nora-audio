@@ -622,21 +622,39 @@ fn reserve_edition(root: RefPath<'_>, target: &str, title: &Header<'_>, lim: &Li
     Ok(())
 }
 
+enum Edition<'a> {
+    Declared,
+    Replace(&'a str,[u32;3]),
+    Promote(&'a str),
+}
+
 #[unconfined]
 fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, raw: &mut impl BufRead, lim: &Limits,
-    replace: Option<(&str,[u32;3])>) -> Check<(File, u64, String)> {
+    edition: Edition<'_>) -> Check<(File, u64, String)> {
     let mut text = Vec::new();
     if !line(raw,&mut text)? { return Err("empty archive manifest"); }
-    let title = header(library::source(&text)?)?;
+    let mut title = header(library::source(&text)?)?;
     let extension = suffix(name)?;
     if (extension == ".norie") != title.entry.is_some() { return Err("archive filename does not match manifest"); }
-    let target=if let Some((id,old))=replace {
-        if title.name != id { return Err("replacement must keep the same archive identity"); }
-        if version_numbers(title.version)?<=old { return Err("replacement must increase the archive version"); }
-        versioned_name(&title,extension)
-    } else {
-        if !named_identity(&title,name,extension) { return Err("archive filename does not match manifest"); }
-        name.to_string()
+    let target=match edition {
+        Edition::Replace(id,old) => {
+            if title.name != id { return Err("replacement must keep the same archive identity"); }
+            if version_numbers(title.version)?<=old { return Err("replacement must increase the archive version"); }
+            versioned_name(&title,extension)
+        },
+        Edition::Promote(next) => {
+            if version_numbers(next)?<=version_numbers(title.version)? {
+                return Err("new edition must increase the manifest archive version");
+            }
+            title.version=next;
+            let target=versioned_name(&title,extension);
+            if name!=target { return Err("new edition requires its exact versioned archive filename"); }
+            target
+        },
+        Edition::Declared => {
+            if !named_identity(&title,name,extension) { return Err("archive filename does not match manifest"); }
+            name.to_string()
+        },
     };
     reserve_edition(root,&target,&title,lim,"cannot create archive; resource must not exist")?;
     let retired=root.join(RETIRED);
@@ -714,19 +732,19 @@ fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, raw: &mut i
 
 #[unconfined]
 fn archive_create(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &Json, lim: &Limits,
-    replace: Option<(&str,[u32;3])>) -> Check<String> {
+    edition: Edition<'_>) -> Check<String> {
     let (mut staged,size,target) = match (args.get("manifest"),args.get("text")) {
         (Some(_),None) => {
             let manifest = args.field("manifest").ok_or("expected manifest basename")?;
             if !file_open::scoped_name(manifest,".txt") { return Err("archive manifest must be a scoped .txt resource"); }
             let (source,n) = open_file(root,manifest,lim.manifest)?;
-            stage_bundle(root,scratch,name,&mut BufReader::new(source.take(n)),lim,replace)?
+            stage_bundle(root,scratch,name,&mut BufReader::new(source.take(n)),lim,edition)?
         },
         (None,Some(_)) => {
             let src = args.field("text").ok_or("expected inline archive manifest text")?;
             if src.is_empty() { return Err("empty archive manifest"); }
             if src.len() as u64 > lim.manifest { return Err("archive manifest exceeds configured byte limit"); }
-            stage_bundle(root,scratch,name,&mut src.as_bytes(),lim,replace)?
+            stage_bundle(root,scratch,name,&mut src.as_bytes(),lim,edition)?
         },
         _ => return Err("supply exactly one of manifest (.txt basename) or text (inline manifest)"),
     };
@@ -1263,8 +1281,15 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, scratch: Option<RefPa
     let _ = suffix(name)?;
     let lim = limits()?;
     if action == "archive_create" {
-        if !args.only(&["action","name","manifest","text"]) { return Err("unexpected archive_create option"); }
-        return archive_create(root,scratch.ok_or("archive create requires write access")?,name,args,&lim,None);
+        if !args.only(&["action","name","manifest","text","version"]) { return Err("unexpected archive_create option"); }
+        let edition=if args.get("version").is_none() { Edition::Declared }
+            else {
+                if args.get("manifest").is_none() || args.get("text").is_some() {
+                    return Err("saving a newer installed edition needs manifest, not inline text");
+                }
+                Edition::Promote(args.field("version").ok_or("expected new archive version string")?)
+            };
+        return archive_create(root,scratch.ok_or("archive create requires write access")?,name,args,&lim,edition);
     }
     if matches!(action,"archive_retire"|"archive_restore") {
         let _=scratch.ok_or("archive move requires write access")?;
@@ -1290,7 +1315,7 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, scratch: Option<RefPa
             let stage=scratch.ok_or("archive replace requires write access")?;
             guard_revision(&file,name,args)?;
             let prior=header(library::source(&head)?)?;
-            archive_create(root,stage,name,args,&lim,Some((prior.name,version_numbers(prior.version)?)))
+            archive_create(root,stage,name,args,&lim,Edition::Replace(prior.name,version_numbers(prior.version)?))
         },
         "archive_inspect" => {
             if args.get("members").is_some() {
