@@ -10,7 +10,7 @@ const COMMITTED: u8 = 2;
 #[derive(Clone, Drop)]
 pub(crate) struct Ticket(Arc<AtomicU8>);
 impl Ticket {
-    fn new() -> Self { Self(Arc::new(AtomicU8::new(RUNNING))) }
+    pub(crate) fn new() -> Self { Self(Arc::new(AtomicU8::new(RUNNING))) }
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         if self.0.load(Ordering::Relaxed) == CANCELLED_STATE { Err(CANCELLED) } else { Ok(()) }

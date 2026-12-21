@@ -29,6 +29,9 @@ const ANALYSIS_BLOCK_FRAMES: usize = 8192;
 const HANDLE_PREFIX: &str = "nora-output:";
 const RENDER_PREFIX: &str = "nora-render-";
 const PROTOCOL: &str = "2025-11-25";
+const EVAL_FIELDS: &[&str] = &["recipe", "recipe_file", "output", "format", "channels", "reel", "stems"];
+const PREVIEW_FIELDS: &[&str] = &["asset", "artifact", "start_frame", "frame_count", "delivery"];
+const ANALYZE_FIELDS: &[&str] = &["asset", "artifact", "start_frame", "frame_count", "bins", "rail_limit", "meters", "pitch"];
 const TOOLS: &[&str] = &[
     r#"{"name":"nora_spec","description":"Recipe reference and MCP limits.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
     r#"{"name":"nora_inspect","description":"Inspect a .nore effect preset, .nori instrument, source asset or render handle; FLAC inspection is metadata-only. Instruments return a source revision and bounded zone pages. Use the current revision with the next zone offset.","inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"offset":{"type":"integer","minimum":0,"description":"Only for .nori zone pages."},"limit":{"type":"integer","minimum":1,"maximum":64,"description":"Only for .nori zone pages."},"revision":{"type":"string","minLength":16,"maxLength":16,"description":"The .nori source revision from page 0. Required for a nonzero zone offset."}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
@@ -1876,6 +1879,30 @@ fn enqueue(q: &Queue, line: &[u8], initialized: &mut bool) -> String {
     }
 }
 
+fn eval_parameter_error(args: &Json) -> Option<&'static str> {
+    if args.get("recipe_file").is_none() && args.field("recipe").is_none() {
+        Some("Expected recipe")
+    } else if args.get("output").is_some() && args.field("output").is_none() {
+        Some("Expected output string")
+    } else { None }
+}
+
+#[unconfined]
+fn evaluate_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json, ticket: &Ticket) -> Result<String, &'static str> {
+    ticket.check().and_then(|_| render_options(args)).and_then(|options| {
+        with_recipe_source(assets, args, |src| {
+            if let Some(stems) = args.get("stems") {
+                if args.get("output").is_some() || args.get("reel").is_some() {
+                    return Err("stems cannot be combined with output or reel");
+                }
+                evaluate_stems(assets, outputs, src, stems, &options, ticket)
+            } else {
+                evaluate(assets, outputs, src, args.field("output"), &options, args.get("reel"), ticket)
+            }
+        })
+    })
+}
+
 #[unconfined]
 fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_queue::Job) -> String {
     let req = match frame(&job.line) { Ok(v) => v, Err(e) => return e };
@@ -1895,27 +1922,11 @@ fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_
         Some("nora_inspect") if args.only(&["asset", "artifact", "offset", "limit", "revision"]) => {
             inspect_selection(assets, outputs, args)
         },
-        Some("nora_eval") if args.only(&["recipe", "recipe_file", "output", "format", "channels", "reel", "stems"]) => {
-            if args.get("recipe_file").is_none() && args.field("recipe").is_none() {
-                return error(&id, -32602, "Expected recipe");
-            }
-            if args.get("output").is_some() && args.field("output").is_none() {
-                return error(&id, -32602, "Expected output string");
-            }
-            ticket.check().and_then(|_| render_options(args)).and_then(|options| {
-                with_recipe_source(assets, args, |src| {
-                    if let Some(stems) = args.get("stems") {
-                        if args.get("output").is_some() || args.get("reel").is_some() {
-                            return Err("stems cannot be combined with output or reel");
-                        }
-                        evaluate_stems(assets, outputs, src, stems, &options, ticket)
-                    } else {
-                        evaluate(assets, outputs, src, args.field("output"), &options, args.get("reel"), ticket)
-                    }
-                })
-            })
+        Some("nora_eval") if args.only(EVAL_FIELDS) => {
+            if let Some(reason) = eval_parameter_error(args) { return error(&id, -32602, reason); }
+            evaluate_selection(assets, outputs, args, ticket)
         },
-        Some("nora_preview") if args.only(&["asset", "artifact", "start_frame", "frame_count", "delivery"]) => {
+        Some("nora_preview") if args.only(PREVIEW_FIELDS) => {
             preview_selection(assets, outputs, args)
         },
         Some("nora_compare") if args.only(&["a", "b", "start_frame", "b_start_frame", "frame_count", "match_rms", "delivery"]) => {
@@ -1948,7 +1959,7 @@ fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_
             }
         },
         Some("nora_sweep") if args.only(&["recipe", "vary", "variants", "format", "channels"]) => sweep(assets, outputs, args, ticket),
-        Some("nora_analyze") if args.only(&["asset", "artifact", "start_frame", "frame_count", "bins", "rail_limit", "meters", "pitch"]) => {
+        Some("nora_analyze") if args.only(ANALYZE_FIELDS) => {
             analyze_selection(assets, outputs, args, ticket)
         },
         _ => return error(&id, -32602, "Unknown tool or invalid arguments"),
@@ -1959,8 +1970,30 @@ fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_
     }
 }
 
+pub(crate) enum LocalOperation { Library, Stems, Meters, Preview }
+
+// Runs one scoped media operation with the same parser, planner/decoder,
+// publication and output reports as MCP, but without a protocol or worker queue.
 #[unconfined]
-pub fn run(assets: &str, outputs: &str, writable: bool, command: Option<&str>) -> Result<(), &'static str> {
+fn local_media(assets: RefPath<'_>, outputs: RefPath<'_>, operation: LocalOperation, args: &Json) -> Result<String, &'static str> {
+    let ticket = Ticket::new();
+    match operation {
+        LocalOperation::Stems if args.only(EVAL_FIELDS) => {
+            if args.get("stems").is_none() { return Err("expected selected stems"); }
+            if let Some(reason) = eval_parameter_error(args) { return Err(reason); }
+            evaluate_selection(assets, outputs, args, &ticket)
+        }
+        LocalOperation::Meters if args.only(ANALYZE_FIELDS) => {
+            if !matches!(args.get("meters"), Some(Json::Bool(true))) { return Err("expected meters:true"); }
+            analyze_selection(assets, outputs, args, &ticket)
+        }
+        LocalOperation::Preview if args.only(PREVIEW_FIELDS) => preview_selection(assets, outputs, args),
+        _ => Err("unknown or invalid media arguments"),
+    }
+}
+
+#[unconfined]
+pub fn run(assets: &str, outputs: &str, writable: bool, command: Option<(LocalOperation, &str)>) -> Result<(), &'static str> {
     // Roots are selected by the host, not by MCP callers. Deploy them as
     // trusted directories, not shared writable directories for other users.
     let assets = std::fs::canonicalize(assets).map_err(|_| "invalid asset root")?;
@@ -1973,17 +2006,27 @@ pub fn run(assets: &str, outputs: &str, writable: bool, command: Option<&str>) -
         || assets.starts_with(outputs) || outputs.starts_with(assets) {
         return Err("asset and output roots must be distinct non-nested directories");
     }
-    if let Some(s) = command {
+    if let Some((operation, s)) = command {
         if s.len() > MAX_REQUEST { return Err("request exceeds framing limit"); }
+        let library = matches!(&operation, LocalOperation::Library);
+        let invalid = if library { "invalid library JSON" } else { "invalid media JSON" };
+        let scope = if library { JsonScope::Library } else { JsonScope::Ordinary };
         let mut parser = Parser { s, i: 0, values: 0, note_values: 0 };
-        let args = parser.value(0,JsonScope::Library).map_err(|_| "invalid library JSON")?;
-        if parser.values + parser.note_values > MAX_JSON_VALUES && !is_structural_patch(&args) {
-            return Err("invalid library JSON");
+        let args = parser.value(0,scope).map_err(|_| invalid)?;
+        if parser.values + parser.note_values > MAX_JSON_VALUES
+            && !(library && is_structural_patch(&args)) {
+            return Err(invalid);
         }
         parser.skip();
-        if parser.i != s.len() { return Err("extra data after library JSON"); }
-        let json = crate::library::run(assets, outputs, writable, &args, None,None)?;
-        return writeln!(std::io::stdout(), "{}", json).map_err(|_| "library stdout failed");
+        if parser.i != s.len() {
+            return Err(if library { "extra data after library JSON" } else { "extra data after media JSON" });
+        }
+        if library {
+            let json = crate::library::run(assets, outputs, writable, &args, None,None)?;
+            return writeln!(std::io::stdout(), "{}", json).map_err(|_| "library stdout failed");
+        }
+        let json = local_media(assets, outputs, operation, &args)?;
+        return writeln!(std::io::stdout(), "{}", json).map_err(|_| "media stdout failed");
     }
     serve(assets, outputs, writable)
 }
