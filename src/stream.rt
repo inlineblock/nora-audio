@@ -155,6 +155,9 @@ pub(crate) fn render_selected(
         selected.is_empty() || selected.iter().any(|i| *i >= script.buses.len()) {
         return Err("invalid stream plan");
     }
+    // Header-only preflight retained the opened source version. Decode and
+    // prepare each table exactly once after the complete job is accepted.
+    let tables=ready.wavetables.prepare(&check)?;
     let mut reads = Reads { budget: READ_BYTES, flac_work: flac::STREAM_WORK, cache: flac::Cache::new() };
     // Do not decode if the full session failed metadata-only preflight. Index
     // each source exactly once and charge all CRC reads/prediction to the job.
@@ -246,8 +249,11 @@ pub(crate) fn render_selected(
                         })?;
                     }
                 } else {
-                    let voice = layer.note.as_ref().and_then(|n| n.synth.as_ref()).ok_or("missing score voice")?;
-                    let pcm = voice.window(script.rate, cursor, count, ready.plan.synth_bend.as_ref(), ready.plan.synth_envelope.as_ref(), &check)?;
+                    let note=layer.note.as_ref().ok_or("missing score note")?;
+                    let voice=note.synth.as_ref().ok_or("missing score voice")?;
+                    let table=tables.get(voice.table())?;
+                    let pcm = voice.window(script.rate, cursor, count, ready.plan.synth_bend.as_ref(),
+                        ready.plan.synth_envelope.as_ref(),(table,note.authored_span()),&check)?;
                     audio::layer_window_from(mix, ready.plan.play_frames, cursor, count, &placement, &check, |offset| {
                         let value = pcm.sample_q20(offset - cursor);
                         (value, value)
@@ -265,6 +271,7 @@ pub(crate) fn render_selected(
         })?;
         position = end;
     }
+    tables.check_sources()?;
     for source in sources {
         if let Source::Wave { file, version: before, .. } = source {
             if version(file)? != *before { return Err("input WAV changed during render"); }
@@ -309,7 +316,7 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
     let prepare = || -> Result<(preflight::Plan, Vec<Source>), &'static str> {
         let mut sources = Vec::new();
         let limits = preflight::Limits { asset_bytes: 65536, job_bytes: 131072, decoded_bytes: 131072 };
-        let plan = preflight::prepare(&script, &limits, |name, _, _| {
+        let plan = preflight::prepare(&script, &limits,crate::wavetable_source::Bank::empty(), |name, _, _| {
             let pcm = sample(name, 0)?;
             let info = preflight::AssetLayout { rate: pcm.rate(), channels: pcm.channels(), frames: audio::pcm_frames(&pcm)?,
                 next_input_bytes: pcm.resident_bytes(), decoded_bytes: pcm.resident_bytes(), window_width: 0, flac_index_bytes: 0 };

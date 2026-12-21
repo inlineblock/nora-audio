@@ -1,18 +1,19 @@
 // Native parameterized finite and held voices. Pure data and fixed-point sound math;
 // no loader, executable, external dependency, or random system input.
-use crate::{held_profile, master, pitch};
+use crate::{held_profile, master, pitch, wavetable, wavetable_source};
 use std::sync::Arc;
 // Normalized phase-clock rate, not an audio resampling rate. A full octave still fits the shared clock.
 pub(crate) const PHASE_RATE: u32 = 48_000;
 pub(crate) const MAX_WORK: usize = 24_000_000;
 
 #[derive(Clone, Copy)]
-enum Kind { Pluck, Sub, Harmonic, Fm }
+enum Kind { Pluck, Sub, Harmonic, Fm, Wavetable }
 
 #[derive(Clone, Drop)]
 enum HeldOscillator {
     Additive(Arc<held_profile::Profile>),
     Fm(held_profile::Operator),
+    Wavetable(Arc<wavetable_source::Declaration>),
 }
 
 #[derive(Clone, Drop)]
@@ -35,11 +36,16 @@ impl Model {
             Some(&"sub") => Kind::Sub,
             Some(&"harmonic") => Kind::Harmonic,
             Some(&"fm") => Kind::Fm,
-            _ => return Err("voice must be pluck, sub, harmonic or fm"),
+            Some(&"wavetable") => Kind::Wavetable,
+            _ => return Err("voice must be pluck, sub, harmonic, fm or wavetable"),
         };
         let fm = matches!(kind, Kind::Fm);
         let additive = matches!(kind, Kind::Harmonic);
-        let held = fm || additive;
+        let table_kind=matches!(kind,Kind::Wavetable);
+        let held = fm || additive || table_kind;
+        let mut table=None;
+        let mut cycle=None;
+        let mut morph=None;
         let mut ratio_milli = 1000;
         let mut index_milli = 0;
         let mut model = Self { kind, low: 24, high: 84, attack_ms: if held { 14 } else { 3 },
@@ -54,6 +60,16 @@ impl Model {
                 model.oscillator = Some(HeldOscillator::Additive(Arc::new(held_profile::Profile::read(value)?)));
                 continue;
             }
+            if table_kind && name=="table" {
+                if table.is_some(){return Err("duplicate wavetable source");}
+                table=Some(value);
+                continue;
+            }
+            if table_kind && name=="morph" {
+                if morph.is_some(){return Err("duplicate wavetable morph");}
+                morph=Some(value);
+                continue;
+            }
             let n = value.parse::<u32>().map_err(|_| "voice values must be unsigned integers")?;
             let field = match name {
                 "low" if (12..=96).contains(&n) => { model.low = n as u8; 1 },
@@ -65,6 +81,7 @@ impl Model {
                 "sustain_milli" if held && n <= 1000 => { model.sustain_milli = n; 256 },
                 "ratio_milli" if fm && n > 0 && n <= u16::MAX as u32 => { ratio_milli = n as u16; 512 },
                 "index_milli" if fm && n <= u16::MAX as u32 => { index_milli = n as u16; 1024 },
+                "cycle" if table_kind => {cycle=Some(n as usize);2048},
                 "variation" if n <= 1000 => { model.variation = n; 64 },
                 "seed" => { model.seed = n; 128 },
                 _ => return Err("unknown voice parameter or value outside range"),
@@ -75,6 +92,11 @@ impl Model {
         if model.low > model.high { return Err("voice low exceeds high"); }
         if additive && model.oscillator.is_none() { return Err("harmonic voice needs partials=HARMONIC:WEIGHT"); }
         if fm { model.oscillator = Some(HeldOscillator::Fm(held_profile::Operator::new(ratio_milli,index_milli)?)); }
+        if table_kind {
+            let spec=wavetable_source::Declaration::new(table.ok_or("wavetable voice needs table=FILE.wav")?,
+                cycle.ok_or("wavetable voice needs cycle=FRAMES")?,morph.unwrap_or("0:0"))?;
+            model.oscillator=Some(HeldOscillator::Wavetable(Arc::new(spec)));
+        }
         Ok(model)
     }
 
@@ -86,7 +108,15 @@ impl Model {
     pub(crate) fn retained_profile_bytes(&self) -> usize {
         match &self.oscillator {
             Some(HeldOscillator::Additive(profile)) => profile.bytes() + 4 * core::mem::size_of::<usize>(),
+            Some(HeldOscillator::Wavetable(spec)) => spec.retained_bytes(),
             _ => 0, // FM operator data is inline in the Model; it makes no heap allocation.
+        }
+    }
+
+    pub(crate) fn table(&self)->Option<&wavetable_source::Declaration> {
+        match &self.oscillator {
+            Some(HeldOscillator::Wavetable(s))=>Some(s.as_ref()),
+            _=>None,
         }
     }
 
@@ -101,6 +131,12 @@ impl Model {
                 self.low,self.high,self.attack_ms,self.decay_ms,self.sustain_milli,self.release_ms,
                 patch.ratio_milli,patch.index_milli,patch.band_order(),self.variation,self.seed);
         }
+        if let Some(table)=self.table(){
+            let (from,to)=table.endpoints();
+            return format!("{{\"instrument\":1,\"voice\":\"wavetable\",\"keys\":[{},{}],\"table\":\"{}\",\"cycle\":{},\"morph\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"sustain_milli\":{},\"release_ms\":{},\"variation\":{},\"seed\":{}}}",
+                self.low,self.high,table.path(),table.cycle(),from,to,self.attack_ms,self.decay_ms,self.sustain_milli,
+                self.release_ms,self.variation,self.seed);
+        }
         let kind = if matches!(self.kind, Kind::Pluck) { "pluck" } else { "sub" };
         format!("{{\"instrument\":1,\"voice\":\"{}\",\"keys\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"release_ms\":{},\"brightness\":{},\"variation\":{},\"seed\":{}}}",
             kind, self.low, self.high, self.attack_ms, self.decay_ms, self.release_ms,
@@ -111,6 +147,7 @@ impl Model {
 fn millis(rate: u32, ms: u32) -> usize { (rate as usize * ms as usize + 500) / 1000 }
 
 impl Strike {
+    pub(crate) fn table(&self)->Option<&wavetable_source::Declaration> { self.model.table() }
     pub(crate) fn frames(&self, rate: u32) -> usize {
         if self.model.oscillator.is_some() { return 1; } // The held plan supplies the actual extent.
         millis(rate, self.model.attack_ms + self.model.decay_ms)
@@ -147,6 +184,10 @@ impl Strike {
             let cost = match kind {
                 HeldOscillator::Additive(profile) => 8 + profile.active(peak)?.len() * if bend.is_some() { 12 } else { 6 },
                 HeldOscillator::Fm(patch) => { patch.admit(peak)?; if bend.is_some() { 36 } else { 24 } }
+                HeldOscillator::Wavetable(_) => {
+                    if peak==0 || peak>=(1u64<<31) {return Err("wavetable fundamental must be below Nyquist");}
+                    if bend.is_some(){ 48 } else { 36 }
+                }
             };
             return frames.checked_mul(cost).ok_or("held voice work estimate exceeds integer range");
         }
@@ -158,16 +199,18 @@ impl Strike {
     // use the same mix placement, gate, room effects, pan and export path.
     pub(crate) fn render(&self, rate: u32, length: usize, bend: Option<&pitch::Clock>,
                          held: Option<&held_profile::Envelope>,
+                         wave_context:(Option<&wavetable::Prepared>,usize),
                          check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
-        self.window(rate, 0, length, bend, held, check)
+        self.window(rate, 0, length, bend, held, wave_context, check)
     }
 
     pub(crate) fn window(&self, rate: u32, first: usize, length: usize, bend: Option<&pitch::Clock>,
                          held: Option<&held_profile::Envelope>,
+                         wave_context:(Option<&wavetable::Prepared>,usize),
                          check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
         if let Some(kind) = &self.model.oscillator {
             let envelope = held.ok_or("missing held voice plan")?;
-            return self.held_window(rate, first, length, bend, envelope, kind, check);
+            return self.held_window(rate, first, length, bend, envelope, kind, wave_context, check);
         }
         if first > self.frames(rate) || length > self.frames(rate) - first { return Err("voice window exceeds note"); }
         check()?;
@@ -236,7 +279,7 @@ impl Strike {
 
     fn held_window(&self, rate: u32, first: usize, length: usize, bend: Option<&pitch::Clock>,
                    envelope: &held_profile::Envelope, kind: &HeldOscillator,
-                   check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
+                   wave_context:(Option<&wavetable::Prepared>,usize),check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
         if first > envelope.frames() || length > envelope.frames() - first { return Err("held voice window exceeds note"); }
         check()?;
         let peak = self.peak_step(rate,bend)?;
@@ -251,11 +294,15 @@ impl Strike {
         };
         let carrier = jitter(1);
         let modulator = jitter(2);
-        let (partials,normalization,fm) = match kind {
-            HeldOscillator::Additive(profile) => (profile.active(peak)?, profile.normalization() as i64, None),
+        let (partials,normalization,fm,table) = match kind {
+            HeldOscillator::Additive(profile) => (profile.active(peak)?, profile.normalization() as i64, None,None),
             HeldOscillator::Fm(operator) => {
                 operator.admit(peak)?;
-                (&[][..],1,Some((*operator,operator.mod_step(base) as u32)))
+                (&[][..],1,Some((*operator,operator.mod_step(base) as u32)),None)
+            }
+            HeldOscillator::Wavetable(spec) => {
+                let table=wave_context.0.ok_or("missing prepared wavetable")?;
+                (&[][..],1,None,Some((table,table.choose_band(peak)?,spec.as_ref())))
             }
         };
         let mut pitch = bend.map(|clock| clock.phase_provider(first,PHASE_RATE));
@@ -270,6 +317,14 @@ impl Strike {
                     start.wrapping_add(step.wrapping_mul(whole as u32)).wrapping_add(fract as u32)
                 } else { start.wrapping_add(step.wrapping_mul(age as u32)) }
             };
+            if let Some((table,band,spec))=table {
+                let morph=spec.coordinate(age,wave_context.1,envelope.note_off());
+                // Existing held envelope and absolute pitch phase; the table
+                // stores Q20 PCM already, unlike the Q15 sine carrier.
+                let raw=table.sample(band,phase(base as u32,carrier),morph);
+                samples.push((raw*envelope_level as i64 / held_profile::ONE as i64)*3/5);
+                continue;
+            }
             let sum = if let Some((operator,mod_step)) = fm {
                 let off = if operator.index_milli == 0 { 0 }
                     else { operator.deviation(sine(phase(mod_step,modulator))) };
@@ -299,7 +354,7 @@ fn step(key: u8, rate: u32) -> u64 {
 
 // Quarter-wave lookup and interpolation. Tables are source constants; every
 // supported platform performs the same exact integer phase evolution.
-fn sine(phase: u32) -> i64 {
+pub(crate) fn sine(phase: u32) -> i64 {
     const WAVE: [i64; 65] = [0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793, 12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530, 18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594, 23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790, 27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956, 30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971, 32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757, 32767];
     let quarter = phase >> 30;
     let forward = (phase & ((1 << 30) - 1)) as usize;

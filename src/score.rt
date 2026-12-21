@@ -170,8 +170,8 @@ impl<'a> Score<'a> {
             if section_end_frame.map_or(false, |boundary| when+(end-when).max(1)>boundary) {
                 return Err("selected take note or gate crosses its section end after frame rounding");
             }
-            let horizon = if pattern.bends[row].is_some() || pattern.amps[row].is_some() { crate::audio::MAX_FRAMES } else { session.frames };
-            let duration = (end - when).max(1).min(horizon as u64) as usize;
+            // Keep authored time until note planning clips playback to the mix.
+            let duration = (end - when).max(1).min(crate::audio::MAX_FRAMES as u64) as usize;
             self.events.push(Event { line, name: words[1], bus: words.get(4).copied(),
                 when: when as usize, duration, key, velocity, bend_pattern: index, bend_row: row });
         }

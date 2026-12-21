@@ -22,6 +22,8 @@ mod recipe;
 mod instrument;
 mod voice;
 mod held_profile;
+mod wavetable;
+mod wavetable_source;
 mod preset;
 mod preflight;
 mod timeline;

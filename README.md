@@ -35,6 +35,7 @@ is not verified.
   [check the root of a recorded sample](docs/sample-root.md) before mapping its notes.
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
+- [Morph a wavetable while a note holds](docs/wavetable.md). A shorter export keeps the same note clock.
 - [Route post-rack sends](docs/sends.md) to a shared return without printing an intermediate file.
 - [Edit selected notes without resending a whole pattern](docs/typed-note-crud.md) and
   [read a large instrument map by revision](docs/library.md#large-instruments).

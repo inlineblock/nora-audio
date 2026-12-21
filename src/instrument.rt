@@ -27,6 +27,7 @@ pub(crate) struct Note {
 }
 
 impl Note {
+    pub(crate) fn authored_span(&self)->usize { self.bend_duration }
     // Equal temperament, nearest Q24 rate factor for -12 through +12.
     // Use the same integer clock and anti-aliasing filter as regular layers.
     pub(crate) fn source_clock(&self, rate: u32) -> Result<u32, &'static str> {
@@ -355,6 +356,7 @@ impl Instrument {
 
     pub(crate) fn sources(&self) -> impl Iterator<Item=&str> {
         self.zones.iter().flat_map(|zone| zone.takes.iter().map(|take| take.path.as_str()))
+            .chain(self.model.as_ref().and_then(|voice|voice.table()).map(|decl|decl.path()).into_iter())
     }
 
     fn zone_summary(zone:&Zone) -> String {

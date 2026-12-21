@@ -10,10 +10,10 @@ use std::path::RefPath;
 
 const MAX_REQUEST: usize = 96 * 1024;
 const MAX_RECIPE: usize = 64 * 1024;
-const MAX_INPUT: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_CONTAINER: usize = 512 * 1024 * 1024;
 const MAX_RESIDENT_DECODED: usize = 48 * 1024 * 1024;
-const MAX_JOB_INPUT: usize = 48 * 1024 * 1024;
+pub(crate) const MAX_JOB_INPUT: usize = 48 * 1024 * 1024;
 const MAX_FRAMES: usize = 2_880_000;
 const MAX_BATCH: usize = 32;
 // Wide file sets are disk- and encoder-work-bound, independent of graph PCM.
@@ -400,7 +400,7 @@ pub(crate) fn audio_container_limit(name: &str) -> usize {
 }
 
 #[unconfined]
-fn open_source(dir: RefPath<'_>, name: &str) -> Result<(std::fs::File, usize), &'static str> {
+pub(crate) fn open_source(dir: RefPath<'_>, name: &str) -> Result<(std::fs::File, usize), &'static str> {
     if !source_name(name) { return Err("WAV or FLAC asset must be a portable basename"); }
     let limit = audio_container_limit(name) as u64;
     let path = dir.join(name);
@@ -946,7 +946,9 @@ fn plan_stream(assets: RefPath<'_>, script: &recipe::Recipe, ticket: Option<&Tic
     let mut sources = Vec::new();
     let limits = crate::preflight::Limits { asset_bytes: MAX_INPUT, job_bytes: MAX_JOB_INPUT,
                                            decoded_bytes: MAX_RESIDENT_DECODED };
-    let plan = crate::preflight::prepare(script, &limits, |name, left, resident| {
+    let tables=crate::wavetable_source::Bank::collect(script,assets,limits.asset_bytes,limits.job_bytes,
+        limits.decoded_bytes,stream::WORK_UNITS/4,None,&||ticket.map_or(Ok(()),|job|job.check()))?;
+    let plan = crate::preflight::prepare(script, &limits,tables, |name, left, resident| {
         if let Some(job) = ticket { job.check()?; }
         let (mut file, length) = open_source(assets, name)?;
         if flac_name(name) {
@@ -1050,14 +1052,18 @@ fn batch(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json, ticket: &Ticket
     // Operational failures are per take; the session still charges attempted work.
     let scripts = batch_recipes(args, assets, ticket)?;
     let options = render_options(args)?;
-    let mut input_budget = MAX_JOB_INPUT;
+    let input_budget=std::cell::Cell::new(MAX_JOB_INPUT);
     let mut flac_work = flac::MAX_JOB_DECODE_WORK;
-    let mut session = cli::RenderSession::new(|name: &str, resident|
-        load(assets, name, &mut input_budget, resident, &mut flac_work, ticket));
+    let mut session=cli::RenderSession::new(|name:&str,resident|{
+        let mut left=input_budget.get();
+        let r=load(assets,name,&mut left,resident,&mut flac_work,ticket);
+        input_budget.set(left);
+        r
+    });
     let mut staged = Vec::with_capacity(scripts.len());
     for script in &scripts {
         if ticket.check().is_err() { break; }
-        let result = session.render(script, || ticket.check())
+        let result = session.render(script,assets,&input_budget,||ticket.check())
             .and_then(|mix| stage_take(outputs, &mix, &options, ticket));
         staged.push(result);
     }
@@ -1299,15 +1305,19 @@ fn sweep(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json, ticket: &Ticket
     let rows = sweep_rows(args, &targets, script.frames, script.rate)?;
     // Preflight every row before publishing. Every row replaces every selected field.
     for row in &rows { set_sweep_values(&mut script, &targets, row)?; }
-    let mut input_budget = MAX_JOB_INPUT;
+    let input_budget=std::cell::Cell::new(MAX_JOB_INPUT);
     let mut flac_work = flac::MAX_JOB_DECODE_WORK;
-    let mut session = cli::RenderSession::new(|name: &str, resident|
-        load(assets, name, &mut input_budget, resident, &mut flac_work, ticket));
+    let mut session=cli::RenderSession::new(|name:&str,resident|{
+        let mut left=input_budget.get();
+        let r=load(assets,name,&mut left,resident,&mut flac_work,ticket);
+        input_budget.set(left);
+        r
+    });
     let mut staged = Vec::with_capacity(rows.len());
     for row in &rows {
         if ticket.check().is_err() { break; }
         let result = set_sweep_values(&mut script, &targets, row)
-            .and_then(|_| session.render(&script, || ticket.check()))
+            .and_then(|_| session.render(&script,assets,&input_budget,||ticket.check()))
             .and_then(|mix| stage_take(outputs, &mix, &options, ticket));
         staged.push(result);
     }

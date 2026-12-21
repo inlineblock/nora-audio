@@ -2,6 +2,7 @@
 // sample validity, effect headroom and room processor admission.
 use crate::{cli, flac, graph, master, recipe, room, routing, stream, timeline, wave};
 use recipe::Diagnostic;
+pub(crate) const SOURCE_SLOTS:usize=1024*1024/512;
 
 #[derive(Drop)]
 pub(crate) struct Limits {
@@ -58,6 +59,7 @@ impl AssetLayout {
 
 #[derive(Drop)]
 struct Headers {
+    table_slots:usize,
     indices: std::collections::BTreeMap<String, usize>,
     sources: Vec<(String, AssetLayout)>,
     input_bytes: usize,
@@ -71,7 +73,7 @@ impl Headers {
     ) -> Result<usize, &'static str> {
         if let Some(&index) = self.indices.get(name) { return Ok(index); }
         let index = self.sources.len();
-        if index >= 1024 * 1024 / 512 { return Err("source table exceeds metadata memory budget"); }
+        if index >= SOURCE_SLOTS - self.table_slots { return Err("source table exceeds metadata memory budget"); }
         let limit = limits.asset_bytes.min(limits.job_bytes - self.input_bytes);
         let mut left = limit;
         let layout = read(name, &mut left, limits.decoded_bytes - self.decoded_bytes)?;
@@ -90,6 +92,7 @@ impl Headers {
 
 #[derive(Drop)]
 pub(crate) struct Plan {
+    pub(crate) wavetables:crate::wavetable_source::Bank,
     pub(crate) graph: graph::Plan,
     pub(crate) work: Work,
     pub(crate) names: Vec<String>,
@@ -99,11 +102,13 @@ pub(crate) struct Plan {
 
 // One admission plan for header-only inspection and actual rendering.
 pub(crate) fn prepare(
-    script: &recipe::Recipe, limits: &Limits,
+    script: &recipe::Recipe, limits: &Limits,wavetables:crate::wavetable_source::Bank,
     mut read: impl FnMut(&str, &mut usize, usize) -> Result<AssetLayout, &'static str>,
 ) -> Result<Plan, Diagnostic> {
     let graph = graph::stream_plan(script).map_err(|reason| Diagnostic::new(0, "graph", reason))?;
-    let mut headers = Headers { indices: std::collections::BTreeMap::new(), sources: Vec::new(), input_bytes: 0, decoded_bytes: 0 };
+    let cost=wavetables.cost;
+    let mut headers = Headers { indices: std::collections::BTreeMap::new(), sources: Vec::new(),
+        input_bytes:cost.input,decoded_bytes:cost.resident,table_slots:cost.files };
     let mut room_effects = 0;
     let block = script.frames.min(crate::effects::MAX_BLOCK_FRAMES);
     let mut window_bytes = 0usize;
@@ -133,7 +138,7 @@ pub(crate) fn prepare(
 
     let mut frame_visits = script.frames;
     let mut filter_units = 0;
-    let mut synth_units = 0;
+    let mut synth_units = cost.work;
     let mut amp_units = 0;
     let mut voice_bytes_peak = 0;
     for layer in &script.layers {
@@ -216,12 +221,12 @@ pub(crate) fn prepare(
     let flac_fixed = if flac_index_bytes > 0 { flac::CACHE_BYTES + flac::SCRATCH_BYTES } else { 0 };
     let plays = stream::schedule(script, &prepared).map_err(|reason| Diagnostic::new(0, "schedule", reason))?;
     let work = Work {
-        assets: headers.sources.len(), input_bytes: headers.input_bytes + window_bytes,
+        assets: headers.sources.len()+cost.files, input_bytes: headers.input_bytes + window_bytes,
         decoded_bytes: headers.decoded_bytes + window_peak + flac_fixed,
         flac_index_bytes, flac_initial_work_upper,
         frame_visits, filter_units, synth_units, voice_bytes_peak, bus_units: graph.frame_work,
         bus_bytes_upper: block * script.buses.len() * 16, room_effects,
     };
     let names = headers.sources.into_iter().map(|(name, _)| name).collect();
-    Ok(Plan { work, graph, names, prepared, plays })
+    Ok(Plan { work, graph, names, prepared, plays,wavetables })
 }

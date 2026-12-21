@@ -82,8 +82,8 @@ pub(crate) fn place(instruments: &mut instrument::Bank, session: &mut recipe::Re
         if section_end.map_or(false,|end| offset+event_frames>end) {
             return Err("selected take note or gate crosses its section end after frame rounding");
         }
-        let horizon = if pattern.bends[i].is_some() || pattern.amps[i].is_some() { audio::MAX_FRAMES } else { session.frames };
-        let duration = event_frames.min(horizon);
+        // Keep authored time until note planning clips playback to the mix.
+        let duration = event_frames.min(audio::MAX_FRAMES);
         play_note(instruments, session, words[1], start + offset, key, velocity, duration, words.get(5).copied(), pattern.bends[i].as_ref().map(|s| s.as_str()),
             pattern.amps[i].as_ref().map(|s| s.as_str()), line)?;
     }
