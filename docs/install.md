@@ -16,7 +16,9 @@ A Linux x86-64 host can use rustup for the pinned target:
     ./nora selftest
 
 An already prepared official sysroot may instead be passed as
-`NORA_SYSROOT`. Verify the Rust distribution with its official publisher.
+`NORA_SYSROOT` to select the target libraries. The wrapper still needs the
+installed Rust 1.88.0 compiler and host linker. Verify the distribution
+with its official publisher.
 The project build script performs no downloads. It projects the checked-in
 Rattle source to Rust and builds a static Linux executable with optimization
 and overflow checks. Different SDK or compiler metadata can alter the

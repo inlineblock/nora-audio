@@ -5,7 +5,7 @@ not a folder of recordings. Install the appropriate [Nora executable](install.md
 The host must create two existing, trusted, non-nested directories and
 choose whether the agent can edit assets:
 
-    nora mcp --assets /absolute/inputs --outputs /absolute/renders --writable-assets
+    /absolute/path/to/nora mcp --assets /absolute/inputs --outputs /absolute/renders --writable-assets
 
 Omit --writable-assets for playback, preflight and read-only discovery.
 Render WAVs still go to the configured output root. Do not give unrelated
@@ -92,14 +92,20 @@ the host staging any media or manifest files.
 
 ## Verify and keep calls small
 
-    python3 -B tools/test_agent_quickstart.py --nora /absolute/path/to/nora
+From the current source checkout, test the complete author, render, pack
+and cold replay workflow with no host-staged media or manifest:
 
-Add --require-named-recipe to verify that the supplied executable supports
-this feature. The generated test checks that a named recipe and its inline
-form have the same preflight and exact WAV, plus the named master stem and
-the portable project's cold rerender. A bad source or a stale edit cannot
-publish a new output. The test writes only to disposable trusted roots
-and uses no external sounds or packages.
+    NORA=/absolute/path/to/nora python3 -B tools/test_native_first_run.py
+
+For a broader check of discovery, edits and named-recipe parity, run:
+
+    python3 -B tools/test_agent_quickstart.py --nora /absolute/path/to/nora --require-named-recipe
+
+The second harness checks named and inline preflight and exact WAV, stems,
+and the portable project's cold rerender. It explicitly stages a test master
+and manifest for part of that check. Both harnesses use disposable roots
+and no external sounds or packages. A bad source or stale edit cannot
+publish a new output.
 
 A checked Linux run on 5c1aa58 used 947 JSONL bytes for a bounded page plus
 one typed edit of a 161-note pattern, versus 11,141 bytes to read and replace

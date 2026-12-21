@@ -144,17 +144,29 @@ fn frames(word: &str) -> Result<u32, &'static str> {
 }
 
 fn gain_points(words: &[&str], mix_frames: usize) -> Result<Vec<GainPoint>, &'static str> {
+    resolved_points(words,mix_frames,false,|word|Ok(frames(word)? as u64))
+}
+
+fn resolved_points(
+    words: &[&str], mix_frames: usize, musical: bool,
+    mut resolve: impl FnMut(&str) -> Result<u64,&'static str>,
+) -> Result<Vec<GainPoint>, &'static str> {
+    let token=if musical { "expected curve TICK:MILLI" } else { "expected gain FRAME:MILLI" };
     if words.is_empty() || words.len() > effects::MAX_GAIN_POINTS {
-        return Err("gain requires 1..1024 FRAME:MILLI points");
+        return Err(if musical { "curve requires 1..1024 TICK:MILLI points" }
+                   else { "gain requires 1..1024 FRAME:MILLI points" });
     }
     let mut points = Vec::with_capacity(words.len());
     for word in words {
         let mut parts = word.split(':');
-        let frame = frames(parts.next().ok_or("expected gain FRAME:MILLI")?)? as usize;
-        let gain = parts.next().ok_or("expected gain FRAME:MILLI")?.parse::<u32>().map_err(|_| "invalid gain milli")?;
-        if parts.next().is_some() { return Err("expected gain FRAME:MILLI"); }
-        if frame >= mix_frames { return Err("gain point lies outside mix"); }
-        points.push(GainPoint { frame, gain_milli: gain });
+        let frame = resolve(parts.next().ok_or(token)?)?;
+        let gain = parts.next().ok_or(token)?.parse::<u32>().map_err(|_| "invalid gain milli")?;
+        if parts.next().is_some() { return Err(token); }
+        if frame >= mix_frames as u64 { return Err(if musical { "curve tick maps outside mix" } else { "gain point lies outside mix" }); }
+        if musical && points.last().map_or(false, |prior: &GainPoint| prior.frame as u64>=frame) {
+            return Err("curve ticks must map to strictly increasing mix frames; increase knot spacing");
+        }
+        points.push(GainPoint { frame:frame as usize, gain_milli:gain });
     }
     Ok(points)
 }
@@ -188,18 +200,38 @@ pub(crate) fn add_send(
     Ok(())
 }
 
-pub(crate) fn add_curve(curves: &mut Vec<Curve>, words: &[&str], mix_frames: usize) -> Result<(), &'static str> {
-    if words.len() < 3 || !valid_bus_name(words[1]) {
-        return Err("expected curve NAME FRAME:MILLI... using a 1..32 character name");
+fn curve_name<'a>(curves: &[Curve], words: &[&'a str], musical: bool) -> Result<&'a str,&'static str> {
+    if words.len() < (if musical { 4 } else { 3 }) || !valid_bus_name(words[1]) {
+        return Err(if musical { "expected curve NAME unit=tick TICK:MILLI... using a 1..32 character name" }
+                   else { "expected curve NAME FRAME:MILLI... using a 1..32 character name" });
     }
-    if curves.len() >= MAX_CURVES || curves.iter().any(|curve| curve.name.as_str() == words[1]) {
+    let name=words[1];
+    if curves.len() >= MAX_CURVES || curves.iter().any(|curve| curve.name.as_str()==name) {
         return Err("duplicate curve name or curve limit reached");
     }
-    let points = gain_points(&words[2..], mix_frames)?;
+    Ok(name)
+}
+
+fn store_curve(curves: &mut Vec<Curve>, name: &str, points: Vec<GainPoint>) -> Result<(),&'static str> {
     // Validate even unused definitions so diagnostics don't depend on routing.
     let _ = effects::gain_automation(&points)?;
-    curves.push(Curve { name: words[1].to_string(), points });
+    curves.push(Curve { name:name.to_string(), points });
     Ok(())
+}
+
+pub(crate) fn add_curve(curves: &mut Vec<Curve>, words: &[&str], mix_frames: usize) -> Result<(), &'static str> {
+    let name=curve_name(curves,words,false)?;
+    store_curve(curves,name,gain_points(&words[2..],mix_frames)?)
+}
+
+pub(crate) fn add_tick_curve(
+    curves: &mut Vec<Curve>, words: &[&str], mix_frames: usize,
+    resolve: impl FnMut(&str) -> Result<u64,&'static str>,
+) -> Result<(),&'static str> {
+    let name=curve_name(curves,words,true)?;
+    // Lower once. Sending, gain, wet, presets, and the renderer receive
+    // their normal frame-indexed knots; no per-block or per-voice conversion.
+    store_curve(curves,name,resolved_points(&words[3..],mix_frames,true,resolve)?)
 }
 
 fn curve_effect(curves: &[Curve], words: &[&str], mix_frames: usize) -> Result<EffectSpec, &'static str> {

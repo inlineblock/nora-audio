@@ -77,7 +77,7 @@ impl<'a> Score<'a> {
 
     pub(crate) fn tempo(&mut self, words: &[&str]) -> Result<(), &'static str> {
         if words.len() != 3 || self.ppq == 0 { return Err("define clock TICKS_PER_QUARTER, then tempo TICK BPM"); }
-        if self.used { return Err("write the full tempo map before tick placements and cues"); }
+        if self.used { return Err("write the full tempo map before tick placements and cues (including tick curves)"); }
         if self.points.len() >= MAX_POINTS { return Err("too many tempo points (maximum 128)"); }
         let at = tick(words[1])?;
         let period = micros(words[2])?;
@@ -112,9 +112,15 @@ impl<'a> Score<'a> {
         Ok(())
     }
 
-    pub(crate) fn cue(&mut self, value: &str, rate: u32, frames: usize) -> Result<usize, &'static str> {
+    // Beats address the same absolute project clock for notes, cues, and
+    // automation. No second tempo parser, rounding rule, or render clock.
+    pub(crate) fn anchor_frame(&mut self, value: &str, rate: u32) -> Result<u64, &'static str> {
         self.ready()?;
-        let at = self.frame(tick(value)?, 0, 1, rate);
+        Ok(self.frame(tick(value)?,0,1,rate))
+    }
+
+    pub(crate) fn cue(&mut self, value: &str, rate: u32, frames: usize) -> Result<usize, &'static str> {
+        let at = self.anchor_frame(value,rate)?;
         if at >= frames as u64 { return Err("cue frame outside mix"); }
         Ok(at as usize)
     }

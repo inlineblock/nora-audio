@@ -448,6 +448,10 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
                 header = true;
             }
             "bus" if header => routing::add_bus(&mut recipe.buses, &words, max_buses)?,
+            "curve" if header && words.get(2)==Some(&"unit=tick") => {
+                let rate=recipe.rate;
+                routing::add_tick_curve(&mut curves,&words,recipe.frames,|tick|score.anchor_frame(tick,rate))?;
+            },
             "curve" if header => routing::add_curve(&mut curves, &words, recipe.frames)?,
             "send" if header => routing::add_send(&mut recipe.buses, &curves, &words, &mut send_budget)?,
             "effect" if header && words.get(2) == Some(&"preset") => {

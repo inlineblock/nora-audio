@@ -22,7 +22,8 @@ cue Resolve tick=13440
   of `us` accepts an exact period of 150,000–3,000,000 microseconds per quarter
   note, such as an original MIDI tempo. BPM rounds to the nearest microsecond.
 - Start the tempo map at tick zero. Supply at most 128 increasing tempo points
-  before you use `tick=`. The first point need not be a bar boundary beyond
+  before the first tick placement, cue, or [beat-anchored effect curve](beat-curves.md).
+  The first point need not be a bar boundary beyond
   being at zero, and later changes can occur anywhere.
 - Clock placement sorts a track's notes by actual time before it picks
   alternate recordings or applies choke groups. Ties retain the order of
@@ -40,7 +41,7 @@ cue Resolve tick=13440
 A 7/8 pattern has three and a half quarter notes. A 4/4 pattern has four.
 Place them at those intervals with the same clock and their joint downbeat
 comes back after 28 quarter notes. The clock does not yet label bars, change
-meter, drive effect curves in beats, or represent continuous note expression.
+meter, or change the frame-linear interpolation of effect curves.
 The 512-event and existing mixer budgets still apply.
 
 ## Hear a polymeter with two changes
