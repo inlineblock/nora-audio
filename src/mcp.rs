@@ -31,7 +31,11 @@ const PROTOCOL: &str = "2025-11-25";
 const EVAL_FIELDS: &[&str] = &["recipe", "recipe_file", "output", "format", "channels", "reel", "stems"];
 const PREVIEW_FIELDS: &[&str] = &["asset", "artifact", "start_frame", "frame_count", "delivery"];
 const ANALYZE_FIELDS: &[&str] = &["asset", "artifact", "start_frame", "frame_count", "bins", "rail_limit", "meters", "pitch"];
+#[path = "mcp_diagnose.rs"]
+mod diagnose;
+
 const TOOLS: &[&str] = &[
+    diagnose::TOOL,
     r#"{"name":"nora_spec","description":"Recipe reference and MCP limits.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
     r#"{"name":"nora_inspect","description":"Inspect a .nore effect preset, .nori instrument, source asset or render handle; FLAC inspection is metadata-only. Instruments return a source revision and bounded zone pages. Use the current revision with the next zone offset.","inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"offset":{"type":"integer","minimum":0,"description":"Only for .nori zone pages."},"limit":{"type":"integer","minimum":1,"maximum":64,"description":"Only for .nori zone pages."},"revision":{"type":"string","minLength":16,"maxLength":16,"description":"The .nori source revision from page 0. Required for a nonzero zone offset."}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
     r#"{"name":"nora_preflight","description":"Validate one render recipe, its effects, instruments and selected WAV/FLAC headers without rendering or publishing. Reports first error with line/field or a compact work estimate; PCM is not checked. Optional stems checks selected bus taps and their exact aggregate WAV bytes without rendering. Supply recipe text or reference one existing local recipe_file.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"recipe_file":{"type":"string","minLength":6,"maxLength":96,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,90}\\.nora$","description":"Existing .nora basename in the configured asset root. Use this or recipe, not both."},"format":{"type":"string","enum":["pcm16","pcm24","float32"]},"channels":{"type":"integer","enum":[1,2]},"stems":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":32},"description":"Ordered declared bus names. Tap after that bus’s effects, before its parent; master is the final mix."}},"additionalProperties":false,"oneOf":[{"required":["recipe"]},{"required":["recipe_file"]}]}}"#,
@@ -1943,7 +1947,7 @@ fn classify(req: &Json) -> Class {
         Some("nora_preflight" | "nora_spec" | "nora_assets") => Class::Metadata,
         Some("nora_inspect") if params.get("arguments").and_then(|a| a.get("artifact")).is_none() => Class::Metadata,
         Some("nora_eval") if params.get("arguments").and_then(|a| a.get("output")).is_some() => Class::Named,
-        Some("nora_eval" | "nora_batch" | "nora_sweep" | "nora_analyze") => Class::Render,
+        Some("nora_eval" | "nora_batch" | "nora_sweep" | "nora_analyze" | "nora_diagnose") => Class::Render,
         _ => Class::Barrier,
     }
 }
@@ -2091,6 +2095,7 @@ fn execute(assets: &Path, outputs: &Path, writable: bool, job: &mcp_queue::Job) 
             }
         },
         Some("nora_sweep") if args.only(&["recipe", "vary", "variants", "format", "channels"]) => sweep(assets, outputs, args, ticket),
+        Some("nora_diagnose") if args.only(diagnose::FIELDS) => diagnose::run(assets, args, ticket),
         Some("nora_analyze") if args.only(ANALYZE_FIELDS) => {
             analyze_selection(assets, outputs, args, ticket)
         },

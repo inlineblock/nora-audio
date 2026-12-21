@@ -122,6 +122,22 @@ fn plan_with_limits(script:&recipe::Recipe,streaming:bool,work_limit:usize,check
 }
 
 impl Plan {
+    // Only follow compiled audio edges: an unrelated key still runs unchanged.
+    // The current check deliberately refuses a mute that would alter a declared
+    // key even if the signal would be masked or the edge gain later becomes zero.
+    pub(crate) fn diagnosis_reaches_key(&self, bus:usize)->bool {
+        let mut reached=[false;routing::MAX_BUSES];
+        reached[bus]=true; // caller selects an admitted layer's bus
+        for &i in &self.order {
+            if !reached[i]{continue;}
+            if self.key_readers[i]!=0{return true;}
+            let bus=&self.buses[i];
+            if let Some(parent)=bus.output{reached[parent]=true;}
+            for send in &bus.sends{reached[send.target]=true;}
+        }
+        false
+    }
+
     pub(crate) fn prepare_rooms(
         &mut self, work_left: usize,
         load: impl FnMut(&str, Option<usize>, usize) -> Result<room::Impulse, &'static str>,

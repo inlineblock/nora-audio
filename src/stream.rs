@@ -154,140 +154,277 @@ pub(crate) fn render(
 
 
 pub(crate) fn render_selected(
-    script: &recipe::Recipe, mut ready: preflight::Plan, sources: &mut [Source],
+    script: &recipe::Recipe, ready: preflight::Plan, sources: &mut [Source],
     block: usize, selected: &[usize], check: impl Fn() -> Result<(), &'static str>,
     mut emit: impl FnMut(usize, &[(i64, i64)]) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    if block == 0 || block > effects::MAX_BLOCK_FRAMES || sources.len() != ready.names.len() ||
-        selected.is_empty() || selected.iter().any(|i| *i >= script.buses.len()) {
-        return Err("invalid stream plan");
-    }
-    // Header-only preflight retained the opened source version. Decode and
-    // prepare each table exactly once after the complete job is accepted.
-    let tables=ready.wavetables.prepare(&check)?;
-    let mut reads = Reads { budget: READ_BYTES, flac_work: flac::STREAM_WORK, cache: flac::Cache::new() };
-    // Do not decode if the full session failed metadata-only preflight. Index
-    // each source exactly once and charge all CRC reads/prediction to the job.
-    for source in sources.iter_mut() {
-        if let Source::Flac { file, layout, length, index, version: before } = source {
-            let budget = &mut reads.budget;
-            *index = Some(flac::Index::build(layout, *length, &mut reads.flac_work, &check,
-                |offset, bytes| Reads::flac_read(budget, file, offset, bytes))?);
-            if version(file)? != *before { return Err("input FLAC changed while indexing"); }
+    let mut run = Running::prepare(script, ready, sources, block, selected, &check)?;
+    run.advance_to(script.frames, &check, &mut emit)?;
+    run.verify_inputs()
+}
+
+// Single-owner continuation within an already admitted job. Moving it at a
+// successful block boundary carries the original DSP and I/O state: no clocks,
+// paths, sources, FX, budget counters, or event order are reconstructed.
+// Nothing here serializes or outlives the checked job/session.
+struct Running<'a> {
+    script: &'a recipe::Recipe,
+    sources: &'a mut [Source],
+    selected: &'a [usize],
+    block: usize,
+    prepared: Vec<Prepared>,
+    play_order: Vec<Play>,
+    active: Vec<usize>,
+    at: usize,
+    position: usize,
+    signal: graph::StreamGraph,
+    reads: Reads,
+    tables: crate::wavetable_source::Prepared,
+    rate_cache: RateCache,
+    failed: bool,
+    mute: Option<usize>,
+}
+
+impl<'a> Running<'a> {
+    fn prepare(
+        script: &'a recipe::Recipe, mut ready: preflight::Plan, sources: &'a mut [Source],
+        block: usize, selected: &'a [usize], check: &impl Fn() -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
+        if block == 0 || block > effects::MAX_BLOCK_FRAMES || sources.len() != ready.names.len() ||
+            selected.is_empty() || selected.iter().any(|i| *i >= script.buses.len()) {
+            return Err("invalid stream plan");
         }
-    }
-    let names = &ready.names;
-    ready.graph.prepare_stream_rooms(room::MAX_ROOM_WORK, |path, out, remaining| {
-        check()?;
-        let i = names.iter().position(|name| name.as_str() == path).ok_or("missing room input")?;
-        let count = match &sources[i] {
-            Source::Cached(clip) => return room::Impulse::from_source(clip, script.rate, out, remaining),
-            Source::Wave { layout, .. } => room::impulse_frames(layout.rate, script.rate, layout.frames(), out)?,
-            Source::Flac { layout, .. } => room::impulse_frames(layout.rate, script.rate, layout.frames, out)?,
-        };
-        sources[i].visit(i, 0, count, &mut reads, &check, |pcm, _| room::Impulse::from_source(pcm, script.rate, out, remaining))
-    })?;
-    let play_order = &ready.plays;
-    let prepared = &ready.prepared;
-    let mut active = Vec::new();
-    let mut at = 0;
-    let mut position = 0;
-    let mut rate_cache = RateCache::empty();
-    let mut signal = graph::StreamGraph::new(ready.graph, block.min(script.frames))?;
-    while position < script.frames {
-        check()?;
-        let frames = block.min(script.frames - position);
-        let end = position + frames;
-        active.retain(|index: &usize| play_order[*index].end > position);
-        while at < play_order.len() && play_order[at].start < end {
-            active.push(at);
-            at += 1;
+        // Header-only preflight retained the opened source version. Decode and
+        // prepare each table exactly once after the complete job is accepted.
+        let tables=ready.wavetables.prepare(check)?;
+        let mut reads = Reads { budget: READ_BYTES, flac_work: flac::STREAM_WORK, cache: flac::Cache::new() };
+        // Do not decode if the full session failed metadata-only preflight. Index
+        // each source exactly once and charge all CRC reads/prediction to the job.
+        for source in sources.iter_mut() {
+            if let Source::Flac { file, layout, length, index, version: before } = source {
+                let budget = &mut reads.budget;
+                *index = Some(flac::Index::build(layout, *length, &mut reads.flac_work, check,
+                    |offset, bytes| Reads::flac_read(budget, file, offset, bytes))?);
+                if version(file)? != *before { return Err("input FLAC changed while indexing"); }
+            }
         }
-        signal.advance(frames, &check, |buses| {
-            for index in &active {
-                check()?;
-                let play = &play_order[*index];
-                let ready = &prepared[play.layer];
-                let layer = &script.layers[play.layer];
-                let mix = buses.get_mut(layer.bus).and_then(|b| b.as_mut()).ok_or("missing authored stream bus")?;
-                // schedule() already proved a per-frame contribution bound.
-                audio::reset_mix_layers(mix);
-                let start = play.start.max(position);
-                let cursor = start - play.start;
-                let count = play.end.min(end) - start;
-                let mut placement = timeline::placement(layer, &ready.plan, play.index);
-                placement.start = start - position;
-                if let Some(i) = ready.source {
-                    if ready.plan.sustain.is_some() {
-                        let channels = match &sources[i] {
-                            Source::Cached(clip) => clip.channels(),
-                            Source::Wave { layout, .. } => layout.channels,
-                            Source::Flac { layout, .. } => layout.channels,
-                        };
-                        let filter = if ready.plan.input_rate != script.rate || ready.plan.bend.is_some() {
-                            Some(rate_cache.get(ready.plan.processing_rate(), script.rate, ready.plan.bend.is_some())?)
-                        } else { None };
-                        timeline::render_sustain(mix, &ready.plan, &placement, channels, filter, cursor, count, &check,
-                            |first, span, window| sources[i].visit(i, first, span, &mut reads, &check,
-                                |pcm, origin| window.add(pcm, origin, first, span, &check)))?;
-                    } else if let Some(clock) = &ready.plan.bend {
-                        let filter = rate_cache.get(clock.max_rate, script.rate, true)?;
-                        let (relative, span) = filter.footprint_bend(clock, cursor, count, ready.plan.source_count);
-                        sources[i].visit(i, layer.source_in + relative, span, &mut reads, &check, |pcm, origin| {
-                            resample::segment_bend(mix, pcm, origin, layer.source_in, ready.plan.source_count,
-                                &placement, filter, clock, ready.plan.play_frames, cursor, count, &check)
-                        })?;
-                    } else if ready.plan.input_rate == script.rate {
-                        sources[i].visit(i, layer.source_in + cursor, count, &mut reads, &check, |pcm, origin| {
-                            let channels = pcm.channels() as usize;
-                            audio::layer_window_from(mix, ready.plan.play_frames, cursor, count, &placement, &check, |offset| {
-                                let at = (layer.source_in + offset - origin) * channels;
-                                let left = pcm.sample_q20(at);
-                                let right = if channels == 1 { left } else { pcm.sample_q20(at + 1) };
-                                (left, right)
-                            })
-                        })?;
+        let names = &ready.names;
+        ready.graph.prepare_stream_rooms(room::MAX_ROOM_WORK, |path, out, remaining| {
+            check()?;
+            let i = names.iter().position(|name| name.as_str() == path).ok_or("missing room input")?;
+            let count = match &sources[i] {
+                Source::Cached(clip) => return room::Impulse::from_source(clip, script.rate, out, remaining),
+                Source::Wave { layout, .. } => room::impulse_frames(layout.rate, script.rate, layout.frames(), out)?,
+                Source::Flac { layout, .. } => room::impulse_frames(layout.rate, script.rate, layout.frames, out)?,
+            };
+            sources[i].visit(i, 0, count, &mut reads, check, |pcm, _| room::Impulse::from_source(pcm, script.rate, out, remaining))
+        })?;
+        let signal = graph::StreamGraph::new(ready.graph, block.min(script.frames))?;
+        Ok(Self {
+            script, sources, selected, block, signal, reads, tables, prepared: ready.prepared,
+            play_order: ready.plays, active: Vec::new(), rate_cache: RateCache::empty(),
+            at: 0, position: 0, failed: false,
+            mute: None,
+        })
+    }
+
+    fn advance_to(
+        &mut self, through: usize, check: &impl Fn() -> Result<(), &'static str>,
+        emit: &mut impl FnMut(usize, &[(i64, i64)]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        if self.failed { return Err("cannot resume an incomplete stream"); }
+        if through < self.position || through > self.script.frames ||
+            (through != self.script.frames && through % self.block != 0) {
+            return Err("continuation requires a canonical stream block boundary");
+        }
+        // A partial DSP or sink failure invalidates the state; never retry a
+        // half-advanced chain, even if the absolute cursor was not incremented.
+        self.failed = true;
+        let script = self.script;
+        let block = self.block;
+        let selected = self.selected;
+        let sources = &mut *self.sources;
+        let prepared = &self.prepared;
+        let play_order = &self.play_order;
+        let active = &mut self.active;
+        let signal = &mut self.signal;
+        let reads = &mut self.reads;
+        let tables = &self.tables;
+        let rate_cache = &mut self.rate_cache;
+        let at = &mut self.at;
+        let mut position = self.position;
+        let mute = self.mute;
+        while position < through {
+            check()?;
+            let frames = block.min(script.frames - position);
+            let end = position + frames;
+            active.retain(|index: &usize| play_order[*index].end > position);
+            while *at < play_order.len() && play_order[*at].start < end {
+                active.push(*at);
+                *at += 1;
+            }
+            signal.advance(frames, check, |buses| {
+                for index in active.iter() {
+                    check()?;
+                    let play = &play_order[*index];
+                    let ready = &prepared[play.layer];
+                    let layer = &script.layers[play.layer];
+                    let mix = buses.get_mut(layer.bus).and_then(|b| b.as_mut()).ok_or("missing authored stream bus")?;
+                    // schedule() already proved a per-frame contribution bound.
+                    audio::reset_mix_layers(mix);
+                    let start = play.start.max(position);
+                    let cursor = start - play.start;
+                    let count = play.end.min(end) - start;
+                    let mut placement = timeline::placement(layer, &ready.plan, play.index);
+                    placement.start = start - position;
+                    if mute == Some(play.layer) { placement.gain = 0; }
+                    if let Some(i) = ready.source {
+                        if ready.plan.sustain.is_some() {
+                            let channels = match &sources[i] {
+                                Source::Cached(clip) => clip.channels(),
+                                Source::Wave { layout, .. } => layout.channels,
+                                Source::Flac { layout, .. } => layout.channels,
+                            };
+                            let filter = if ready.plan.input_rate != script.rate || ready.plan.bend.is_some() {
+                                Some(rate_cache.get(ready.plan.processing_rate(), script.rate, ready.plan.bend.is_some())?)
+                            } else { None };
+                            timeline::render_sustain(mix, &ready.plan, &placement, channels, filter, cursor, count, check,
+                                |first, span, window| sources[i].visit(i, first, span, reads, check,
+                                    |pcm, origin| window.add(pcm, origin, first, span, check)))?;
+                        } else if let Some(clock) = &ready.plan.bend {
+                            let filter = rate_cache.get(clock.max_rate, script.rate, true)?;
+                            let (relative, span) = filter.footprint_bend(clock, cursor, count, ready.plan.source_count);
+                            sources[i].visit(i, layer.source_in + relative, span, reads, check, |pcm, origin| {
+                                resample::segment_bend(mix, pcm, origin, layer.source_in, ready.plan.source_count,
+                                    &placement, filter, clock, ready.plan.play_frames, cursor, count, check)
+                            })?;
+                        } else if ready.plan.input_rate == script.rate {
+                            sources[i].visit(i, layer.source_in + cursor, count, reads, check, |pcm, origin| {
+                                let channels = pcm.channels() as usize;
+                                audio::layer_window_from(mix, ready.plan.play_frames, cursor, count, &placement, check, |offset| {
+                                    let at = (layer.source_in + offset - origin) * channels;
+                                    let left = pcm.sample_q20(at);
+                                    let right = if channels == 1 { left } else { pcm.sample_q20(at + 1) };
+                                    (left, right)
+                                })
+                            })?;
+                        } else {
+                            let filter = rate_cache.get(ready.plan.input_rate, script.rate, false)?;
+                            let (relative, span) = filter.footprint(cursor, count, ready.plan.source_count);
+                            sources[i].visit(i, layer.source_in + relative, span, reads, check, |pcm, origin| {
+                                resample::segment(mix, pcm, origin, layer.source_in, ready.plan.source_count,
+                                    &placement, filter, ready.plan.play_frames, cursor, count, check, |_| {})
+                            })?;
+                        }
                     } else {
-                        let filter = rate_cache.get(ready.plan.input_rate, script.rate, false)?;
-                        let (relative, span) = filter.footprint(cursor, count, ready.plan.source_count);
-                        sources[i].visit(i, layer.source_in + relative, span, &mut reads, &check, |pcm, origin| {
-                            resample::segment(mix, pcm, origin, layer.source_in, ready.plan.source_count,
-                                &placement, filter, ready.plan.play_frames, cursor, count, &check, |_| {})
+                        let note=layer.note.as_ref().ok_or("missing score note")?;
+                        let voice=note.synth.as_ref().ok_or("missing score voice")?;
+                        let pcm=timeline::voice_window(note,voice,&ready.plan,tables,rate_cache,
+                            script.rate,cursor,count,check)?;
+                        audio::layer_window_from(mix, ready.plan.play_frames, cursor, count, &placement, check, |offset| {
+                            let value = pcm.sample_q20(offset - cursor);
+                            (value, value)
                         })?;
                     }
-                } else {
-                    let note=layer.note.as_ref().ok_or("missing score note")?;
-                    let voice=note.synth.as_ref().ok_or("missing score voice")?;
-                    let pcm=timeline::voice_window(note,voice,&ready.plan,&tables,&mut rate_cache,
-                        script.rate,cursor,count,&check)?;
-                    audio::layer_window_from(mix, ready.plan.play_frames, cursor, count, &placement, &check, |offset| {
-                        let value = pcm.sample_q20(offset - cursor);
-                        (value, value)
-                    })?;
                 }
-            }
-            Ok(())
-        }, |buses, frames| {
-            for (sink, bus) in selected.iter().enumerate() {
-                check()?;
-                let mix = buses[*bus].as_ref().ok_or("missing stream tap")?;
-                emit(sink, &audio::mix_frames(mix)[..frames])?;
-            }
-            Ok(())
-        })?;
-        position = end;
-    }
-    tables.check_sources()?;
-    for source in sources {
-        if let Source::Wave { file, version: before, .. } = source {
-            if version(file)? != *before { return Err("input WAV changed during render"); }
+                Ok(())
+            }, |buses, frames| {
+                for (sink, bus) in selected.iter().enumerate() {
+                    check()?;
+                    let mix = buses[*bus].as_ref().ok_or("missing stream tap")?;
+                    emit(sink, &audio::mix_frames(mix)[..frames])?;
+                }
+                Ok(())
+            })?;
+            position = end;
         }
-        if let Source::Flac { file, version: before, .. } = source {
-            if version(file)? != *before { return Err("input FLAC changed during render"); }
-        }
+        self.position = position;
+        self.failed = false;
+        Ok(())
     }
-    Ok(())
+
+    fn verify_inputs(&self) -> Result<(), &'static str> {
+        if self.failed { return Err("cannot verify an incomplete stream"); }
+        self.tables.check_sources()?;
+        for source in self.sources.iter() {
+            if let Source::Wave { file, version: before, .. } = source {
+                if version(file)? != *before { return Err("input WAV changed during render"); }
+            }
+            if let Source::Flac { file, version: before, .. } = source {
+                if version(file)? != *before { return Err("input FLAC changed during render"); }
+            }
+        }
+        Ok(())
+    }
+
+    // One ordinary layer only, before it has fed any state. Its schedule and
+    // source reads stay present. The owning scoped diagnosis checks identity,
+    // protected edits, and whether this output reaches an explicit key.
+    fn mute_future_layer(&mut self, index: usize) -> Result<(), &'static str> {
+        if self.failed || self.mute.is_some() || self.position >= self.script.frames {
+            return Err("continuation is unavailable for a draft");
+        }
+        let layer = self.script.layers.get(index).ok_or("unknown continuation layer")?;
+        if layer.note.is_some() || layer.gain == 0 {
+            return Err("diagnosis needs an ordinary nonzero layer");
+        }
+        let mut exists = false;
+        for play in self.play_order.iter().filter(|p| p.layer == index) {
+            exists = true;
+            if play.start < self.position {
+                return Err("draft changes the already-rendered prefix");
+            }
+        }
+        if !exists { return Err("continuation layer never plays"); }
+        self.verify_inputs()?;
+        self.mute = Some(index);
+        Ok(())
+    }
 }
+
+// Output geometry is distinct from processing geometry. Retain native full
+// blocks, including the enclosing right block, even at non-grid endpoints.
+pub(crate) struct DiagnosticSpan {
+    start:usize,
+    end:usize,
+    through:usize,
+}
+
+impl DiagnosticSpan {
+    pub(crate) fn new(script:&recipe::Recipe,start:usize,count:usize,
+        prefix_limit:usize,output_limit:usize)->Result<Self,&'static str>{
+        if count==0 || count>output_limit {return Err("diagnosis window must be within its ten-second limit");}
+        let end=start.checked_add(count).filter(|&n|n<=script.frames)
+            .ok_or("diagnosis window lies outside the recipe")?;
+        let block=effects::MAX_BLOCK_FRAMES;
+        let through=end.checked_add((block-end%block)%block)
+            .ok_or("diagnosis block boundary overflow")?.min(script.frames);
+        if through>prefix_limit{return Err("diagnosis needs a longer exact prefix than admitted");}
+        Ok(Self{start,end,through})
+    }
+
+    pub(crate) fn through(&self)->usize{self.through}
+}
+
+pub(crate) fn diagnose_range(
+    script:&recipe::Recipe,ready:preflight::Plan,sources:&mut[Source],span:&DiagnosticSpan,
+    selected:&[usize],mute:Option<usize>,check:&impl Fn()->Result<(),&'static str>,
+    mut emit:impl FnMut(usize,usize,&[(i64,i64)])->Result<(),&'static str>,
+)->Result<(),&'static str>{
+    let mut run=Running::prepare(script,ready,sources,effects::MAX_BLOCK_FRAMES,selected,check)?;
+    if let Some(layer)=mute{run.mute_future_layer(layer)?;}
+    let mut block_start=0usize;
+    run.advance_to(span.through,check,&mut|sink,frames|{
+        let block_end=block_start+frames.len();
+        let start=span.start.max(block_start);
+        let end=span.end.min(block_end);
+        if start<end{ emit(sink,start,&frames[start-block_start..end-block_start])?; }
+        if sink+1==selected.len(){block_start=block_end;}
+        Ok(())
+    })?;
+    run.verify_inputs()
+}
+
 
 // The existing selftest will compare native output bytes and meters after
 // the candidate is compiled. Includes a resampled loop and keyed effect
