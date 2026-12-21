@@ -168,6 +168,22 @@ not pre-existing resources. As for other Nora writers, use trusted roots and
 restart/inspect an orphaned writer lock after an abrupt process exit. Import
 without `members` still opens a full independent archive directory.
 
+### Carry source credits into a new archive
+
+A selected attachment keeps the original checked claim in the asset
+root. To include that claim in a new pack or project, write a manifest
+row such as sample Brushes.wav attached-rights. The member role and
+exact file bytes must still match. Nora writes the original canonical
+row into the new archive; it leaves the working manifest untouched.
+This works after removing the earlier pack, and does not package
+anything you did not explicitly declare. The usual full license and
+origin row still works when you are declaring the rights yourself.
+
+Use audio nora_library inspect to see whether a retained claim is
+current. Its typed preview still redacts private origin details. The
+new archive carries the original raw claim, so confirm that it is
+appropriate to share before distributing it.
+
 Archive summaries include `notes` only when the archive declares notes.
 This is the scoped Markdown basename, never the content. Call
 `archive_get_notes` only when you want the whole Markdown text (no other

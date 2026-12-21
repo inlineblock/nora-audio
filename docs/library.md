@@ -66,6 +66,18 @@ as `recipe_file` in `nora_preflight` and `nora_eval`. Audition clips with
   proof of origin, or a defense against intentional collisions. Verify provenance
   and rights separately before sharing.
 
+## Large instruments
+
+File-backed .nori maps scale with how many key/velocity intervals and
+takes you add. Nora uses a bounded session planning budget and capped
+declaration length rather than fixed counts of tracks, zones, or takes.
+
+To browse a large map, use nora_inspect with its asset name and an offset
+and limit (at most 64 zones). Continue at next_offset when it is not null.
+Inspecting metadata does not load any recordings. If a map is too large
+for a whole-text MCP request, put the scoped file in the asset root or
+import it from an indexed archive.
+
 ## Patterns and sessions
 
 A `.norn` is independent of the destination instrument, song and tempo:

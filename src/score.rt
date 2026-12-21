@@ -129,14 +129,14 @@ impl<'a> Score<'a> {
     }
 
     #[unconfined]
-    pub(crate) fn place(&mut self, instruments: &[instrument::Instrument], session: &recipe::Recipe,
+    pub(crate) fn place(&mut self, instruments: &instrument::Bank, session: &recipe::Recipe,
                         words: &[&'a str], line: usize, assets: RefPath<'_>, remaining: usize) -> Result<usize, &'static str> {
         if !(words.len() == 4 || (words.len() == 5 && words[4].starts_with("bus=")))
             || !file_open::scoped_name(words[2], ".norn") {
             return Err("expected pattern INSTRUMENT FILE.norn tick=N [bus=NAME]");
         }
         let at = tick(words[3].strip_prefix("tick=").ok_or("expected tick=N")?)?;
-        if !instruments.iter().any(|i| i.name() == words[1]) { return Err("define an instrument before playing it"); }
+        if !instruments.contains(words[1]) { return Err("define an instrument before playing it"); }
         if let Some(bus) = words.get(4) {
             if routing::find(&session.buses, bus.strip_prefix("bus=").unwrap_or("")).is_none() { return Err("unknown note bus"); }
         }
@@ -165,7 +165,7 @@ impl<'a> Score<'a> {
         Ok(pattern.notes.len())
     }
 
-    pub(crate) fn finish(&mut self, instruments: &mut [instrument::Instrument],
+    pub(crate) fn finish(&mut self, instruments: &mut instrument::Bank,
                          session: &mut recipe::Recipe) -> Result<(), recipe::Diagnostic> {
         if self.ppq != 0 && self.points.is_empty() {
             return Err(recipe::Diagnostic::new(self.clock_line, "clock", "clock needs tempo at tick 0"));

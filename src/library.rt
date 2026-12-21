@@ -41,7 +41,7 @@ pub(crate) fn kind(name: &str) -> Check<&'static str> {
     else { Err("expected a portable .nori, .nore, .norn, .nora, .wav, .flac, .norp, .norie or .md basename") }
 }
 pub(crate) fn limit(tag: &str) -> usize {
-    match tag { "pack" => PACK, "audio" => AUDIO, "recipe" => 2 * TEXT, _ => TEXT }
+    match tag { "pack" => PACK, "audio" => AUDIO, "recipe" => 2 * TEXT, "instrument" => instrument::MAX_BYTES, _ => TEXT }
 }
 
 pub(crate) fn source(data: &[u8]) -> Check<&str> {
@@ -728,8 +728,11 @@ fn loose_audio_read(root: RefPath<'_>, name: &str, args: &Json, ticket: Option<&
     let mut clip=open_audio(root,name,false)?;
     validate_recording(&mut clip.file,name,clip.bytes,ticket)?;
     let hash=scan_recording(&mut clip,None,ticket)?;
+    let rights=if args.field("action")==Some("inspect") {
+        crate::archive::inspected_source_rights(root,name,clip.bytes as u64,hash)?
+    } else { String::new() };
     audio_unchanged(root,name,&clip)?;
-    receipt_digest(name,clip.bytes,hash,"")
+    receipt_digest(name,clip.bytes,hash,&rights)
 }
 
 #[unconfined]
@@ -975,6 +978,15 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args:
     if action == "get" || action == "inspect" {
         if !args.only(&["action", "name"]) { return Err("unexpected read option"); }
         if matches!(tag,"pack"|"project") { return crate::archive::inspect_bundle(root,name,action == "get"); }
+        if tag=="instrument" {
+            // File-backed instrument plans can exceed a whole-file JSON read.
+            // Use the same bounded metadata pages for large authored banks.
+            return describe(name,&read(root,name,TEXT).map_err(|reason| {
+                if reason=="empty, linked or oversized library resource" {
+                    "instrument text is empty, linked or too large; use nora_inspect zone pages for a large instrument"
+                } else { reason }
+            })?,action=="get");
+        }
         return describe(name, &read(root, name, PACK)?, action == "get");
     }
     if tag == "project" { return Err("use indexed archive actions for .norie"); }

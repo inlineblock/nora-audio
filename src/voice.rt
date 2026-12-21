@@ -69,6 +69,10 @@ impl Model {
         Ok(Strike { model: Model::clone(self), key, velocity, ordinal })
     }
 
+    pub(crate) fn retained_profile_bytes(&self) -> usize {
+        self.profile.as_ref().map_or(0, |profile| profile.bytes() + 4 * core::mem::size_of::<usize>())
+    }
+
     pub(crate) fn summary(&self) -> String {
         if let Some(profile) = &self.profile {
             return format!("{{\"instrument\":1,\"voice\":\"harmonic\",\"keys\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"sustain_milli\":{},\"release_ms\":{},\"partial_count\":{},\"profile_bytes\":{},\"variation\":{},\"seed\":{}}}",

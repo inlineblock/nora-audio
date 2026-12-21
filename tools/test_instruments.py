@@ -143,7 +143,16 @@ note v 75000 67 127 duration=9000
         render(header + bad + "\n", True)
     row = "zone 36 36 36 1 127 a.wav\n"
     song = header + "note d 0 36 127\n"
-    for bad in ("instrument 2\n"+row, "instrument 1\n", "instrument 1\n" + row * 257, "#" * 32769,
+    # A long authored map is not invalid merely because it contained a
+    # 257th equal-range alternate. Preserve the original one-take PCM.
+    bank.write_text("instrument 1\n"+row)
+    previous=render(song)
+    bank.write_text("instrument 1\n"+row*257)
+    info=rpc("inspect", {"asset":"kit.nori"})
+    assert info["zone_count"]==1 and info["zones"][0]["takes"]==257
+    assert render(song)==previous
+    for bad in ("instrument 2\n"+row, "instrument 1\n",
+                "instrument 1\n"+row+"#"+("x"*4096)+"\n",
                 "instrument 1\n" + row + "zone 36 38 36 40 80 b.wav\n",
                 "instrument 1\nzone 36 36 10 1 127 a.wav\n", "instrument 1\n"+row.replace("a.wav","../a.wav"),
                 "instrument 1\n"+row.rstrip()+" choke=0\n", "instrument 1\n"+row.rstrip()+" gain=4001\n"):

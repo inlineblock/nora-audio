@@ -1,9 +1,9 @@
 // Resolve bus names and dependencies once, outside the DSP loop.
-use crate::{audio, effects, recipe, room, routing};
+use crate::{audio, effects, recipe, room, routing, send};
 
 pub(crate) const MAX_BUS_WORK: usize = 64_000_000;
 pub(crate) const MAX_STREAM_BUS_WORK: usize = crate::stream::WORK_UNITS;
-const MAX_STREAM_EFFECT_STATE: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_STREAM_EFFECT_STATE: usize = 64 * 1024 * 1024;
 const MAX_GRAPH_STORAGE_FRAMES: usize = 8_388_608; // 128 MiB of stereo Q20 pairs
 
 #[derive(Drop)]
@@ -16,6 +16,7 @@ enum Stage {
 struct CompiledBus {
     stages: Vec<Stage>,
     output: Option<usize>,
+    sends: Vec<send::Send>,
     key: Option<usize>,
     process: bool,
 }
@@ -28,6 +29,7 @@ pub(crate) struct Plan {
     buses: Vec<CompiledBus>,
     key_readers: [usize; routing::MAX_BUSES],
     pub(crate) frame_work: usize,
+    send_state_bytes: usize,
     rooms: room::Assets,
 }
 
@@ -48,6 +50,7 @@ fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize)
     let mut compiled = Vec::with_capacity(count);
     let mut edges = [[false; routing::MAX_BUSES]; routing::MAX_BUSES];
     let mut per_frame_cost = 0;
+    let mut send_state_bytes = 0;
     let mut key_readers = [0; routing::MAX_BUSES];
     for (index, bus) in script.buses.iter().enumerate() {
         let output = match &bus.output_name {
@@ -59,6 +62,16 @@ fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize)
         if let Some(output) = output {
             edges[index][output] = true;
             per_frame_cost += 1;
+        }
+        let mut sends = Vec::new();
+        for edge in &bus.sends {
+            let points = edge.points.as_deref();
+            send_state_bytes += send::Authored::storage(points);
+            if send_state_bytes > MAX_STREAM_EFFECT_STATE { return Err("send controls exceed the shared graph state budget"); }
+            if !send::Authored::active(edge.milli, points) { continue; }
+            per_frame_cost += if points.is_some() { 6 } else { 3 };
+            edges[index][edge.target] = true;
+            sends.push(edge.compile()?);
         }
         let mut key = None;
         let mut stages = Vec::with_capacity(bus.effects.len());
@@ -81,7 +94,7 @@ fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize)
             per_frame_cost += 1;
         }
         if let Some(source) = key { key_readers[source] += 1; }
-        compiled.push(CompiledBus { stages, output, key, process: !bus.effects.is_empty() });
+        compiled.push(CompiledBus { stages, output, sends, key, process: !bus.effects.is_empty() });
     }
     let frame_work = script.frames.checked_mul(per_frame_cost).ok_or("bus graph effect work exceeds budget")?;
     if frame_work > work_limit { return Err("bus graph effect work exceeds budget"); }
@@ -104,7 +117,7 @@ fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize)
         ready[chosen] = true;
         order.push(chosen);
     }
-    Ok(Plan { rate: script.rate, frames: script.frames, order, buses: compiled, key_readers, frame_work, rooms: room::Assets::new() })
+    Ok(Plan { rate: script.rate, frames: script.frames, order, buses: compiled, key_readers, frame_work, send_state_bytes, rooms: room::Assets::new() })
 }
 
 impl Plan {
@@ -119,7 +132,7 @@ impl Plan {
         &mut self, work_left: usize,
         load: impl FnMut(&str, Option<usize>, usize) -> Result<room::Impulse, &'static str>,
     ) -> Result<usize, &'static str> {
-        self.prepare_rooms_limited(work_left, Some(MAX_STREAM_EFFECT_STATE), load)
+        self.prepare_rooms_limited(work_left, Some(MAX_STREAM_EFFECT_STATE - self.send_state_bytes), load)
     }
 
     fn prepare_rooms_limited(
@@ -249,6 +262,12 @@ impl Render {
                     run_effects(&mut chain, audio::mix_frames_mut(mix), None, check)?;
                 }
             }
+            // Observe the same post-rack buffer before any primary take.
+            for edge in &mut bus.sends {
+                ensure_mix(&mut self.mixes, edge.target, self.plan.rate, self.plan.frames)?;
+                let (dest, signal) = destination_and_source(&mut self.mixes, edge.target, index)?;
+                edge.apply(audio::mix_frames_mut(dest), audio::mix_frames(signal), 0, check)?;
+            }
             if let Some(output) = bus.output {
                 if key_readers[index] == 0 && self.mixes[output].is_none() {
                     // The first input can become the destination accumulator.
@@ -259,14 +278,7 @@ impl Render {
                 }
                 ensure_mix(&mut self.mixes, output, self.plan.rate, self.plan.frames)?;
                 let (destination, source) = destination_and_source(&mut self.mixes, output, index)?;
-                // Headroom stays well inside signed i64: each processed bus
-                // caps at 2^52 Q20; at most 16 such contributions can be routed
-                // once each along their unique ancestry.
-                for (i, (out, input)) in audio::mix_frames_mut(destination).iter_mut().zip(audio::mix_frames(source).iter()).enumerate() {
-                    if i & 4095 == 0 { check()?; }
-                    out.0 += input.0;
-                    out.1 += input.1;
-                }
+                send::primary(audio::mix_frames_mut(destination), audio::mix_frames(source), check)?;
                 // Keep only keys with pending consumers. Their source has
                 // already routed, so no consumer can need a released buffer.
                 if key_readers[index] == 0 { let _ = self.mixes[index].take(); }
@@ -320,7 +332,7 @@ impl StreamGraph {
         for index in &self.plan.order {
             check()?;
             let i = *index;
-            let bus = &self.plan.buses[i];
+            let bus = &mut self.plan.buses[i];
             if let Some(chain) = &mut self.effects[i] {
                 if let Some(key) = bus.key {
                     let (signal, keyed) = destination_and_source(&mut self.buffers, i, key)?;
@@ -330,12 +342,15 @@ impl StreamGraph {
                     chain.process(&mut audio::mix_frames_mut(signal)[..frames], None)?;
                 }
             }
+            for edge in &mut bus.sends {
+                let (dest, signal) = destination_and_source(&mut self.buffers, edge.target, i)?;
+                edge.apply(&mut audio::mix_frames_mut(dest)[..frames],
+                    &audio::mix_frames(signal)[..frames], self.next, check)?;
+            }
             if let Some(target) = bus.output {
                 let (next, current) = destination_and_source(&mut self.buffers, target, i)?;
-                for (to, from) in audio::mix_frames_mut(next)[..frames].iter_mut().zip(audio::mix_frames(current)[..frames].iter()) {
-                    to.0 += from.0;
-                    to.1 += from.1;
-                }
+                send::primary(&mut audio::mix_frames_mut(next)[..frames],
+                    &audio::mix_frames(current)[..frames], check)?;
             }
         }
         check()?;

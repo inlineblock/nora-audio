@@ -52,7 +52,7 @@ pub(crate) fn parse(text: &str) -> Result<Pattern, &'static str> {
 }
 
 #[unconfined]
-pub(crate) fn place(instruments: &mut [instrument::Instrument], session: &mut recipe::Recipe,
+pub(crate) fn place(instruments: &mut instrument::Bank, session: &mut recipe::Recipe,
                     words: &[&str], line: usize, assets: RefPath<'_>, remaining: usize) -> Result<usize, &'static str> {
     if !(words.len() == 5 || (words.len() == 6 && words[5].starts_with("bus=")))
         || !crate::file_open::scoped_name(words[2], ".norn") {
@@ -76,7 +76,7 @@ pub(crate) fn place(instruments: &mut [instrument::Instrument], session: &mut re
     Ok(pattern.notes.len())
 }
 
-pub(crate) fn play_note(instruments: &mut [instrument::Instrument], session: &mut recipe::Recipe,
+pub(crate) fn play_note(instruments: &mut instrument::Bank, session: &mut recipe::Recipe,
                         name: &str, frame: usize, key: u8, velocity: u8, duration: usize,
                         bus: Option<&str>, bend: Option<&str>, amp: Option<&str>, line: usize) -> Result<(), &'static str> {
     let when = frame.to_string();

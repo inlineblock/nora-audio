@@ -219,10 +219,11 @@ pub(crate) fn parse_stream(source: &str, assets: RefPath<'_>) -> Result<Recipe, 
 #[unconfined]
 fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events: usize, max_buses: usize) -> Result<Recipe, Diagnostic> {
     let mut recipe = Recipe { rate: 0, frames: 0, layers: Vec::new(), cues: Vec::new(), buses: routing::new(), bend_points: 0 };
-    let mut instruments = Vec::new();
+    let mut instruments = instrument::Bank::new();
     let mut score = crate::score::Score::new();
     let mut presets = Vec::new();
     let mut curves = Vec::new();
+    let mut send_budget = crate::graph::MAX_STREAM_EFFECT_STATE;
     let mut header = false;
     let mut used = 0;
     let mut notes = 0;
@@ -243,6 +244,7 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
             }
             "bus" if header => routing::add_bus(&mut recipe.buses, &words, max_buses)?,
             "curve" if header => routing::add_curve(&mut curves, &words, recipe.frames)?,
+            "send" if header => routing::add_send(&mut recipe.buses, &curves, &words, &mut send_budget)?,
             "effect" if header && words.get(2) == Some(&"preset") => {
                 crate::preset::add(&mut presets, &mut recipe.buses, &curves, &words, recipe.frames, assets)?;
             }

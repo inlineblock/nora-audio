@@ -93,11 +93,12 @@ pub(crate) struct Bus {
     pub(crate) name: String,
     pub(crate) output_name: Option<String>,
     pub(crate) effects: Vec<EffectSpec>,
+    pub(crate) sends: Vec<crate::send::Authored>,
 }
 
 pub(crate) fn new() -> Vec<Bus> {
     let mut buses = Vec::new();
-    buses.push(Bus { name: "master".to_string(), output_name: None, effects: Vec::new() });
+    buses.push(Bus { name: "master".to_string(), output_name: None, effects: Vec::new(), sends: Vec::new() });
     buses
 }
 
@@ -126,7 +127,7 @@ pub(crate) fn add_bus(buses: &mut Vec<Bus>, words: &[&str], max_buses: usize) ->
     }
     if find(buses, name).is_some() { return Err("duplicate or reserved bus name"); }
     if name == output { return Err("bus cannot route to itself"); }
-    buses.push(Bus { name: name.to_string(), output_name: Some(output.to_string()), effects: Vec::new() });
+    buses.push(Bus { name: name.to_string(), output_name: Some(output.to_string()), effects: Vec::new(), sends: Vec::new() });
     Ok(())
 }
 
@@ -156,6 +157,35 @@ fn gain_points(words: &[&str], mix_frames: usize) -> Result<Vec<GainPoint>, &'st
         points.push(GainPoint { frame, gain_milli: gain });
     }
     Ok(points)
+}
+
+pub(crate) fn add_send(
+    buses: &mut [Bus], curves: &[Curve], words: &[&str], remaining: &mut usize,
+) -> Result<(), &'static str> {
+    if !(words.len() == 4 || words.len() == 5) {
+        return Err("expected send SOURCE RETURN GAIN_MILLI [curve=NAME]");
+    }
+    let source = find(buses, words[1]).ok_or("unknown send source bus")?;
+    let target = find(buses, words[2]).ok_or("unknown send return bus")?;
+    if source == 0 || source == target || buses[source].output_name.as_deref() == Some(words[2]) {
+        return Err("send needs a distinct source and return beyond the primary route");
+    }
+    if buses[source].sends.iter().any(|s| s.target == target) { return Err("duplicate send route"); }
+    let milli = words[3].parse::<u32>().ok().filter(|v| *v <= 4000).ok_or("send gain must be 0..4000 milli")?;
+    let points = if let Some(option) = words.get(4) {
+        let name = option.strip_prefix("curve=").ok_or("expected send curve=NAME")?;
+        let curve = curves.iter().find(|c| c.name.as_str() == name).ok_or("unknown send curve; define it before use")?;
+        if curve.points.iter().any(|point| point.gain_milli > 1000) { return Err("send curve values must be 0..1000"); }
+        Some(curve.points.as_slice())
+    } else { None };
+    let active = crate::send::Authored::active(milli, points);
+    let retained = if active { points } else { None };
+    let bytes = crate::send::Authored::storage(retained);
+    if bytes > *remaining { return Err("send controls exceed the shared graph state budget"); }
+    *remaining -= bytes;
+    buses[source].sends.push(crate::send::Authored { target, milli: if active { milli } else { 0 },
+        points: retained.map(|p| p.to_vec()) });
+    Ok(())
 }
 
 pub(crate) fn add_curve(curves: &mut Vec<Curve>, words: &[&str], mix_frames: usize) -> Result<(), &'static str> {

@@ -31,6 +31,8 @@ is not verified.
   [Check the root of a recorded sample](docs/sample-root.md) before mapping its notes.
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
+- [Route post-rack sends](docs/sends.md) to a shared return without printing an intermediate file.
+- [Browse large instrument maps](docs/library.md#large-instruments) and [carry exact retained credits](docs/indexed-archives.md#carry-source-credits-into-a-new-archive) into a new project.
 - [Bring selected resources and their dependencies into an existing project](docs/indexed-archives.md#reuse-selected-resources-in-an-open-project).
 - Render a full mix through bounded streamed MCP eval. Nora reads PCM16,
   PCM24 and float32 WAV plus native mono/stereo 16-/24-bit FLAC. Full renders,

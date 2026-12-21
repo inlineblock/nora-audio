@@ -5,7 +5,8 @@ use crate::audio::SampleSource;
 
 // Per-job policy. Metadata is budgeted independently of signal length.
 // Reserve a KiB per expanded play (layer, name, plan, sorted intervals).
-pub(crate) const SCHEDULE_CAPACITY: usize = 16 * 1024 * 1024 / 1024;
+pub(crate) const PLAN_METADATA_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const SCHEDULE_CAPACITY: usize = PLAN_METADATA_BYTES / 1024;
 pub(crate) const WORK_UNITS: usize = 8_000_000_000;
 pub(crate) const READ_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub(crate) const WINDOW_BYTES: usize = 4 * 1024 * 1024;

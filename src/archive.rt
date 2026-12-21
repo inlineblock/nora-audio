@@ -495,6 +495,23 @@ impl Cursor {
     }
 }
 
+// Both full and selected import stream the same scoped instrument parser.
+#[unconfined]
+fn read_instrument_member(file: &mut File,e: &Entry,ticket: Option<&Ticket>) -> Check<crate::instrument::Instrument> {
+    if e.bytes>crate::instrument::MAX_BYTES as u64 { return Err("archive instrument exceeds planning metadata budget"); }
+    let mut parser=crate::instrument::Parser::new(crate::instrument::MAX_BYTES)?;
+    let mut code=Cursor::new(e.offset,e.bytes);
+    let mut buf=Vec::new();
+    let mut checksum=FNV_INIT;
+    while code.next(file,&mut buf,crate::instrument::LINE_BYTES)? {
+        selection_check(ticket)?;
+        checksum=sum(checksum,&buf);
+        parser.line(&buf)?;
+    }
+    if checksum!=e.hash { return Err("archive instrument checksum mismatch"); }
+    parser.finish()
+}
+
 // Validate deterministic manifest/index binding and the dependency graph.
 // Text sizes follow the existing *resource parser* budgets; binary member
 // sizes follow only the archive's configured total bytes. No audio decode.
@@ -543,6 +560,10 @@ fn check_metadata(file: &mut File, index: &Index, name: &str) -> Check<String> {
                 }
             }
             if hash != e.hash { return Err("archive recipe checksum mismatch"); }
+        }
+        else if tag == "instrument" {
+            let bank=read_instrument_member(file,&e,None)?;
+            for source in bank.sources() { let _=look(file,index,source)?; }
         }
         else {
             if e.bytes > library::limit(tag) as u64 { return Err("archive text member exceeds Nora text parser limit"); }
@@ -639,7 +660,16 @@ fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, raw: &mut i
     while line(raw,&mut text)? {
         let t = library::source(&text)?.trim();
         if t.is_empty() || t.starts_with("#") { continue; }
-        let r = row(t)?;
+        let mut fields=t.split_whitespace();
+        let claimed=match (fields.next(),fields.next(),fields.next(),fields.next()) {
+            (Some(role),Some(name),Some("attached-rights"),None) => {
+                let capture=read_source_claim(root,name)?.ok_or("no retained rights for this member")?;
+                if row(&capture.canonical)?.role!=role { return Err("retained rights do not match the declared member role"); }
+                Some(capture)
+            },
+            _ => None,
+        };
+        let r=match &claimed { Some(c)=>row(&c.canonical)?,None=>row(t)? };
         let lower = r.name.to_ascii_lowercase();
         if lower <= previous { return Err("archive manifest names must be ordered by ASCII-folded basename and unique"); }
         previous = lower;
@@ -656,6 +686,9 @@ fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, raw: &mut i
         grow(grow(end,manifest_bytes,lim.bytes)?,grow(record_bytes,FOOTER,lim.bytes)?,lim.bytes)?;
         let mut e = Entry { name:r.name.to_string(),offset,bytes,hash:0 };
         e.hash = transfer(&mut member,&mut archive,bytes,&mut buf)?;
+        if claimed.as_ref().map_or(false,|c|c.bytes!=bytes || c.checksum!=e.hash) {
+            return Err("retained rights are stale for the current resource bytes");
+        }
         let after = member.metadata().map_err(|_| "cannot recheck source after copying")?;
         if after.len() != bytes { return Err("member changed size during build"); }
         write(&mut index_file,&wire(&e))?;
@@ -857,6 +890,14 @@ fn selected_members(file: &mut File, index: &Index, head: &[u8], args: &Json, ti
             signature(file,e)?;
             continue;
         }
+        if *tag=="instrument" {
+            let bank=read_instrument_member(file,e,ticket)?;
+            for dep in bank.sources() {
+                selection_check(ticket)?;
+                sources.insert(dep.to_string());
+            }
+            continue;
+        }
         if e.bytes>library::limit(tag) as u64 { return Err("selected text exceeds Nora resource bound"); }
         seek(file,e.offset)?;
         let mut body=vec![0u8;e.bytes as usize];
@@ -936,6 +977,43 @@ fn rights_registry(folder: RefPath<'_>, create: bool) -> Check<bool> {
 
 fn authority(canonical: &str, entry: &Entry) -> String {
     format!("{:016x} {}\n{}",entry.hash,entry.bytes,canonical)
+}
+
+#[derive(Drop)]
+struct SourceClaim { checksum:u64, bytes:u64, canonical:String }
+
+#[unconfined]
+fn read_source_claim(root:RefPath<'_>,name:&str) -> Check<Option<SourceClaim>> {
+    if !matches!(library::kind(name)?,"audio"|"instrument"|"effect"|"pattern") {
+        return Err("retained rights require a scoped attached resource");
+    }
+    let folder=root.join(SOURCE_RIGHTS);
+    if !rights_registry(folder.as_path(),false)? { return Ok(None); }
+    let key=name.to_ascii_lowercase();
+    if !occupied(folder.join(key.as_str()).as_path())? { return Ok(None); }
+    let (mut f,n)=open_file(folder.as_path(),&key,(TEXT_LINE+64) as u64)?;
+    let mut data=vec![0u8;n as usize];
+    read(&mut f,&mut data)?;
+    let body=library::source(&data)?;
+    let (seal,canon)=body.split_once('\n').ok_or("invalid retained source-rights record")?;
+    let (c,b)=seal.split_once(' ').ok_or("invalid retained source-rights record")?;
+    let checksum=u64::from_str_radix(c,16).map_err(|_|"invalid retained source-rights checksum")?;
+    let bytes=b.parse::<u64>().map_err(|_|"invalid retained source-rights byte count")?;
+    let parsed=row(canon)?;
+    if seal!=format!("{:016x} {}",checksum,bytes) || parsed.name!=name || normalized(&parsed)!=canon {
+        return Err("retained source-rights canonical record does not match this member");
+    }
+    Ok(Some(SourceClaim{checksum,bytes,canonical:canon.to_string()}))
+}
+
+// Metadata only: the caller already measured the opened audio descriptor.
+// The original raw text never leaves this interface, even when reused.
+#[unconfined]
+pub(crate) fn inspected_source_rights(root:RefPath<'_>,name:&str,bytes:u64,checksum:u64) -> Check<String> {
+    let Some(known)=read_source_claim(root,name)? else { return Ok(String::new()); };
+    if known.checksum!=checksum || known.bytes!=bytes { return Ok(",\"attached_rights\":{\"state\":\"stale\"}".to_string()); }
+    let r=row(&known.canonical)?;
+    Ok(format!(",\"attached_rights\":{{\"state\":\"current\",\"role\":{},\"rights\":{}}}",quoted(r.role),rights(&r)))
 }
 
 #[unconfined]

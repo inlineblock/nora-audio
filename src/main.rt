@@ -10,6 +10,7 @@ mod moddelay;
 mod effects;
 mod drive;
 mod graph;
+mod send;
 mod routing;
 mod room;
 mod wave;
