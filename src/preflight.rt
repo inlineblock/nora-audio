@@ -1,0 +1,121 @@
+// Read only supported input layout metadata. Actual rendering remains the authority on
+// sample validity, effect headroom and room processor admission.
+use crate::{audio, cli, graph, master, recipe, room, routing, timeline, wave};
+use recipe::Diagnostic;
+
+#[derive(Drop)]
+pub(crate) struct Limits {
+    pub asset_bytes: usize,
+    pub job_bytes: usize,
+    pub decoded_bytes: usize,
+}
+
+#[derive(Drop)]
+pub(crate) struct Work {
+    pub assets: usize,
+    pub input_bytes: usize,
+    pub decoded_bytes: usize,
+    pub frame_visits: usize,
+    pub filter_units: usize,
+    pub bus_units: usize,
+    pub bus_bytes_upper: usize,
+    pub room_effects: usize,
+}
+
+#[derive(Drop)]
+pub(crate) struct AssetLayout {
+    pub rate: u32,
+    pub channels: u16,
+    pub frames: usize,
+    pub next_input_bytes: usize,
+    pub decoded_bytes: usize,
+}
+
+impl AssetLayout {
+    pub(crate) fn wav(layout: &wave::Layout) -> Self {
+        Self { rate: layout.rate, channels: layout.channels, frames: layout.frames(),
+            next_input_bytes: layout.sample_bytes,
+            decoded_bytes: master::decoded_bytes(layout.sample_bytes, &layout.format) }
+    }
+}
+
+#[derive(Drop)]
+struct Headers {
+    sources: Vec<(String, AssetLayout)>,
+    input_bytes: usize,
+    decoded_bytes: usize,
+}
+
+impl Headers {
+    fn resolve(
+        &mut self, name: &str, limits: &Limits,
+        read: &mut impl FnMut(&str, &mut usize) -> Result<AssetLayout, &'static str>,
+    ) -> Result<usize, &'static str> {
+        for (index, (path, _)) in self.sources.iter().enumerate() {
+            if path.as_str() == name { return Ok(index); }
+        }
+        let index = self.sources.len();
+        if index >= audio::MAX_LAYERS { return Err("session source count limit exceeded"); }
+        let limit = limits.asset_bytes.min(limits.job_bytes - self.input_bytes);
+        let mut left = limit;
+        let layout = read(name, &mut left)?;
+        if layout.next_input_bytes > left { return Err("asset or cumulative job input exceeds byte limit"); }
+        let decoded = layout.decoded_bytes;
+        if decoded > limits.decoded_bytes - self.decoded_bytes {
+            return Err("session decoded PCM byte limit exceeded");
+        }
+        self.input_bytes += limit - left + layout.next_input_bytes;
+        self.decoded_bytes += decoded;
+        self.sources.push((name.to_string(), layout));
+        Ok(index)
+    }
+}
+
+pub(crate) fn estimate(
+    script: &recipe::Recipe, limits: &Limits,
+    mut read: impl FnMut(&str, &mut usize) -> Result<AssetLayout, &'static str>,
+) -> Result<Work, Diagnostic> {
+    let graph = graph::plan(script).map_err(|reason| Diagnostic::new(0, "graph", reason))?;
+    let mut headers = Headers { sources: Vec::new(), input_bytes: 0, decoded_bytes: 0 };
+    let mut room_effects = 0;
+    // Match render admission order: reverb inputs reserve space before clip inputs.
+    for bus in &script.buses {
+        for effect in &bus.effects {
+            if let routing::EffectSpec::Room(spec) = effect {
+                room_effects += 1;
+                if let room::Spec::Reverb { path, out, .. } = spec {
+                    let index = headers.resolve(path, limits, &mut read)
+                        .map_err(|reason| Diagnostic::new(0, "reverb asset", reason))?;
+                    let layout = &headers.sources[index].1;
+                    room::impulse_frames(layout.rate, script.rate, layout.frames, *out)
+                        .map_err(|reason| Diagnostic::new(0, "reverb", reason))?;
+                }
+            }
+        }
+    }
+
+    let mut frame_visits = script.frames;
+    let mut filter_units = 0;
+    for layer in &script.layers {
+        let index = headers.resolve(&layer.path, limits, &mut read)
+            .map_err(|reason| Diagnostic::new(layer.line, "asset", reason))?;
+        let layout = &headers.sources[index].1;
+        let plan = timeline::plan_shape(script, layout.frames, layout.rate, layer)
+            .map_err(|reason| Diagnostic::layer(layer.line, reason))?;
+        let frames = plan.play_frames * layer.plays;
+        if frames > cli::MAX_FRAME_VISITS - frame_visits {
+            return Err(Diagnostic::new(layer.line, "frame visits", "session mix frame limit exceeded"));
+        }
+        let work = cli::filter_work(layout.rate, layout.channels, script.rate, frames, layer.plays);
+        if work > cli::MAX_FILTER_WORK - filter_units {
+            return Err(Diagnostic::new(layer.line, "resampling work", "session resampling work limit exceeded"));
+        }
+        frame_visits += frames;
+        filter_units += work;
+    }
+    Ok(Work {
+        assets: headers.sources.len(), input_bytes: headers.input_bytes, decoded_bytes: headers.decoded_bytes,
+        frame_visits, filter_units, bus_units: graph.frame_work,
+        bus_bytes_upper: script.frames * script.buses.len() * 16, room_effects,
+    })
+}

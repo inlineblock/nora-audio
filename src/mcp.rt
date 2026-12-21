@@ -1,0 +1,1398 @@
+use crate::{analysis, audio, cli, flac, master, recipe, wave};
+use crate::file_open::{flac_name, source_name, wav_name};
+use crate::audio::SampleSource;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::collections::BTreeSet;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::RefPath;
+
+const MAX_REQUEST: usize = 96 * 1024;
+const MAX_RECIPE: usize = 64 * 1024;
+const MAX_INPUT: usize = 16 * 1024 * 1024;
+const MAX_CONTAINER: usize = 512 * 1024 * 1024;
+const MAX_RESIDENT_DECODED: usize = 48 * 1024 * 1024;
+const MAX_JOB_INPUT: usize = 48 * 1024 * 1024;
+const MAX_FRAMES: usize = 2_880_000;
+const MAX_BATCH: usize = 32;
+const MAX_SWEEP_FIELDS: usize = 12;
+const MAX_ASSET_PAGE: usize = 64;
+const MAX_ASSET_SCAN: usize = 16_384;
+const MAX_OUTPUT_SCAN: usize = 16_384;
+const MAX_PREVIEW_PCM: usize = 192_000;
+const MAX_ARTIFACT_SECONDS: usize = 4;
+const MAX_METER_FRAMES: usize = 480_000;
+const HANDLE_PREFIX: &str = "nora-output:";
+const RENDER_PREFIX: &str = "nora-render-";
+const PROTOCOL: &str = "2025-11-25";
+const TOOLS: &[&str] = &[
+    r#"{"name":"nora_spec","description":"Recipe reference and MCP limits.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
+    r#"{"name":"nora_inspect","description":"Inspect a source asset or render handle; FLAC inspection is metadata-only.","inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
+    r#"{"name":"nora_preflight","description":"Validate one render recipe and scoped WAV/FLAC headers without rendering or publishing. Reports first error with line/field or a compact work estimate; PCM is not checked.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"format":{"type":"string","enum":["pcm16","pcm24","float32"]},"channels":{"type":"integer","enum":[1,2]}},"required":["recipe"],"additionalProperties":false}}"#,
+    r#"{"name":"nora_eval","description":"Render a WAV. Returns a reader handle and a local filename; omit output to skip creating a named alias. Optional reel returns validated named ranges and recipe markers for the same WAV.","inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"output":{"type":"string","maxLength":96},"format":{"type":"string","enum":["pcm16","pcm24","float32"],"default":"pcm16"},"channels":{"type":"integer","enum":[1,2],"default":2},"reel":{"type":"object","properties":{"takes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"name":{"type":"string","maxLength":64},"end_frame":{"type":"integer","minimum":1}},"required":["name","end_frame"],"additionalProperties":false}},"sources":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"license":{"type":"string","maxLength":64},"reference":{"type":"string","maxLength":256}},"required":["asset","license","reference"],"additionalProperties":false}}},"required":["takes","sources"],"additionalProperties":false}},"required":["recipe"],"additionalProperties":false}}"#,
+    r#"{"name":"nora_preview","description":"Audition an exact source or WAV artifact window, inline or as a new playable WAV.","inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"start_frame":{"type":"integer","minimum":0},"frame_count":{"type":"integer","minimum":1,"maximum":384000},"delivery":{"type":"string","enum":["audio","artifact"],"default":"audio"}},"required":["start_frame","frame_count"],"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false}}"#,
+    r#"{"name":"nora_compare","description":"Audition two aligned renders, optionally RMS-matched. A then B, inline or as new artifacts.","inputSchema":{"type":"object","properties":{"a":{"type":"string","maxLength":44},"b":{"type":"string","maxLength":44},"start_frame":{"type":"integer","minimum":0},"frame_count":{"type":"integer","minimum":1,"maximum":384000},"match_rms":{"type":"boolean","default":false},"b_start_frame":{"type":"integer","minimum":0},"delivery":{"type":"string","enum":["audio","artifact"],"default":"audio"}},"required":["a","b","start_frame","frame_count"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false}}"#,
+    r#"{"name":"nora_batch","description":"Render recipes with one source cache. Returns handles, not audio.","inputSchema":{"type":"object","properties":{"recipes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","maxLength":65536}},"format":{"type":"string","enum":["pcm16","pcm24","float32"],"default":"pcm16"},"channels":{"type":"integer","enum":[1,2],"default":2}},"required":["recipes"],"additionalProperties":false}}"#,
+    r#"{"name":"nora_assets","description":"Page through scoped WAV/FLAC basenames using next_after.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"after":{"type":"string","maxLength":96},"limit":{"type":"integer","minimum":1,"maximum":64,"default":32}},"required":[],"additionalProperties":false}}"#,
+    r#"{"name":"nora_output_status","description":"Count written bytes and files in this output root without reading audio. Hard-linked aliases count once. Informational, not a quota or cleanup tool.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
+    r#"{"name":"nora_sweep","description":"Render integer parameter rows. Layer and per-bus effect indices are zero-based; negative layer gain inverts polarity.","inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"vary":{"type":"array","items":{"oneOf":[{"type":"object","properties":{"layer":{"type":"integer","minimum":0,"maximum":127},"field":{"type":"string","enum":["start_frame","gain_milli","pan_milli","source_in_frame","source_out_frame","fade_in_frames","fade_out_frames"]}},"required":["layer","field"],"additionalProperties":false},{"type":"object","properties":{"bus":{"type":"string","minLength":1,"maxLength":32},"effect":{"type":"integer","minimum":0,"maximum":15},"field":{"type":"string","enum":["frequency_hz","transition_start_frame","transition_end_frame"]}},"required":["bus","effect","field"],"additionalProperties":false}]},"minItems":1,"maxItems":12},"variants":{"type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":12},"minItems":1,"maxItems":32},"format":{"type":"string","enum":["pcm16","pcm24","float32"],"default":"pcm16"},"channels":{"type":"integer","enum":[1,2],"default":2}},"required":["recipe","vary","variants"],"additionalProperties":false}}"#,
+    r#"{"name":"nora_analyze","description":"Summarize waveforms and rail locations. Optional true peak and LUFS.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"start_frame":{"type":"integer","minimum":0},"frame_count":{"type":"integer","minimum":1},"bins":{"type":"integer","minimum":0,"maximum":64,"default":32},"rail_limit":{"type":"integer","minimum":0,"maximum":32,"default":8},"meters":{"type":"boolean","default":false}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"dependentRequired":{"start_frame":["frame_count"],"frame_count":["start_frame"]},"additionalProperties":false}}"#,
+];
+
+#[derive(Drop)]
+enum Json {
+    Object(Vec<(String, Json)>),
+    Array(Vec<Json>),
+    String(String),
+    Number(String),
+    Null,
+    Bool(bool),
+}
+
+impl Json {
+    fn get(&self, name: &str) -> Option<&Json> {
+        if let Json::Object(fields) = self {
+            for (k, v) in fields {
+                if k.as_str() == name { return Some(v); }
+            }
+        }
+        None
+    }
+    fn string(&self) -> Option<&str> {
+        if let Json::String(s) = self { Some(s.as_str()) } else { None }
+    }
+    fn field(&self, name: &str) -> Option<&str> { self.get(name).and_then(|v| v.string()) }
+    fn frame(&self, name: &str) -> Option<usize> {
+        if let Some(Json::Number(n)) = self.get(name) {
+            return n.parse::<usize>().ok();
+        }
+        None
+    }
+    fn only(&self, names: &[&str]) -> bool {
+        if let Json::Object(fields) = self {
+            for (k, _) in fields {
+                if !names.iter().any(|n| *n == k.as_str()) { return false; }
+            }
+            true
+        } else { false }
+    }
+}
+
+#[derive(Drop)]
+struct Parser<'a> { s: &'a str, i: usize, values: usize }
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> u8 { self.s.as_bytes().get(self.i).copied().unwrap_or(0) }
+    fn skip(&mut self) {
+        while matches!(self.peek(), b' ' | b'\n' | b'\r' | b'\t') { self.i += 1; }
+    }
+    fn byte(&mut self, b: u8) -> bool {
+        if self.peek() != b { return false; }
+        self.i += 1;
+        true
+    }
+    fn word(&mut self, w: &str) -> bool {
+        if self.s.get(self.i..).map_or(false, |s| s.starts_with(w)) {
+            self.i += w.len(); true
+        } else { false }
+    }
+    fn hex4(&mut self) -> Result<u32, ()> {
+        let mut out = 0u32;
+        for _ in 0..4 {
+            let b = self.peek();
+            let n = match b {
+                b'0'..=b'9' => b-b'0',
+                b'a'..=b'f' => b-b'a'+10,
+                b'A'..=b'F' => b-b'A'+10,
+                _ => return Err(()),
+            };
+            out = out * 16 + n as u32;
+            self.i += 1;
+        }
+        Ok(out)
+    }
+    fn string(&mut self) -> Result<String, ()> {
+        if !self.byte(b'"') { return Err(()); }
+        let mut out = String::new();
+        let mut start = self.i;
+        loop {
+            let b = self.peek();
+            if b < 32 { return Err(()); }
+            if b == b'"' || b == b'\\' {
+                out.push_str(self.s.get(start..self.i).ok_or(())?);
+                self.i += 1;
+                if b == b'"' { return Ok(out); }
+                let esc = self.peek();
+                self.i += 1;
+                let c = match esc {
+                    b'"' => '"', b'\\' => '\\', b'/' => '/', b'b' => '\x08', b'f' => '\x0c',
+                    b'n' => '\n', b'r' => '\r', b't' => '\t',
+                    b'u' => {
+                        let mut cp = self.hex4()?;
+                        if cp >= 0xd800 && cp <= 0xdbff {
+                            if !self.byte(b'\\') || !self.byte(b'u') { return Err(()); }
+                            let lo = self.hex4()?;
+                            if lo < 0xdc00 || lo > 0xdfff { return Err(()); }
+                            cp = 0x10000 + ((cp-0xd800) << 10) + lo-0xdc00;
+                        }
+                        core::char::from_u32(cp).ok_or(())?
+                    }
+                    _ => return Err(()),
+                };
+                out.push(c);
+                start = self.i;
+            } else {
+                self.i += 1;
+            }
+        }
+    }
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while matches!(self.peek(), b'0'..=b'9') { self.i += 1; }
+        self.i-start
+    }
+    fn value(&mut self, depth: usize) -> Result<Json, ()> {
+        if depth > 16 || self.values >= 512 { return Err(()); }
+        self.values += 1;
+        self.skip();
+        match self.peek() {
+            b'{' => {
+                self.i += 1; self.skip();
+                let mut fields: Vec<(String, Json)> = Vec::new();
+                if self.byte(b'}') { return Ok(Json::Object(fields)); }
+                loop {
+                    self.skip();
+                    let key = self.string()?;
+                    if fields.iter().any(|(k, _)| k.as_str() == key.as_str()) { return Err(()); }
+                    self.skip();
+                    if !self.byte(b':') { return Err(()); }
+                    fields.push((key, self.value(depth+1)?));
+                    self.skip();
+                    if self.byte(b'}') { return Ok(Json::Object(fields)); }
+                    if !self.byte(b',') { return Err(()); }
+                }
+            }
+            b'[' => {
+                self.i += 1; self.skip();
+                let mut items = Vec::new();
+                if self.byte(b']') { return Ok(Json::Array(items)); }
+                loop {
+                    items.push(self.value(depth+1)?);
+                    self.skip();
+                    if self.byte(b']') { return Ok(Json::Array(items)); }
+                    if !self.byte(b',') { return Err(()); }
+                }
+            }
+            b'"' => Ok(Json::String(self.string()?)),
+            b'n' if self.word("null") => Ok(Json::Null),
+            b't' if self.word("true") => Ok(Json::Bool(true)),
+            b'f' if self.word("false") => Ok(Json::Bool(false)),
+            b'-' | b'0'..=b'9' => {
+                let start = self.i;
+                self.byte(b'-');
+                if !self.byte(b'0') && self.digits() == 0 { return Err(()); }
+                if self.byte(b'.') && self.digits() == 0 { return Err(()); }
+                if self.byte(b'e') || self.byte(b'E') {
+                    if !self.byte(b'+') { self.byte(b'-'); }
+                    if self.digits() == 0 { return Err(()); }
+                }
+                let n = self.s.get(start..self.i).ok_or(())?;
+                Ok(Json::Number(n.to_string()))
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
+            c if (c as u32) < 32 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn error(id: &str, code: i32, msg: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":{}}}}}\n", id, code, quoted(msg))
+}
+fn response(id: &str, body: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}\n", id, body)
+}
+fn tools_list() -> String {
+    let mut body = "{\"tools\":[".to_string();
+    for (i, tool) in TOOLS.iter().enumerate() {
+        if i > 0 { body.push(','); }
+        body.push_str(tool);
+    }
+    body.push_str("]}");
+    body
+}
+fn text(body: &str, failed: bool) -> String {
+    format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{}}}", quoted(body), failed)
+}
+fn report(info: &str) -> String {
+    format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{},\"isError\":false}}", quoted(info), info.trim())
+}
+
+#[unconfined]
+fn asset_page(assets: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    let limit = match args.get("limit") {
+        None => 32,
+        Some(_) => args.frame("limit").ok_or("limit must be a positive integer")?,
+    };
+    if limit == 0 || limit > MAX_ASSET_PAGE { return Err("limit must be 1..64"); }
+    let after = match args.get("after") {
+        None => "",
+        Some(_) => args.field("after").filter(|s| source_name(s)).ok_or("after must be an asset basename cursor")?,
+    };
+    let entries = std::fs::read_dir(assets).map_err(|_| "cannot list asset directory")?;
+    let mut candidates: Vec<String> = Vec::with_capacity(limit + 1);
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_ASSET_SCAN { return Err("asset directory exceeds 16384-entry discovery limit"); }
+        let entry = entry.map_err(|_| "cannot read asset directory entry")?;
+        let basename = entry.file_name();
+        let name = match basename.to_str() {
+            Some(name) if source_name(name) && name > after => name,
+            _ => continue,
+        };
+        // Keep only the next page and one lookahead, regardless of directory order.
+        let mut slot = 0;
+        while slot < candidates.len() && candidates[slot].as_str() < name { slot += 1; }
+        if slot >= limit + 1 { continue; }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let (minimum, maximum) = if flac_name(name) { (flac::MIN_INPUT, flac::MAX_INPUT) } else { (12, MAX_CONTAINER) };
+        if !metadata.file_type().is_file() || metadata.len() < minimum as u64 || metadata.len() > maximum as u64 {
+            continue;
+        }
+        candidates.insert(slot, name.to_string());
+        if candidates.len() > limit + 1 { let _ = candidates.pop(); }
+    }
+    let count = candidates.len().min(limit);
+    let next = if candidates.len() > limit { quoted(&candidates[count - 1]) } else { "null".to_string() };
+    let mut names = String::new();
+    for (i, name) in candidates.iter().take(count).enumerate() {
+        if i > 0 { names.push(','); }
+        names.push_str(&quoted(name));
+    }
+    let summary = format!("{} asset names. See structuredContent for basenames and cursor.", count);
+    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{\"assets\":[{}],\"next_after\":{}}},\"isError\":false}}",
+        quoted(&summary), names, next))
+}
+
+#[unconfined]
+fn output_status(outputs: RefPath<'_>) -> Result<String, &'static str> {
+    let entries = std::fs::read_dir(outputs).map_err(|_| "cannot list output directory")?;
+    let mut files = BTreeSet::new();
+    let mut logical_bytes = 0u64;
+    let mut regular_entries = 0usize;
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_OUTPUT_SCAN { return Err("output directory exceeds 16384-entry status limit"); }
+        let entry = entry.map_err(|_| "cannot read output directory entry")?;
+        // DirEntry metadata does not follow symlinks. A publisher may remove
+        // its temporary name between readdir and metadata: it is fine to skip it.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("cannot read output entry metadata"),
+        };
+        if !meta.file_type().is_file() { continue; }
+        regular_entries += 1;
+        if files.insert((meta.dev(), meta.ino())) {
+            logical_bytes = logical_bytes.checked_add(meta.len()).ok_or("output byte count exceeds limit")?;
+        }
+    }
+    let summary = format!("{} logical bytes in {} output files; {} extra hard-link names.",
+        logical_bytes, files.len(), regular_entries - files.len());
+    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{\"logical_bytes\":{},\"distinct_files\":{},\"regular_entries\":{}}},\"isError\":false}}",
+        quoted(&summary), logical_bytes, files.len(), regular_entries))
+}
+
+#[unconfined]
+fn open_source(dir: RefPath<'_>, name: &str) -> Result<(std::fs::File, usize), &'static str> {
+    if !source_name(name) { return Err("WAV or FLAC asset must be a portable basename"); }
+    let limit = if flac_name(name) { flac::MAX_INPUT } else { MAX_CONTAINER } as u64;
+    let path = dir.join(name);
+    let meta = std::fs::symlink_metadata(path.as_path()).map_err(|_| "cannot read asset")?;
+    if !meta.file_type().is_file() { return Err("asset must be a regular file, not a link"); }
+    if meta.len() > limit {
+        return Err(if flac_name(name) { "FLAC input exceeds 16 MiB" } else { "WAV container exceeds byte limit" });
+    }
+    // Reject final-component links during open and never block on a replaced FIFO.
+    let flags = crate::file_open::read_flags(false)?;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags)
+        .open(path.as_path()).map_err(|_| "cannot read asset")?;
+    let opened = file.metadata().map_err(|_| "cannot read asset metadata")?;
+    if !opened.file_type().is_file() || opened.len() > limit {
+        return Err("opened asset must be a bounded regular file");
+    }
+    Ok((file, opened.len() as usize))
+}
+
+#[unconfined]
+fn load(
+    dir: RefPath<'_>, name: &str, budget: &mut usize, resident: usize, flac_work: &mut usize,
+) -> Result<master::SourceAudio, &'static str> {
+    let limit = (*budget).min(MAX_INPUT);
+    let mut remaining = limit;
+    let clip = read_source(dir, name, None, &mut remaining, resident, flac_work, false, None);
+    *budget -= limit - remaining;
+    clip.map(|(clip, _)| clip)
+}
+
+#[unconfined]
+fn inspect(dir: RefPath<'_>, asset: &str, passive: bool) -> Result<String, &'static str> {
+    let (mut file, length) = open_source(dir, asset)?;
+    if flac_name(asset) {
+        let layout = read_flac_layout(&mut file, length)?;
+        let sample_format = master::format_name(&layout.format());
+        let info = format!("{{\"ok\":true,\"source_container\":\"flac\",\"sample_format\":{},\"rate\":{},\"channels\":{},\"frames\":{},\"stored_bytes\":{},\"decoded_audio_bytes_est\":{},\"metered\":false}}",
+            quoted(sample_format), layout.rate, layout.channels, layout.frames, length, layout.decoded_bytes(layout.frames));
+        return Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"FLAC metadata only. Use nora_analyze for PCM measurements.\"}}],\"structuredContent\":{},\"isError\":false}}", info));
+    }
+    let mut budget = if passive { MAX_FRAMES * 8 + 64 * 1024 } else { MAX_INPUT };
+    let layout = read_layout(&mut file, length, &mut budget)?;
+    if layout.sample_bytes > budget || master::decoded_bytes(layout.sample_bytes, &layout.format) > MAX_RESIDENT_DECODED {
+        // A long recording is still discoverable. A selected window can be
+        // measured without reading the whole payload.
+        let raw = format!("{{\"ok\":true,\"rate\":{},\"channels\":{},\"frames\":{},\"sample_format\":{},\"metered\":false}}",
+            layout.rate, layout.channels, layout.frames(), quoted(master::format_name(&layout.format)));
+        return Ok(report(&raw));
+    }
+    let clip = read_clip(&mut file, &layout, 0, layout.frames(), &mut budget, MAX_RESIDENT_DECODED, true)?;
+    if let master::SourceAudio::Pcm16(pcm) = &clip {
+        Ok(report(&cli::stats_json(pcm, &audio::inspect(pcm), false)))
+    } else {
+        let meter = master::inspect(&clip);
+        let info = format!("{{\"ok\":true,\"rate\":{},\"channels\":{},\"frames\":{},\"sample_format\":{},\"peak_q20_pcm\":{},\"over_full_scale_samples\":{}}}",
+            layout.rate, layout.channels, layout.frames(), quoted(clip.format_name()),
+            quoted(&meter.peak_q20_pcm.to_string()), meter.over_full_scale);
+        Ok(report(&info))
+    }
+}
+
+fn render_basename(job: &str) -> String { format!("{}{}.wav", RENDER_PREFIX, job) }
+
+fn artifact_name(handle: &str) -> Result<String, &'static str> {
+    let job = handle.strip_prefix(HANDLE_PREFIX).ok_or("expected a Nora artifact handle")?;
+    if job.len() != 32 || !job.as_bytes().iter().all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("invalid Nora artifact handle");
+    }
+    Ok(render_basename(job))
+}
+
+#[unconfined]
+fn inspect_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    match (args.get("asset"), args.get("artifact")) {
+        (Some(a), None) => inspect(assets, a.string().ok_or("expected an asset name")?, false),
+        (None, Some(a)) => {
+            let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
+            inspect(outputs, &name, true)
+        }
+        _ => Err("provide exactly one of asset or artifact"),
+    }
+}
+
+#[unconfined]
+fn job_id() -> Result<String, &'static str> {
+    let mut random = std::fs::OpenOptions::new().read(true).open("/dev/urandom")
+        .map_err(|_| "cannot generate unique render ID")?;
+    let mut bytes = [0u8; 16];
+    random.read_exact(&mut bytes).map_err(|_| "cannot generate unique render ID")?;
+    let mut id = String::with_capacity(32);
+    for b in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut id, format_args!("{:02x}", b));
+    }
+    Ok(id)
+}
+
+#[unconfined]
+fn publish(outputs: RefPath<'_>, job: &str, alias: Option<&str>, bytes: &[u8]) -> Result<String, &'static str> {
+    let name = render_basename(job);
+    let master = outputs.join(name.as_str());
+    let temporary = outputs.join(format!(".nora-{}.tmp", job).as_str());
+    let written = {
+        let mut file = std::fs::OpenOptions::new().write(true).mode(0o400)
+            .create_new(true).open(temporary.as_path()).map_err(|_| "cannot stage render")?;
+        file.write_all(bytes)
+    };
+    // The file is closed before linking. A same-directory hard link atomically
+    // publishes the complete inode and cannot replace an existing entry.
+    let committed = if written.is_err() {
+        Err("cannot write render")
+    } else if std::fs::hard_link(temporary.as_path(), master.as_path()).is_err() {
+        Err("cannot publish new render")
+    } else if let Some(label) = alias {
+        if std::fs::hard_link(master.as_path(), outputs.join(label).as_path()).is_err() {
+            let _ = std::fs::remove_file(master.as_path());
+            Err("cannot create fresh output")
+        } else {
+            Ok(label.to_string())
+        }
+    } else {
+        Ok(name)
+    };
+    let _ = std::fs::remove_file(temporary.as_path());
+    committed
+}
+
+#[unconfined]
+fn render_options(args: &Json) -> Result<cli::ExportOptions, &'static str> {
+    let format = match args.get("format") {
+        None => wave::Format::Pcm16,
+        Some(value) => master::select_format(value.string().ok_or("format must be a string")?)?,
+    };
+    let channels = match args.get("channels") {
+        None => audio::OutputChannels::Stereo,
+        Some(_) => audio::OutputChannels::from_count(args.frame("channels")
+            .ok_or("channels must be 1 (mono) or 2 (stereo)")?)?,
+    };
+    Ok(cli::ExportOptions { format, channels })
+}
+
+fn reel_name(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.as_bytes().iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
+}
+
+// Metadata never opens files or adds a DSP path. Bind each declared source
+// to a real layer and infer all marker and layer offsets from the recipe.
+fn reel_manifest(spec: &Json, script: &recipe::Recipe) -> Result<String, &'static str> {
+    if !spec.only(&["takes", "sources"]) { return Err("reel expects takes and sources"); }
+    let takes = match spec.get("takes") {
+        Some(Json::Array(items)) if !items.is_empty() && items.len() <= 32 => items,
+        _ => return Err("reel expects 1..32 ordered takes"),
+    };
+    let sources = match spec.get("sources") {
+        Some(Json::Array(items)) if !items.is_empty() && items.len() <= 32 => items,
+        _ => return Err("reel expects 1..32 source declarations"),
+    };
+    let mut declared: Vec<&str> = Vec::with_capacity(sources.len());
+    let mut source_json = String::new();
+    for entry in sources {
+        if !entry.only(&["asset", "license", "reference"]) {
+            return Err("reel source expects asset, license and reference");
+        }
+        let asset = entry.field("asset").filter(|name| source_name(name)).ok_or("invalid reel source asset")?;
+        let license = entry.field("license").filter(|value| reel_name(value)).ok_or("invalid reel source license identifier")?;
+        let reference = entry.field("reference").filter(|value| value.starts_with("https://") && value.len() > 8
+            && value.len() <= 256 && value.as_bytes().iter().all(|b| b.is_ascii_graphic()))
+            .ok_or("reel source reference must be a bounded HTTPS URL")?;
+        if declared.iter().any(|name| *name == asset) { return Err("duplicate reel source asset"); }
+        if !script.layers.iter().any(|layer| layer.path.as_str() == asset) {
+            return Err("reel source is not used by a recipe layer");
+        }
+        if !source_json.is_empty() { source_json.push(','); }
+        source_json.push_str(&format!("{{\"asset\":{},\"license\":{},\"reference\":{}}}",
+            quoted(asset), quoted(license), quoted(reference)));
+        declared.push(asset);
+    }
+    for layer in &script.layers {
+        if !declared.iter().any(|name| *name == layer.path.as_str()) {
+            return Err("every reel layer needs a source declaration");
+        }
+        if layer.plays != 1 || layer.resample || layer.source_out.is_none() {
+            return Err("reel layers require explicit crops, one play and the mix sample rate");
+        }
+    }
+    let mut take_names: Vec<&str> = Vec::with_capacity(takes.len());
+    let mut begin = 0;
+    let mut take_json = String::new();
+    for entry in takes {
+        if !entry.only(&["name", "end_frame"]) { return Err("reel take expects name and end_frame"); }
+        let name = entry.field("name").filter(|value| reel_name(value)).ok_or("invalid reel take name")?;
+        if take_names.iter().any(|previous| *previous == name) { return Err("duplicate reel take name"); }
+        let end = entry.frame("end_frame").ok_or("reel take end_frame must be an integer")?;
+        if end <= begin || end > script.frames { return Err("reel take ends must increase within the mix"); }
+        let mut markers = String::new();
+        for cue in &script.cues {
+            if cue.frame < begin || cue.frame >= end { continue; }
+            if !markers.is_empty() { markers.push(','); }
+            markers.push_str(&format!("{{\"name\":{},\"frame\":{},\"take_frame\":{}}}",
+                quoted(cue.name.as_str()), cue.frame, cue.frame - begin));
+        }
+        let mut layers = String::new();
+        for layer in &script.layers {
+            if layer.start < begin || layer.start >= end { continue; }
+            let source_end = layer.source_out.ok_or("reel layers require an explicit source out")?;
+            let frames = source_end - layer.source_in;
+            if frames > end - layer.start { return Err("recipe layer crosses a reel take boundary"); }
+            if !layers.is_empty() { layers.push(','); }
+            layers.push_str(&format!("{{\"asset\":{},\"start_frame\":{},\"source_in_frame\":{},\"source_out_frame\":{}}}",
+                quoted(layer.path.as_str()), layer.start, layer.source_in, source_end));
+        }
+        if layers.is_empty() { return Err("reel take has no recipe layer"); }
+        if !take_json.is_empty() { take_json.push(','); }
+        take_json.push_str(&format!("{{\"name\":{},\"start_frame\":{},\"end_frame\":{},\"markers\":[{}],\"layers\":[{}]}}",
+            quoted(name), begin, end, markers, layers));
+        take_names.push(name);
+        begin = end;
+    }
+    if begin != script.frames { return Err("reel takes must cover the complete mix"); }
+    Ok(format!("{{\"version\":1,\"sample_rate\":{},\"takes\":[{}],\"sources\":[{}]}}",
+        script.rate, take_json, source_json))
+}
+
+#[unconfined]
+fn evaluate(assets: RefPath<'_>, outputs: RefPath<'_>, src: &str, alias: Option<&str>, options: &cli::ExportOptions, reel: Option<&Json>) -> Result<String, &'static str> {
+    if let Some(name) = alias {
+        if !wav_name(name) { return Err("output must be a portable WAV basename"); }
+        if name.get(..RENDER_PREFIX.len()).map_or(false, |p| p.eq_ignore_ascii_case(RENDER_PREFIX)) {
+            return Err("output uses a reserved render prefix");
+        }
+    }
+    if src.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
+    let script = recipe::parse(src)?;
+    if script.frames > MAX_FRAMES { return Err("MCP recipe exceeds frame limit"); }
+    let reel_json = match reel {
+        Some(spec) => format!(",\"reel\":{}", reel_manifest(spec, &script)?),
+        None => String::new(),
+    };
+    let mut budget = MAX_JOB_INPUT;
+    let mut flac_work = flac::MAX_JOB_DECODE_WORK;
+    let mix = cli::render_recipe(&script, |name, resident| load(assets, name, &mut budget, resident, &mut flac_work))?;
+    let (bytes, info, _, _) = cli::encode_result(&mix, options)?;
+    let job = job_id()?;
+    let name = publish(outputs, &job, alias, &bytes)?;
+    let handle = format!("{}{}", HANDLE_PREFIX, job);
+    let data = format!("{{\"artifact\":{},\"handle\":{},\"job_id\":{},\"sample_format\":{},\"channels\":{},\"statistics\":{}{}}}",
+        quoted(&name), quoted(&handle), quoted(&job), quoted(master::format_name(&options.format)),
+        options.channels.count(), info.trim(), reel_json);
+    Ok(report(&data))
+}
+
+fn batch_recipes(args: &Json) -> Result<Vec<recipe::Recipe>, &'static str> {
+    let items = match args.get("recipes") {
+        Some(Json::Array(items)) if !items.is_empty() && items.len() <= MAX_BATCH => items,
+        _ => return Err("recipes must contain 1 to 32 recipe strings"),
+    };
+    let mut scripts = Vec::with_capacity(items.len());
+    let mut frames = 0;
+    for item in items {
+        let source = item.string().ok_or("batch requires recipe strings")?;
+        if source.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
+        let script = recipe::parse(source)?;
+        if script.frames == 0 || script.frames > MAX_FRAMES - frames {
+            return Err("batch output exceeds 2880000 frames or has an empty recipe");
+        }
+        if script.rate < 8000 || script.rate > 96000 { return Err("invalid batch sample rate"); }
+        frames += script.frames;
+        scripts.push(script);
+    }
+    Ok(scripts)
+}
+
+#[unconfined]
+fn publish_take(outputs: RefPath<'_>, index: usize, mix: &audio::Mix, options: &cli::ExportOptions) -> Result<String, &'static str> {
+    let (bytes, _, peak, clipped) = cli::encode_result(mix, options)?;
+    let job = job_id()?;
+    let name = publish(outputs, &job, None, &bytes)?;
+    let handle = format!("{}{}", HANDLE_PREFIX, job);
+    let peak_key = if matches!(&options.format, wave::Format::Pcm16) { "peak_pcm" } else { "peak_q20_pcm" };
+    Ok(format!("{{\"index\":{},\"artifact\":{},\"handle\":{},\"{}\":{},\"clipped_samples\":{}}}",
+        index, quoted(&name), quoted(&handle), peak_key, peak, clipped))
+}
+
+fn preflight_error(error: &recipe::Diagnostic) -> String {
+    let line = if error.line == 0 { "null".to_string() } else { error.line.to_string() };
+    let message = if error.line == 0 { format!("{}: {}", error.field, error.reason) }
+        else { format!("Line {} ({}): {}", error.line, error.field, error.reason) };
+    format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{\"ok\":false,\"line\":{},\"field\":{},\"error\":{}}},\"isError\":true}}",
+        quoted(&message), line, quoted(error.field), quoted(error.reason))
+}
+
+#[unconfined]
+fn preflight(assets: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    let source = args.field("recipe").ok_or("expected a preflight recipe")?;
+    if source.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
+    let options = render_options(args)?;
+    let script = match recipe::parse_diagnostic(source) {
+        Ok(script) => script,
+        Err(error) => return Ok(preflight_error(&error)),
+    };
+    if script.frames > MAX_FRAMES {
+        return Ok(preflight_error(&recipe::Diagnostic::new(0, "frames", "MCP recipe exceeds frame limit")));
+    }
+    let limits = crate::preflight::Limits { asset_bytes: MAX_INPUT, job_bytes: MAX_JOB_INPUT,
+                                           decoded_bytes: MAX_RESIDENT_DECODED };
+    let work = match crate::preflight::estimate(&script, &limits, |name, left| {
+        let (mut file, length) = open_source(assets, name)?;
+        if flac_name(name) {
+            // Reserve the entire compressed container, including metadata
+            // bodies we skip, as the conservative render input estimate.
+            if length > *left { return Err("asset or cumulative job input exceeds byte limit"); }
+            let layout = read_flac_layout(&mut file, length)?;
+            Ok(crate::preflight::AssetLayout {
+                rate: layout.rate, channels: layout.channels, frames: layout.frames,
+                next_input_bytes: length, decoded_bytes: layout.decoded_bytes(layout.frames),
+            })
+        } else {
+            let layout = read_layout(&mut file, length, left)?;
+            Ok(crate::preflight::AssetLayout::wav(&layout))
+        }
+    }) {
+        Ok(work) => work,
+        Err(error) => return Ok(preflight_error(&error)),
+    };
+    let channels = options.channels.count() as usize;
+    let output = script.frames * channels * options.format.bytes() as usize;
+    let summary = "Recipe and audio headers passed. No audio frames were read or rendered.";
+    Ok(format!(concat!(
+        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{",
+        "\"ok\":true,\"rate\":{},\"frames\":{},\"channels\":{},\"sample_format\":{},",
+        "\"output_pcm_bytes\":{},\"assets\":{},\"input_read_bytes_est\":{},\"decoded_audio_bytes_est\":{},",
+        "\"frame_visits\":{},\"resampler_work_units\":{},\"bus_work_units\":{},",
+        "\"q20_bus_bytes_upper\":{},\"room_effects\":{},\"room_budget_checked\":{},\"pcm_checked\":false",
+        "}},\"isError\":false}}"),
+        quoted(summary), script.rate, script.frames, channels, quoted(master::format_name(&options.format)),
+        output, work.assets, work.input_bytes, work.decoded_bytes, work.frame_visits, work.filter_units,
+        work.bus_units, work.bus_bytes_upper, work.room_effects, work.room_effects == 0))
+}
+
+#[unconfined]
+fn batch(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    // Validate all syntax, output sizes, and clocks before publishing anything.
+    // Operational failures are per take; the session still charges attempted work.
+    let scripts = batch_recipes(args)?;
+    let options = render_options(args)?;
+    let mut input_budget = MAX_JOB_INPUT;
+    let mut flac_work = flac::MAX_JOB_DECODE_WORK;
+    let mut session = cli::RenderSession::new(|name: &str, resident|
+        load(assets, name, &mut input_budget, resident, &mut flac_work));
+    let mut takes = String::new();
+    let mut completed = 0;
+    for (index, script) in scripts.iter().enumerate() {
+        let result = match session.render(script) {
+            Ok(mix) => publish_take(outputs, index, &mix, &options),
+            Err(reason) => Err(reason),
+        };
+        completed += append_take(&mut takes, index, result);
+    }
+    Ok(batch_report(&takes, completed, scripts.len(), session.decoded_count(), session.decoded_bytes(), session.cache_hits(), &options))
+}
+
+fn append_take(receipts: &mut String, index: usize, result: Result<String, &'static str>) -> usize {
+    if index > 0 { receipts.push(','); }
+    match result {
+        Ok(receipt) => {
+            receipts.push_str(&receipt);
+            1
+        }
+        Err(reason) => {
+            receipts.push_str(&format!("{{\"index\":{},\"error\":{}}}", index, quoted(reason)));
+            0
+        }
+    }
+}
+
+fn batch_report(takes: &str, completed: usize, requested: usize, decoded_count: usize, decoded_bytes: usize, cache_hits: usize, options: &cli::ExportOptions) -> String {
+    let summary = format!("Rendered {}/{} takes. Read structuredContent for handles and errors.", completed, requested);
+    format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{\"takes\":[{}],\"sample_format\":{},\"channels\":{},\"decoded_assets\":{},\"decoded_bytes\":{},\"cache_hits\":{}}},\"isError\":false}}",
+        quoted(&summary), takes, quoted(master::format_name(&options.format)), options.channels.count(),
+        decoded_count, decoded_bytes, cache_hits)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SweepField {
+    Start,
+    Gain,
+    Pan,
+    SourceIn,
+    SourceOut,
+    FadeIn,
+    FadeOut,
+    Frequency,
+    TransitionStart,
+    TransitionEnd,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SweepSite {
+    Layer(usize),
+    Effect(usize, usize),
+}
+
+struct SweepTarget {
+    site: SweepSite,
+    field: SweepField,
+}
+
+fn sweep_site(target: &Json, script: &recipe::Recipe) -> Result<SweepTarget, &'static str> {
+    if target.only(&["layer", "field"]) {
+        let index = target.frame("layer").ok_or("sweep layer must be a zero-based integer index")?;
+        let layer = script.layers.get(index).ok_or("sweep layer index outside recipe")?;
+        let field = match target.field("field") {
+            Some("start_frame") => SweepField::Start,
+            Some("gain_milli") => SweepField::Gain,
+            Some("pan_milli") => SweepField::Pan,
+            Some("source_in_frame") => SweepField::SourceIn,
+            Some("source_out_frame") => SweepField::SourceOut,
+            Some("fade_in_frames") => SweepField::FadeIn,
+            Some("fade_out_frames") => SweepField::FadeOut,
+            _ => return Err("unsupported layer sweep field"),
+        };
+        if (layer.from_previous || layer.required_end.is_some())
+            && matches!(field, SweepField::Start | SweepField::FadeIn | SweepField::FadeOut) {
+            return Err("sweep cannot change a linked crossfade start or fade");
+        }
+        return Ok(SweepTarget { site: SweepSite::Layer(index), field });
+    }
+    if !target.only(&["bus", "effect", "field"]) {
+        return Err("sweep target must identify one layer or one bus effect");
+    }
+    let bus_name = target.field("bus").ok_or("sweep effect must name a bus")?;
+    let bus = crate::routing::find(&script.buses, bus_name).ok_or("unknown sweep bus")?;
+    let index = target.frame("effect").ok_or("sweep effect must be a zero-based integer index")?;
+    let effect = script.buses[bus].effects.get(index).ok_or("sweep effect index outside bus")?;
+    use crate::routing::EffectSpec::*;
+    let field = match (target.field("field"), effect) {
+        (Some("frequency_hz"), LowPass(..) | HighPass(..) | Peaking(..)) => SweepField::Frequency,
+        (Some("transition_start_frame"), GainTransition(_)) => SweepField::TransitionStart,
+        (Some("transition_end_frame"), GainTransition(_)) => SweepField::TransitionEnd,
+        _ => return Err("sweep field does not apply to this effect"),
+    };
+    Ok(SweepTarget { site: SweepSite::Effect(bus, index), field })
+}
+
+fn sweep_targets(args: &Json, script: &recipe::Recipe) -> Result<Vec<SweepTarget>, &'static str> {
+    let targets = match args.get("vary") {
+        Some(Json::Array(targets)) if !targets.is_empty() && targets.len() <= MAX_SWEEP_FIELDS => targets,
+        _ => return Err("vary must contain 1 to 12 layer or effect fields"),
+    };
+    let mut selected: Vec<SweepTarget> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let selected_target = sweep_site(target, script)?;
+        if selected.iter().any(|previous| previous.site == selected_target.site && previous.field == selected_target.field) {
+            return Err("duplicate sweep target");
+        }
+        selected.push(selected_target);
+    }
+    Ok(selected)
+}
+
+fn sweep_rows(args: &Json, targets: &[SweepTarget], frames: usize, rate: u32) -> Result<Vec<Vec<i64>>, &'static str> {
+    let variants = match args.get("variants") {
+        Some(Json::Array(variants)) if !variants.is_empty() && variants.len() <= MAX_BATCH => variants,
+        _ => return Err("variants must contain 1 to 32 parameter rows"),
+    };
+    if frames == 0 || variants.len() > MAX_FRAMES / frames {
+        return Err("sweep output exceeds 2880000 frames or has an empty recipe");
+    }
+    let mut rows = Vec::with_capacity(variants.len());
+    for variant in variants {
+        let params = match variant {
+            Json::Array(params) if params.len() == targets.len() => params,
+            _ => return Err("each variant must have one integer per sweep field"),
+        };
+        let mut row = Vec::with_capacity(params.len());
+        for (value, target) in params.iter().zip(targets.iter()) {
+            let value = match value {
+                Json::Number(text) => text.parse::<i64>().map_err(|_| "sweep values must be integers")?,
+                _ => return Err("sweep values must be integers"),
+            };
+            let valid = match target.field {
+                SweepField::Gain => value >= -4000 && value <= 4000,
+                SweepField::Pan => value >= -1000 && value <= 1000,
+                SweepField::Start | SweepField::TransitionStart | SweepField::TransitionEnd =>
+                    value >= 0 && value < frames as i64,
+                SweepField::Frequency => value >= 10 && value < (rate as i64 + 1) / 2,
+                SweepField::FadeIn | SweepField::FadeOut => value >= 0 && value <= frames as i64,
+                SweepField::SourceIn => value >= 0 && value < audio::MAX_FRAMES as i64,
+                SweepField::SourceOut => value > 0 && value <= audio::MAX_FRAMES as i64,
+            };
+            if !valid { return Err("sweep value outside its field range"); }
+            row.push(value);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn set_sweep_values(script: &mut recipe::Recipe, targets: &[SweepTarget], row: &[i64]) -> Result<(), &'static str> {
+    for (target, value) in targets.iter().zip(row.iter()) {
+        match target.site {
+            SweepSite::Layer(index) => {
+                let layer = script.layers.get_mut(index).ok_or("sweep layer index outside recipe")?;
+                match target.field {
+                    SweepField::Start => layer.start = *value as usize,
+                    SweepField::Gain => layer.gain = *value,
+                    SweepField::Pan => layer.pan = *value,
+                    SweepField::SourceIn => layer.source_in = *value as usize,
+                    SweepField::SourceOut => layer.source_out = Some(*value as usize),
+                    SweepField::FadeIn => layer.fade_in = *value as usize,
+                    SweepField::FadeOut => layer.fade_out = *value as usize,
+                    _ => return Err("unsupported layer sweep field"),
+                }
+            }
+            SweepSite::Effect(bus, index) => {
+                let effect = script.buses[bus].effects.get_mut(index).ok_or("sweep effect index outside bus")?;
+                use crate::routing::EffectSpec::*;
+                match (target.field, effect) {
+                    (SweepField::Frequency, LowPass(hz, _) | HighPass(hz, _) | Peaking(hz, _, _)) =>
+                        *hz = (*value as u32) as f64,
+                    (SweepField::TransitionStart, GainTransition(transition)) => transition.start = *value as usize,
+                    (SweepField::TransitionEnd, GainTransition(transition)) => transition.end = *value as usize,
+                    _ => return Err("sweep field does not apply to this effect"),
+                }
+            }
+        }
+    }
+    // Validate coupled fields together; the intermediate sequence of updates
+    // may temporarily have the same start/end even for a valid row.
+    for bus in &script.buses {
+        for effect in &bus.effects {
+            if let crate::routing::EffectSpec::GainTransition(transition) = effect {
+                transition.validate(script.frames)?;
+            }
+        }
+    }
+    for layer in &script.layers {
+        if layer.source_out.map_or(false, |end| end <= layer.source_in) {
+            return Err("sweep source out must be greater than source in");
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn sweep(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    let source = args.field("recipe").ok_or("expected a sweep recipe")?;
+    let options = render_options(args)?;
+    if source.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
+    let mut script = recipe::parse(source)?;
+    if script.rate < 8000 || script.rate > 96000 { return Err("invalid sweep sample rate"); }
+    let targets = sweep_targets(args, &script)?;
+    let rows = sweep_rows(args, &targets, script.frames, script.rate)?;
+    // Preflight every row before publishing. Every row replaces every selected field.
+    for row in &rows { set_sweep_values(&mut script, &targets, row)?; }
+    let mut input_budget = MAX_JOB_INPUT;
+    let mut flac_work = flac::MAX_JOB_DECODE_WORK;
+    let mut session = cli::RenderSession::new(|name: &str, resident|
+        load(assets, name, &mut input_budget, resident, &mut flac_work));
+    let mut takes = String::new();
+    let mut completed = 0;
+    for (index, row) in rows.iter().enumerate() {
+        set_sweep_values(&mut script, &targets, row)?;
+        let result = match session.render(&script) {
+            Ok(mix) => publish_take(outputs, index, &mix, &options),
+            Err(reason) => Err(reason),
+        };
+        completed += append_take(&mut takes, index, result);
+    }
+    Ok(batch_report(&takes, completed, rows.len(), session.decoded_count(), session.decoded_bytes(), session.cache_hits(), &options))
+}
+
+#[unconfined]
+fn seek_read(file: &mut std::fs::File, offset: usize, bytes: &mut [u8], budget: &mut usize) -> Result<(), &'static str> {
+    if bytes.len() > *budget { return Err("asset or cumulative job input exceeds byte limit"); }
+    *budget -= bytes.len();
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|_| "cannot seek WAV")?;
+    file.read_exact(bytes).map_err(|_| "truncated WAV")
+}
+
+#[unconfined]
+fn read_layout(file: &mut std::fs::File, length: usize, budget: &mut usize) -> Result<wave::Layout, &'static str> {
+    wave::scan_layout(length, |offset, bytes| seek_read(file, offset, bytes, budget))
+}
+
+#[unconfined]
+fn read_clip(
+    file: &mut std::fs::File, layout: &wave::Layout, start: usize, count: usize,
+    budget: &mut usize, resident: usize, passive: bool,
+) -> Result<master::SourceAudio, &'static str> {
+    let frames = layout.frames();
+    if start > frames || count > frames - start { return Err("window outside WAV frame range"); }
+    let width = layout.frame_bytes();
+    let bytes = count * width;
+    if bytes > *budget { return Err("asset or cumulative job input exceeds byte limit"); }
+    if master::decoded_bytes(bytes, &layout.format) > resident {
+        return Err("session decoded PCM byte limit exceeded");
+    }
+    let mut payload = vec![0u8; bytes];
+    seek_read(file, layout.offset + start * width, &mut payload, budget)?;
+    master::decode_payload(&payload, layout, passive)
+}
+
+#[unconfined]
+fn read_flac_at(file: &mut std::fs::File, offset: usize, bytes: &mut [u8]) -> Result<(), &'static str> {
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|_| "cannot seek FLAC input")?;
+    file.read_exact(bytes).map_err(|_| "truncated FLAC input")
+}
+
+#[unconfined]
+fn read_flac_layout(file: &mut std::fs::File, length: usize) -> Result<flac::Layout, &'static str> {
+    flac::scan_layout(length, |offset, bytes| read_flac_at(file, offset, bytes))
+}
+
+fn source_window(
+    range: Option<(usize, usize)>, frames: usize, rate: u32, channels: u16,
+    audition_as_file: Option<bool>,
+) -> Result<(usize, usize), &'static str> {
+    let (start, count) = range.unwrap_or((0, frames));
+    if range.is_some() && count == 0 { return Err("window frame count must be positive"); }
+    match audition_as_file {
+        Some(true) if count > MAX_ARTIFACT_SECONDS * rate as usize => {
+            return Err("audition artifact exceeds four seconds");
+        }
+        Some(false) if count > MAX_PREVIEW_PCM / (channels as usize * 2) => {
+            return Err("preview exceeds PCM byte limit");
+        }
+        _ => {}
+    }
+    Ok((start, count))
+}
+
+#[unconfined]
+fn read_source(
+    dir: RefPath<'_>, name: &str, range: Option<(usize, usize)>,
+    budget: &mut usize, resident: usize, flac_work: &mut usize,
+    passive: bool, audition_as_file: Option<bool>,
+) -> Result<(master::SourceAudio, usize), &'static str> {
+    let (mut file, length) = open_source(dir, name)?;
+    if flac_name(name) {
+        if length > *budget { return Err("asset or cumulative job input exceeds byte limit"); }
+        *budget -= length;
+        let layout = read_flac_layout(&mut file, length)?;
+        let (start, count) = source_window(range, layout.frames, layout.rate, layout.channels, audition_as_file)?;
+        if start > layout.frames || count > layout.frames - start { return Err("window outside FLAC frame range"); }
+        if layout.decoded_bytes(count) > resident { return Err("session decoded PCM byte limit exceeded"); }
+        let limit = (*flac_work).min(flac::MAX_DECODE_WORK);
+        if layout.frames > limit / layout.channels as usize { return Err("FLAC decode work limit exceeded"); }
+        // Use the opened descriptor for both metadata and payload. Never
+        // reopen by pathname or dispatch to an external decoder.
+        let mut data = vec![0u8; length - layout.first_frame];
+        read_flac_at(&mut file, layout.first_frame, &mut data)?;
+        let clip = flac::decode_window(&data, &layout, start, count, resident, flac_work)?;
+        return Ok((clip, layout.frames));
+    }
+    let layout = read_layout(&mut file, length, budget)?;
+    let frames = layout.frames();
+    let (start, count) = source_window(range, frames, layout.rate, layout.channels, audition_as_file)?;
+    let clip = read_clip(&mut file, &layout, start, count, budget, resident, passive)?;
+    Ok((clip, frames))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let symbols = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut first = 0;
+    while first < bytes.len() {
+        let a = bytes[first] as usize;
+        let b = bytes.get(first + 1).copied().unwrap_or(0) as usize;
+        let c = bytes.get(first + 2).copied().unwrap_or(0) as usize;
+        encoded.push(symbols[a >> 2] as char);
+        encoded.push(symbols[((a & 3) << 4) | (b >> 4)] as char);
+        encoded.push(if first + 1 < bytes.len() { symbols[((b & 15) << 2) | (c >> 6)] as char } else { '=' });
+        encoded.push(if first + 2 < bytes.len() { symbols[c & 63] as char } else { '=' });
+        first += 3;
+    }
+    encoded
+}
+
+fn audio_block(clip: &audio::Audio) -> String {
+    let data = base64(&wave::encode(clip));
+    // Only base64 alphabet characters can reach data; do not re-scan it for JSON escapes.
+    format!("{{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"{}\"}}", data)
+}
+
+fn artifact_delivery(args: &Json) -> Result<bool, &'static str> {
+    match args.get("delivery") {
+        None => Ok(false),
+        Some(value) => match value.string() {
+            Some("audio") => Ok(false),
+            Some("artifact") => Ok(true),
+            _ => Err("delivery must be audio or artifact"),
+        },
+    }
+}
+
+#[unconfined]
+fn store_audition(outputs: RefPath<'_>, clip: &audio::Audio) -> Result<(String, String), &'static str> {
+    let job = job_id()?;
+    let filename = publish(outputs, &job, None, &wave::encode(clip))?;
+    Ok((filename, format!("{}{}", HANDLE_PREFIX, job)))
+}
+
+#[unconfined]
+fn preview(dir: RefPath<'_>, outputs: RefPath<'_>, name: &str, start: usize, count: usize, as_artifact: bool) -> Result<String, &'static str> {
+    let mut raw_budget = MAX_INPUT;
+    let mut flac_work = flac::MAX_DECODE_WORK;
+    let (source, source_frames) = read_source(dir, name, Some((start, count)),
+        &mut raw_budget, MAX_RESIDENT_DECODED, &mut flac_work, true, Some(as_artifact))?;
+    let format = source.format_name();
+    let shift = master::preview_shift(&source);
+    let clip = master::preview_pcm16(source, shift);
+    let derivative = if format == "pcm16" { String::new() }
+        else { format!(",\"source_format\":{},\"audition_shift\":{}", quoted(format), shift) };
+    if as_artifact {
+        let (artifact, handle) = store_audition(outputs, &clip)?;
+        let info = format!("{{\"artifact\":{},\"handle\":{},\"mime_type\":\"audio/wav\",\"rate\":{},\"channels\":{},\"source_frames\":{},\"start_frame\":{},\"frame_count\":{}{}}}",
+            quoted(&artifact), quoted(&handle), clip.sample_rate, clip.channels, source_frames, start, count, derivative);
+        return Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"WAV window saved. See structuredContent for its handle.\"}}],\"structuredContent\":{},\"isError\":false}}", info));
+    }
+    let info = format!("{{\"rate\":{},\"channels\":{},\"source_frames\":{},\"start_frame\":{},\"frame_count\":{}{}}}",
+        clip.sample_rate, clip.channels, source_frames, start, count, derivative);
+    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}},{}],\"structuredContent\":{},\"isError\":false}}",
+        quoted(&info), audio_block(&clip), info))
+}
+
+#[unconfined]
+fn preview_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    let start = args.frame("start_frame").ok_or("start_frame must be a non-negative integer")?;
+    let count = args.frame("frame_count").ok_or("frame_count must be a positive integer")?;
+    let as_artifact = artifact_delivery(args)?;
+    match (args.get("asset"), args.get("artifact")) {
+        (Some(a), None) => preview(assets, outputs, a.string().ok_or("expected an asset name")?, start, count, as_artifact),
+        (None, Some(a)) => {
+            let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
+            preview(outputs, outputs, &name, start, count, as_artifact)
+        }
+        _ => Err("provide exactly one of asset or artifact"),
+    }
+}
+
+fn finite_number(value: Option<f64>) -> String {
+    match value {
+        Some(value) if value.is_finite() => format!("{:.6}", value),
+        _ => "null".to_string(),
+    }
+}
+
+fn integer_option(args: &Json, name: &str, default: usize, maximum: usize) -> Result<usize, &'static str> {
+    if args.get(name).is_none() { return Ok(default); }
+    let number = args.frame(name).ok_or("analysis limits must be integers")?;
+    if number > maximum { return Err("analysis bin or rail limit is too large"); }
+    Ok(number)
+}
+
+fn meter_report(clip: &impl SampleSource, frames: usize) -> String {
+    if frames > MAX_METER_FRAMES {
+        return "{\"error\":\"meter window exceeds 480000 frames; select a shorter range\"}".to_string();
+    }
+    let peak = match analysis::true_peak(clip) {
+        Ok(peak) => format!("{{\"dbtp\":{}}}", finite_number(peak.max_dbtp)),
+        Err(reason) => format!("{{\"dbtp\":null,\"unavailable\":{}}}", quoted(reason)),
+    };
+    let loudness = match analysis::integrated_loudness(clip) {
+        Ok(loudness) => format!("{{\"lufs\":{},\"complete_blocks\":{},\"gated_blocks\":{}}}",
+            finite_number(loudness.integrated_lufs), loudness.complete_blocks, loudness.gated_blocks),
+        Err(reason) => format!("{{\"lufs\":null,\"unavailable\":{}}}", quoted(reason)),
+    };
+    format!("{{\"true_peak\":{},\"loudness\":{}}}", peak, loudness)
+}
+
+fn rail_list(locations: &[analysis::RailLocation], start: usize) -> String {
+    let mut rails = String::new();
+    for (i, rail) in locations.iter().enumerate() {
+        if i > 0 { rails.push(','); }
+        rails.push_str(&format!("[{},{}]", rail.channel, start + rail.frame));
+    }
+    rails
+}
+
+fn analyze_wide(clip: &master::SourceAudio, start: usize, bins: usize, rail_limit: usize, meters: bool) -> Result<String, &'static str> {
+    let sample_format = clip.format_name();
+    let measured = analysis::summarize_q20(clip, bins, rail_limit, sample_format == "pcm24")?;
+    let mut channels = String::new();
+    for (i, channel) in measured.channels.iter().enumerate() {
+        if i > 0 { channels.push(','); }
+        channels.push_str(&format!("{{\"peak_q20_pcm\":{},\"rms\":{:.12},\"dc\":{:.12},\"crest_db\":{},\"rail_samples\":{},\"over_full_scale_samples\":{}}}",
+            quoted(&channel.peak_q20_pcm.to_string()), channel.rms, channel.dc,
+            finite_number(channel.crest_db), channel.rail_samples, channel.over_full_scale));
+    }
+    let mut waveform = String::new();
+    for (i, bin) in measured.waveform.iter().enumerate() {
+        if i > 0 { waveform.push(','); }
+        waveform.push_str(&format!("[{},{},{},{},{}]", bin.channel, start + bin.first_frame,
+            start + bin.end_frame, quoted(&bin.min_q20_pcm.to_string()), quoted(&bin.max_q20_pcm.to_string())));
+    }
+    let rails = rail_list(&measured.rail_locations, start);
+    let meters = if meters { meter_report(clip, measured.frames) } else { "null".to_string() };
+    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"See structuredContent for waveform and measurements.\"}}],\"structuredContent\":{{\"rate\":{},\"sample_format\":{},\"start_frame\":{},\"frames\":{},\"channels\":[{}],\"waveform\":[{}],\"waveform_units\":\"q20_pcm16\",\"rail_locations\":[{}],\"omitted_rail_locations\":{},\"meters\":{}}},\"isError\":false}}",
+        clip.rate(), quoted(sample_format), start, measured.frames, channels, waveform,
+        rails, measured.omitted_rail_locations, meters))
+}
+
+#[unconfined]
+fn analyze(dir: RefPath<'_>, name: &str, args: &Json, artifact: bool) -> Result<String, &'static str> {
+    let bins = integer_option(args, "bins", 32, 64)?;
+    let rail_limit = integer_option(args, "rail_limit", 8, 32)?;
+    let meters = match args.get("meters") {
+        None => false,
+        Some(Json::Bool(value)) => *value,
+        _ => return Err("meters must be boolean"),
+    };
+    let range = match (args.get("start_frame"), args.get("frame_count")) {
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            let start = args.frame("start_frame").ok_or("start_frame must be a non-negative integer")?;
+            let count = args.frame("frame_count").ok_or("frame_count must be a positive integer")?;
+            Some((start, count))
+        }
+        _ => return Err("provide both start_frame and frame_count, or neither"),
+    };
+    let mut budget = if artifact { MAX_FRAMES * 8 + 64 * 1024 } else { MAX_INPUT };
+    let mut flac_work = flac::MAX_DECODE_WORK;
+    let (source, _) = read_source(dir, name, range, &mut budget, MAX_RESIDENT_DECODED, &mut flac_work, true, None)?;
+    let start = range.map_or(0, |(start, _)| start);
+    let clip = match &source {
+        master::SourceAudio::Pcm16(clip) => clip,
+        _ => return analyze_wide(&source, start, bins, rail_limit, meters),
+    };
+    let report = analysis::summarize(clip, bins, rail_limit)?;
+    let mut channels = String::new();
+    for (i, channel) in report.channels.iter().enumerate() {
+        if i > 0 { channels.push(','); }
+        let energy = channel.sum_squares_pcm.to_string();
+        channels.push_str(&format!("{{\"peak_pcm\":{},\"sum_pcm\":{},\"sum_squares_pcm\":{},\"rms\":{},\"dc\":{},\"crest_db\":{},\"rail_samples\":{}}}",
+            channel.peak_pcm, channel.sum_pcm, quoted(&energy), finite_number(Some(channel.rms)),
+            finite_number(Some(channel.dc)), finite_number(channel.crest_db), channel.rail_samples));
+    }
+    let mut waveform = String::new();
+    for (i, bin) in report.waveform.iter().enumerate() {
+        if i > 0 { waveform.push(','); }
+        waveform.push_str(&format!("[{},{},{},{},{}]", bin.channel, start + bin.first_frame,
+            start + bin.end_frame, bin.min_pcm, bin.max_pcm));
+    }
+    let rails = rail_list(&report.rail_locations, start);
+    let meters = if meters { meter_report(clip, report.frames) } else { "null".to_string() };
+    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"See structuredContent for waveform and measurements.\"}}],\"structuredContent\":{{\"rate\":{},\"sample_format\":\"pcm16\",\"start_frame\":{},\"frames\":{},\"channels\":[{}],\"waveform\":[{}],\"rail_locations\":[{}],\"omitted_rail_locations\":{},\"meters\":{}}},\"isError\":false}}",
+        report.sample_rate, start, report.frames, channels, waveform, rails, report.omitted_rail_locations, meters))
+}
+
+#[unconfined]
+fn analyze_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    match (args.get("asset"), args.get("artifact")) {
+        (Some(a), None) => analyze(assets, a.string().ok_or("expected an asset name")?, args, false),
+        (None, Some(a)) => {
+            let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
+            analyze(outputs, &name, args, true)
+        }
+        _ => Err("provide exactly one of asset or artifact"),
+    }
+}
+
+const UNITY_GAIN: u64 = 32768;
+
+fn match_gain(louder: u64, quieter: u64) -> u64 {
+    // Floor sqrt(quiet/loud) on a Q15 grid using only integer arithmetic.
+    // Split the multiply so the energy comparison fits into u64.
+    let denom = UNITY_GAIN * UNITY_GAIN;
+    let quotient = louder / denom;
+    let remainder = louder % denom;
+    let mut low = 0;
+    let mut high = UNITY_GAIN;
+    while low < high {
+        let mid = (low + high + 1) / 2;
+        let squared = mid * mid;
+        let scaled_whole = quotient * squared + remainder * squared / denom;
+        let scaled_fraction = remainder * squared % denom;
+        if scaled_whole < quieter || (scaled_whole == quieter && scaled_fraction == 0) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+fn attenuate(clip: &mut audio::Audio, gain: u64) {
+    if gain == UNITY_GAIN { return; }
+    let half = UNITY_GAIN as i64 / 2;
+    for sample in &mut clip.samples {
+        let scaled = *sample as i64 * gain as i64;
+        *sample = ((if scaled < 0 { scaled - half } else { scaled + half }) / UNITY_GAIN as i64) as i16;
+    }
+}
+
+#[unconfined]
+fn compare(outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+    let a_name = artifact_name(args.field("a").ok_or("expected artifact handle a")?)?;
+    let b_name = artifact_name(args.field("b").ok_or("expected artifact handle b")?)?;
+    let start = args.frame("start_frame").ok_or("start_frame must be a non-negative integer")?;
+    let b_start = match args.get("b_start_frame") {
+        None => start,
+        Some(_) => args.frame("b_start_frame").ok_or("b_start_frame must be a non-negative integer")?,
+    };
+    let count = args.frame("frame_count").ok_or("frame_count must be a positive integer")?;
+    let match_rms = match args.get("match_rms") {
+        None => false,
+        Some(Json::Bool(value)) => *value,
+        _ => return Err("match_rms must be boolean"),
+    };
+    let as_artifact = artifact_delivery(args)?;
+    let mut raw_budget = MAX_INPUT;
+    let mut flac_work = 0; // Compare resolves WAV artifacts only.
+    let (a_source, _) = read_source(outputs, &a_name, Some((start, count)),
+        &mut raw_budget, MAX_RESIDENT_DECODED, &mut flac_work, true, Some(as_artifact))?;
+    let (b_source, _) = read_source(outputs, &b_name, Some((b_start, count)),
+        &mut raw_budget, MAX_RESIDENT_DECODED - a_source.resident_bytes(), &mut flac_work, true, Some(as_artifact))?;
+    if a_source.rate() != b_source.rate() || a_source.channels() != b_source.channels() {
+        return Err("comparison requires matching sample rates and channel counts");
+    }
+    let format_a = a_source.format_name();
+    let format_b = b_source.format_name();
+    let shift = master::preview_shift(&a_source).max(master::preview_shift(&b_source));
+    let mut a = master::preview_pcm16(a_source, shift);
+    let mut b = master::preview_pcm16(b_source, shift);
+    let derivative = if format_a == "pcm16" && format_b == "pcm16" { String::new() }
+        else { format!(",\"source_formats\":[{},{}],\"audition_shift\":{},\"source_energy_basis\":\"audition_pcm16\"",
+            quoted(format_a), quoted(format_b), shift) };
+    let energy_a = audio::inspect(&a).sum_squares;
+    let energy_b = audio::inspect(&b).sum_squares;
+    let mut gain_a = UNITY_GAIN;
+    let mut gain_b = UNITY_GAIN;
+    let matching = if !match_rms { "off" }
+        else if energy_a == 0 || energy_b == 0 { "silent_input" }
+        else {
+            if energy_a > energy_b { gain_a = match_gain(energy_a, energy_b); }
+            if energy_b > energy_a { gain_b = match_gain(energy_b, energy_a); }
+            "rms"
+        };
+    attenuate(&mut a, gain_a);
+    attenuate(&mut b, gain_b);
+    let audition_files = if as_artifact {
+        let (a_file, a_handle) = store_audition(outputs, &a)?;
+        let (b_file, b_handle) = match store_audition(outputs, &b) {
+            Ok(wav) => wav,
+            Err(reason) => {
+                // Neither handle has been returned; avoid leaving half a pair behind.
+                let _ = std::fs::remove_file(outputs.join(a_file.as_str()).as_path());
+                return Err(reason);
+            }
+        };
+        format!(",\"mime_type\":\"audio/wav\",\"auditions\":[{{\"artifact\":{},\"handle\":{}}},{{\"artifact\":{},\"handle\":{}}}]",
+            quoted(&a_file), quoted(&a_handle), quoted(&b_file), quoted(&b_handle))
+    } else {
+        String::new()
+    };
+    // The two audio blocks always follow metadata in A, B order. The supplied
+    // handles are not echoed so a playback client can hide the assignment.
+    let b_offset = if b_start == start { String::new() } else { format!(",\"b_start_frame\":{}", b_start) };
+    let info = format!("{{\"start_frame\":{}{},\"frame_count\":{},\"rate\":{},\"channels\":{},\"matching\":{},\"gain_q15\":[{},{}],\"source_energy\":[{},{}]{}{}}}",
+        start, b_offset, count, a.sample_rate, a.channels, quoted(matching), gain_a, gain_b, energy_a, energy_b, derivative, audition_files);
+    if as_artifact {
+        return Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"A and B WAV windows saved. See structuredContent for handles in order.\"}}],\"structuredContent\":{},\"isError\":false}}", info));
+    }
+    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}},{},{}],\"structuredContent\":{},\"isError\":false}}",
+        quoted(&info), audio_block(&a), audio_block(&b), info))
+}
+
+#[unconfined]
+fn dispatch(assets: RefPath<'_>, outputs: RefPath<'_>, line: &[u8], initialized: &mut bool) -> String {
+    let s = match core::str::from_utf8(line) { Ok(v) => v, Err(_) => return error("null", -32700, "Parse error") };
+    let mut parser = Parser { s, i: 0, values: 0 };
+    let req = match parser.value(0) { Ok(v) => v, Err(_) => return error("null", -32700, "Parse error") };
+    parser.skip();
+    if parser.i != s.len() { return error("null", -32700, "Parse error"); }
+    if req.field("jsonrpc") != Some("2.0") { return error("null", -32600, "Invalid request"); }
+    let method = match req.field("method") { Some(m) => m, None => return error("null", -32600, "Invalid request") };
+    let id = match req.get("id") {
+        None => return String::new(), // notifications cannot run tools or change disk
+        Some(Json::String(v)) if v.len() <= 256 => quoted(v),
+        Some(Json::Number(v)) if v.len() <= 32 && v.as_bytes().iter().all(|b| b.is_ascii_digit() || *b == b'-') => v.to_string(),
+        _ => return error("null", -32600, "Invalid request id"),
+    };
+    if method == "initialize" {
+        let version = match req.get("params").and_then(|p| p.field("protocolVersion")) {
+            Some("2025-06-18") => "2025-06-18",
+            Some(_) => PROTOCOL,
+            None => return error(&id, -32602, "Expected protocolVersion"),
+        };
+        *initialized = true;
+        return response(&id, &format!("{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"nora\",\"version\":\"0.1.0-dev\"}}}}", quoted(version)));
+    }
+    if method == "ping" { return response(&id, "{}"); }
+    if !*initialized { return error(&id, -32002, "Initialize first"); }
+    if method == "tools/list" { return response(&id, &tools_list()); }
+    if method != "tools/call" { return error(&id, -32601, "Method not found"); }
+    let params = match req.get("params") { Some(p) => p, None => return error(&id,-32602,"Expected tool parameters") };
+    let empty = Json::Object(Vec::new());
+    let args = params.get("arguments").unwrap_or(&empty);
+    let r = match params.field("name") {
+        Some("nora_spec") if args.only(&[]) => Ok(text(&format!("{}\nMCP: input paths are asset basenames under the configured root. Omit output for a unique render. Use the returned handle as artifact in nora_inspect or nora_preview. Inline preview limit: 192000 PCM bytes; file auditions up to four seconds per clip.\n", cli::SPEC), false)),
+        Some("nora_inspect") if args.only(&["asset", "artifact"]) => {
+            inspect_selection(assets, outputs, args)
+        },
+        Some("nora_eval") if args.only(&["recipe", "output", "format", "channels", "reel"]) => {
+            let src = match args.field("recipe") {
+                Some(src) => src,
+                None => return error(&id, -32602, "Expected recipe"),
+            };
+            if args.get("output").is_some() && args.field("output").is_none() {
+                return error(&id, -32602, "Expected output string");
+            }
+            render_options(args).and_then(|options| evaluate(assets, outputs, src, args.field("output"), &options, args.get("reel")))
+        },
+        Some("nora_preview") if args.only(&["asset", "artifact", "start_frame", "frame_count", "delivery"]) => {
+            preview_selection(assets, outputs, args)
+        },
+        Some("nora_compare") if args.only(&["a", "b", "start_frame", "b_start_frame", "frame_count", "match_rms", "delivery"]) => {
+            compare(outputs, args)
+        },
+        Some("nora_batch") if args.only(&["recipes", "format", "channels"]) => batch(assets, outputs, args),
+        Some("nora_assets") if args.only(&["after", "limit"]) => asset_page(assets, args),
+        Some("nora_output_status") if args.only(&[]) => output_status(outputs),
+        Some("nora_preflight") if args.only(&["recipe", "format", "channels"]) => preflight(assets, args),
+        Some("nora_sweep") if args.only(&["recipe", "vary", "variants", "format", "channels"]) => sweep(assets, outputs, args),
+        Some("nora_analyze") if args.only(&["asset", "artifact", "start_frame", "frame_count", "bins", "rail_limit", "meters"]) => {
+            analyze_selection(assets, outputs, args)
+        },
+        _ => return error(&id, -32602, "Unknown tool or invalid arguments"),
+    };
+    match r {
+        Ok(v) => response(&id, &v),
+        Err(e) => response(&id, &text(e, true)),
+    }
+}
+
+#[unconfined]
+pub fn run(assets: &str, outputs: &str) -> Result<(), &'static str> {
+    // Roots are selected by the host, not by MCP callers. Deploy them as
+    // trusted directories, not shared writable directories for other users.
+    let assets = std::fs::canonicalize(assets).map_err(|_| "invalid asset root")?;
+    let outputs = std::fs::canonicalize(outputs).map_err(|_| "invalid output root")?;
+    let assets = assets.as_path();
+    let outputs = outputs.as_path();
+    let asset_meta = std::fs::metadata(assets).map_err(|_| "invalid asset root")?;
+    let output_meta = std::fs::metadata(outputs).map_err(|_| "invalid output root")?;
+    if !asset_meta.file_type().is_dir() || !output_meta.file_type().is_dir()
+        || assets.starts_with(outputs) || outputs.starts_with(assets) {
+        return Err("asset and output roots must be distinct non-nested directories");
+    }
+    let mut stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut initialized = false;
+    let mut over = false;
+    loop {
+        let n = stdin.read(&mut chunk).map_err(|_| "MCP stdin failed")?;
+        if n == 0 { return Ok(()); }
+        for b in &chunk[..n] {
+            if *b == b'\n' {
+                let reply = if over { error("null", -32700, "Request exceeds framing limit") }
+                    else { dispatch(assets, outputs, &bytes, &mut initialized) };
+                if !reply.is_empty() {
+                    stdout.write_all(reply.as_bytes()).map_err(|_| "MCP stdout failed")?;
+                    stdout.flush().map_err(|_| "MCP stdout failed")?;
+                }
+                bytes.clear(); over = false;
+            } else if bytes.len() < MAX_REQUEST && !over {
+                bytes.push(*b);
+            } else {
+                over = true;
+            }
+        }
+    }
+}

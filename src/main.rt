@@ -1,0 +1,26 @@
+// Headless audio authoring for agents. File I/O is confined to the CLI and stdio MCP boundaries.
+#![targets("x86_64-linux")]
+
+mod audio;
+mod analysis;
+mod acoustics;
+mod effects;
+mod graph;
+mod routing;
+mod room;
+mod wave;
+mod flac;
+mod file_open;
+mod master;
+mod recipe;
+mod preflight;
+mod timeline;
+mod resample;
+mod conversion;
+mod cli;
+mod mcp;
+
+#[unconfined]
+fn main() {
+    cli::run();
+}

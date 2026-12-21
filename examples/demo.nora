@@ -1,0 +1,5 @@
+# Synthetic install fixture, no recorded content.
+mix 48000 24000
+cue second 12000
+layer examples/demo-source.wav 0 1000 0 96:240 in=0 out=9600
+layer examples/demo-source.wav @second 600 0 96:240 in=0 out=9600

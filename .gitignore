@@ -1,0 +1,9 @@
+/third_party/
+/bazel-*
+/out/
+/user.bazelrc
+.DS_Store
+__pycache__/
+*.pyc
+
+/examples/demo-source.wav

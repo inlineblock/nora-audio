@@ -1,0 +1,82 @@
+// Plan each layer before touching the mix. No cropped or repeated PCM copies.
+use crate::{audio, recipe, resample};
+
+pub(crate) struct Plan {
+    pub source_count: usize,
+    pub play_frames: usize,
+    pub stride: usize,
+    pub end: usize,
+}
+
+fn exceeds_span(left: usize, right: usize, span: usize) -> bool {
+    left > span || right > span - left
+}
+
+pub(crate) fn plan(
+    script: &recipe::Recipe, source: &impl audio::SampleSource, layer: &recipe::Layer,
+) -> Result<Plan, &'static str> {
+    plan_shape(script, audio::pcm_frames(source)?, source.rate(), layer)
+}
+
+pub(crate) fn plan_shape(
+    script: &recipe::Recipe, frames: usize, input_rate: u32, layer: &recipe::Layer,
+) -> Result<Plan, &'static str> {
+    let end = layer.source_out.unwrap_or(frames);
+    if layer.source_in >= end || end > frames { return Err("source range outside recording or empty"); }
+    if !layer.resample && input_rate != script.rate {
+        return Err("sample-rate mismatch; add resample to the layer");
+    }
+    let count = end - layer.source_in;
+    let length = resample::convert_count(count, input_rate, script.rate)?;
+    if layer.plays == 0 || layer.plays > audio::MAX_LAYERS {
+        return Err("layer plays exceed mixer budget");
+    }
+    if layer.seam == 1 || (layer.seam != 0 && layer.plays == 1) || layer.seam >= length {
+        return Err("seam requires repeated plays and must be shorter than one play");
+    }
+    // Count both endpoints for each complementary crossfade, not for a plain fade.
+    let incoming = layer.fade_in.checked_add(if layer.from_previous { 1 } else { 0 }).ok_or("invalid fade-in")?;
+    let outgoing = layer.fade_out.checked_add(if layer.required_end.is_some() { 1 } else { 0 }).ok_or("invalid fade-out")?;
+    if layer.plays == 1 {
+        if exceeds_span(incoming, outgoing, length) { return Err("fades overlap or exceed clip length"); }
+    } else if exceeds_span(incoming, layer.seam, length) || exceeds_span(layer.seam, outgoing, length)
+        || (layer.plays > 2 && layer.seam > length / 2) {
+        return Err("loop seams and fades cannot overlap within a play");
+    }
+    let stride = length - layer.seam;
+    // A play has at least one frame and every additional play advances by stride.
+    if exceeds_span(layer.start, length, script.frames)
+        || layer.plays - 1 > (script.frames - layer.start - length) / stride {
+        return Err("layer plays do not fit mix duration");
+    }
+    let end = layer.start + length + (layer.plays - 1) * stride;
+    if layer.required_end.map_or(false, |required| required != end) {
+        return Err("xfade must equal the exact overlap with preceding layer");
+    }
+    Ok(Plan { source_count: count, play_frames: length, stride, end })
+}
+
+pub(crate) fn placement(layer: &recipe::Layer, plan: &Plan, index: usize) -> audio::Placement {
+    let crossfade = if layer.seam == 0 { 0 } else { layer.seam - 1 };
+    audio::Placement {
+        start: layer.start + index * plan.stride,
+        gain: layer.gain,
+        pan: layer.pan,
+        fade_in: if index == 0 { layer.fade_in } else { crossfade },
+        fade_out: if index + 1 == layer.plays { layer.fade_out } else { crossfade },
+    }
+}
+
+pub(crate) fn render_layer(
+    mix: &mut audio::Mix, source: &impl audio::SampleSource, layer: &recipe::Layer, plan: &Plan,
+) -> Result<(), &'static str> {
+    for index in 0..layer.plays {
+        let placement = placement(layer, plan, index);
+        if source.rate() == mix.sample_rate {
+            audio::layer_range(mix, source, layer.source_in, plan.source_count, &placement)?;
+        } else {
+            resample::layer_range(mix, source, layer.source_in, plan.source_count, &placement)?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,246 @@
+// Recipe timing is in mix frames except the half-open source range [in, out).
+use crate::audio::{MAX_FRAMES, MAX_LAYERS};
+use crate::routing;
+
+const MAX_CUES: usize = 256;
+
+#[derive(Drop)]
+pub struct Cue {
+    pub name: String,
+    pub frame: usize,
+}
+
+#[derive(Drop)]
+pub struct Layer {
+    pub(crate) line: usize,
+    pub path: String,
+    pub(crate) bus: usize,
+    pub start: usize,
+    pub gain: i64,
+    pub pan: i64,
+    pub resample: bool,
+    pub source_in: usize,
+    pub source_out: Option<usize>,
+    pub fade_in: usize,
+    pub fade_out: usize,
+    pub plays: usize,
+    pub seam: usize,
+    // The preceding layer's end depends on the actual asset duration.
+    pub from_previous: bool,
+    pub required_end: Option<usize>,
+}
+
+#[derive(Drop)]
+pub struct Recipe {
+    pub rate: u32,
+    pub frames: usize,
+    pub layers: Vec<Layer>,
+    pub cues: Vec<Cue>,
+    pub(crate) buses: Vec<routing::Bus>,
+}
+
+fn define_cue(recipe: &mut Recipe, words: &[&str]) -> Result<(), &'static str> {
+    if words.len() != 3 { return Err("expected cue NAME FRAME"); }
+    let name = words[1];
+    if name.len() > 64 || !name.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
+        return Err("cue names use 1..64 ASCII letters, digits, underscore or hyphen");
+    }
+    if recipe.cues.len() >= MAX_CUES { return Err("too many cues (maximum 256)"); }
+    if recipe.cues.iter().any(|cue| cue.name.as_str() == name) { return Err("duplicate cue name"); }
+    let frame = words[2].parse::<usize>().map_err(|_| "invalid cue frame")?;
+    if frame >= recipe.frames { return Err("cue frame outside mix"); }
+    recipe.cues.push(Cue { name: name.to_string(), frame });
+    Ok(())
+}
+
+fn start_frame(recipe: &Recipe, word: &str) -> Result<usize, &'static str> {
+    if word.starts_with("@") {
+        let name = word.get(1..).ok_or("invalid cue reference")?;
+        for cue in &recipe.cues {
+            if cue.name.as_str() == name { return Ok(cue.frame); }
+        }
+        return Err("unknown cue; define cue NAME FRAME before using @NAME");
+    }
+    let start = word.parse::<usize>().map_err(|_| "expected start frame or @NAME")?;
+    if start >= recipe.frames { return Err("start frame outside mix"); }
+    Ok(start)
+}
+
+fn fades(word: &str) -> Result<(usize, usize), &'static str> {
+    let mut parts = word.split(':');
+    let fade_in = parts.next().ok_or("expected fade")?.parse::<usize>().map_err(|_| "invalid fade-in")?;
+    let fade_out = match parts.next() {
+        Some(v) => v.parse::<usize>().map_err(|_| "invalid fade-out")?,
+        None => fade_in,
+    };
+    if parts.next().is_some() { return Err("expected FADE or FADE_IN:FADE_OUT"); }
+    Ok((fade_in, fade_out))
+}
+
+// Both fades include their zero and unity endpoints: N shared frames span N-1 intervals.
+fn join_previous(recipe: &mut Recipe, next: &mut Layer, overlap: usize) -> Result<(), &'static str> {
+    if overlap < 2 || overlap > recipe.frames - next.start {
+        return Err("xfade must overlap at least two frames within the mix");
+    }
+    let previous = recipe.layers.last_mut().ok_or("xfade needs a preceding layer")?;
+    if next.bus != previous.bus { return Err("xfade requires both layers on the same bus"); }
+    if next.start < previous.start { return Err("xfade starts before preceding layer"); }
+    if previous.fade_out != 0 || next.fade_in != 0 {
+        return Err("xfade requires zero outgoing and incoming fades at the join");
+    }
+    previous.required_end = Some(next.start + overlap);
+    previous.fade_out = overlap - 1;
+    next.from_previous = true;
+    next.fade_in = overlap - 1;
+    Ok(())
+}
+
+fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize) -> Result<usize, &'static str> {
+    if words.len() < 6 { return Err("expected layer PATH START GAIN PAN FADE [options]"); }
+    let start = start_frame(recipe, words[2])?;
+    let gain = words[3].parse::<i64>().map_err(|_| "invalid gain")?;
+    let pan = words[4].parse::<i64>().map_err(|_| "invalid pan")?;
+    if gain < -4000 || gain > 4000 || pan < -1000 || pan > 1000 {
+        return Err("gain must be -4000..4000 and pan -1000..1000");
+    }
+    let (fade_in, fade_out) = fades(words[5])?;
+    let mut resample = false;
+    let mut source_in = None;
+    let mut source_out = None;
+    let mut plays = None;
+    let mut seam = None;
+    let mut xfade = None;
+    let mut bus = None;
+    for option in &words[6..] {
+        if *option == "resample" {
+            if resample { return Err("duplicate resample option"); }
+            resample = true;
+            continue;
+        }
+        let mut parts = option.split('=');
+        let key = parts.next().ok_or("expected layer option")?;
+        if key == "bus" {
+            if bus.is_some() { return Err("duplicate layer bus"); }
+            let name = parts.next().ok_or("expected bus=NAME")?;
+            if parts.next().is_some() { return Err("expected bus=NAME"); }
+            bus = Some(routing::find(&recipe.buses, name).ok_or("define a layer's bus before using it")?);
+            continue;
+        }
+        let target = match key {
+            "in" => &mut source_in,
+            "out" => &mut source_out,
+            "plays" => &mut plays,
+            "seam" => &mut seam,
+            "xfade" => &mut xfade,
+            _ => return Err("expected in=N, out=N, plays=N, seam=N, xfade=N, bus=NAME or resample"),
+        };
+        if target.is_some() { return Err("duplicate layer option"); }
+        let value = parts.next().ok_or("expected option=N")?.parse::<usize>().map_err(|_| "expected nonnegative option value")?;
+        if parts.next().is_some() { return Err("expected option=N"); }
+        *target = Some(value);
+    }
+    let source_in = source_in.unwrap_or(0);
+    if source_out.map_or(false, |end| end <= source_in) { return Err("source out must be greater than in"); }
+    let plays = plays.unwrap_or(1);
+    let seam = seam.unwrap_or(0);
+    if plays == 0 || plays > MAX_LAYERS - used { return Err("expected 1..128 total layer plays"); }
+    if seam == 1 || (seam != 0 && plays == 1) { return Err("seam needs repeated plays and at least two overlapping frames"); }
+    let mut layer = Layer {
+        line, path: words[1].to_string(), bus: bus.unwrap_or(0), start, gain, pan, resample, source_in, source_out,
+        fade_in, fade_out, plays, seam, from_previous: false, required_end: None,
+    };
+    if let Some(overlap) = xfade { join_previous(recipe, &mut layer, overlap)?; }
+    recipe.layers.push(layer);
+    Ok(used + plays)
+}
+
+pub(crate) struct Diagnostic {
+    pub(crate) line: usize, // zero means no reliable recipe position
+    pub(crate) field: &'static str,
+    pub(crate) reason: &'static str,
+}
+
+impl Diagnostic {
+    pub(crate) fn new(line: usize, field: &'static str, reason: &'static str) -> Self {
+        Self { line, field, reason }
+    }
+
+    pub(crate) fn layer(line: usize, reason: &'static str) -> Self {
+        let field = match reason {
+            "invalid gain" => "gain",
+            "invalid pan" => "pan",
+            "gain must be -4000..4000 and pan -1000..1000" => "gain/pan",
+            "invalid cue reference" | "unknown cue; define cue NAME FRAME before using @NAME"
+                | "expected start frame or @NAME" | "start frame outside mix" => "start",
+            "invalid fade-in" | "invalid fade-out" | "expected FADE or FADE_IN:FADE_OUT"
+                | "fades overlap or exceed clip length" | "expected fade" => "fade",
+            "source out must be greater than in" | "source range outside recording or empty" => "in/out",
+            "sample-rate mismatch; add resample to the layer" | "resampled clip exceeds frame limit" => "resample",
+            "xfade must equal the exact overlap with preceding layer"
+                | "xfade needs a preceding layer" | "xfade requires both layers on the same bus"
+                | "xfade starts before preceding layer" => "xfade",
+            "expected 1..128 total layer plays" | "layer plays do not fit mix duration"
+                | "layer plays exceed mixer budget" => "plays",
+            "loop seams and fades cannot overlap within a play"
+                | "seam needs repeated plays and at least two overlapping frames"
+                | "seam requires repeated plays and must be shorter than one play" => "seam",
+            "expected bus=NAME" | "duplicate layer bus" | "define a layer's bus before using it" => "bus",
+            _ => "layer",
+        };
+        Self::new(line, field, reason)
+    }
+}
+
+pub fn parse(source: &str) -> Result<Recipe, &'static str> {
+    parse_diagnostic(source).map_err(|error| error.reason)
+}
+
+pub(crate) fn parse_diagnostic(source: &str) -> Result<Recipe, Diagnostic> {
+    let mut recipe = Recipe { rate: 0, frames: 0, layers: Vec::new(), cues: Vec::new(), buses: routing::new() };
+    let mut curves = Vec::new();
+    let mut header = false;
+    let mut used = 0;
+    for (number, line) in source.lines().enumerate() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() || words[0].starts_with("#") { continue; }
+        let parsed = (|| -> Result<(), &'static str> {
+            match words[0] {
+            "mix" => {
+                if header || words.len() != 3 { return Err("expected a single mix RATE FRAMES header"); }
+                recipe.rate = words[1].parse::<u32>().map_err(|_| "invalid sample rate")?;
+                recipe.frames = words[2].parse::<usize>().map_err(|_| "invalid frame count")?;
+                if recipe.rate < 8000 || recipe.rate > 96000 || recipe.frames == 0 || recipe.frames > MAX_FRAMES {
+                    return Err("unsupported sample rate or duration");
+                }
+                header = true;
+            }
+            "bus" if header => routing::add_bus(&mut recipe.buses, &words)?,
+            "curve" if header => routing::add_curve(&mut curves, &words, recipe.frames)?,
+            "effect" if header => routing::add_effect(&mut recipe.buses, &curves, &words, recipe.frames)?,
+            "cue" if header => define_cue(&mut recipe, &words)?,
+            "layer" if header => used = add_layer(&mut recipe, &words, used, number + 1)?,
+            _ if !header => return Err("expected mix RATE FRAMES before bus, curve, effect, cue or layer"),
+            _ => return Err("unknown recipe command"),
+            }
+            Ok(())
+        })();
+        parsed.map_err(|reason| {
+            let line = number + 1;
+            match words[0] {
+                "layer" if header => Diagnostic::layer(line, reason),
+                "mix" => Diagnostic::new(line, match reason {
+                    "invalid sample rate" => "rate",
+                    "invalid frame count" => "frames",
+                    _ => "mix",
+                }, reason),
+                "cue" if header => Diagnostic::new(line, "cue", reason),
+                "effect" if header => Diagnostic::new(line, "effect", reason),
+                "curve" if header => Diagnostic::new(line, "curve", reason),
+                "bus" if header => Diagnostic::new(line, "bus", reason),
+                _ => Diagnostic::new(line, "recipe", reason),
+            }
+        })?;
+    }
+    if !header { return Err(Diagnostic::new(0, "mix", "missing mix header")); }
+    Ok(recipe)
+}

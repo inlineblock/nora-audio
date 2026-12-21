@@ -1,0 +1,6 @@
+# Real recordings, converted to 48 kHz signed PCM16. Source rights are the author's responsibility.
+# Ten seconds, sample-accurate layering. Gain 1000 = unity; pan ±1000 = hard left/right.
+mix 48000 480000
+layer recordings/crowd.wav 0 550 0 2400
+layer recordings/cleats.wav 72000 950 -250 240
+layer recordings/whistle.wav 192000 710 300 120

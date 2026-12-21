@@ -1,0 +1,132 @@
+# Nora
+
+An agent-first, headless audio modeling and engineering studio authored in Rattle. The supported preview executable is an optimized Rust projection of that source.
+Inspired by Bob's source-to-artifact workflow, not a GUI-based DAW.
+
+**Development preview.** The tested Linux x86-64 executable is compiled to machine code with rustc from a bounded source projection. Direct Rattle compilation and performance are not verified. [Install or build the supported preview](docs/install.md).
+
+## Performance and agent cost
+
+The first matched Apple Silicon comparison passes the same audio fidelity gates.
+Nora's compact CLI recipes use **70–78% fewer authored tokens** than equivalent
+FFmpeg commands; one MCP batch uses **68% fewer request + response text tokens**
+than 32 separate calls, with byte-identical PCM.
+
+![Measured recipe tokens and batch MCP tokens](bench/results/figures/agent-token-cost.png)
+
+![Matched portable elapsed-time comparison](bench/results/figures/matched-timing.png)
+
+![Matched peak resident memory comparison](bench/results/figures/matched-memory.png)
+
+The portable projection also uses **80–83% less peak process RAM** (2.84–3.22 MiB
+versus 16.05–17.11 MiB); these are individual-process peaks, not total system or
+parallel worker memory. On a separate 20-second, eight-bus portable render,
+lazy allocation and last-use release reduced peak RSS from 139.73 to 66.41 MiB
+(52.5%) with identical output and 8.2% lower median elapsed time. See the
+[graph memory benchmark](docs/performance.md).
+
+The timing and memory graphs are of a **portable source projection**, not native Rattle
+performance. Token counts use `o200k_base` and exclude billing, full prompt
+context and binary audio. See the [benchmark methods and raw results](bench/README.md).
+
+On an independent **x86-64 Linux** cloud run, the exact source at `71745e7`
+was built as a static portable projection and all 13 regression suites passed.
+Across matched three-second workloads, median fresh-process time was 9.28–34.74 ms
+versus FFmpeg's 155.05–190.31 ms, and repeated median peak process RAM
+was 3.90–3.93 MiB versus 35.06–35.54 MiB. All audio quality gates passed.
+The Linux RSS launcher isolates each child from the Python harness's inherited
+memory high-water mark. [Raw Linux result](bench/results/linux/71745e7-x86_64.json).
+This is a platform-specific portable measurement, not native Rattle performance.
+
+![Matched Linux elapsed-time and peak RAM comparison](bench/results/linux/71745e7-x86_64.svg)
+
+An [independent Apple Metal experiment](bench/metal/README.md) compares CPU and GPU
+with identical samples: short mixes stay on CPU, while long offline convolution
+can benefit from Metal. These are Swift/Metal benchmark results, not native Rattle.
+
+![M4 Max direct DSP CPU and Metal comparison](bench/metal/results/m4max-dsp.svg)
+
+![M4 Max full-tail measured impulse response FFT comparison](bench/metal/results/m4max-york-tail.svg)
+
+## Real production pilots
+
+Two internal agent-assisted production trials used the Linux portable build on existing recorded ambience and impact audio. The trials drove true mono export, signed layer gain and typed effect/automation sweeps:
+
+- Three 12-second crowd-cue variants: authoring requests fell from 16,011 to
+  4,143 UTF-8 bytes (74% less), or 8,079 → 1,755 `o200k_base` request tokens (78% less);
+  compact typed sweeps produced PCM identical to
+  the equivalent expanded automation.
+- A 59,520-frame mono impact reel at 48 kHz retained every source sample across
+  PCM16, PCM24 and Float32, with stereo output unchanged relative to the prior
+  build. A four-second mono PCM16 audition used half the audio payload of stereo.
+- The same real two-take reel now renders in a single MCP call, including
+  sample-exact take boundaries, cue positions and source attribution in a
+  [compact manifest](docs/reels.md). The game-ready WAV is byte-identical.
+
+These were offline production tasks using actual recordings, not final runtime playback, independent human review, or listening approval. The original production recordings are not included.
+
+## Run a synthetic demo
+
+Unpack the verified Linux x86-64 standalone executable as `./nora` next to this checkout. Then run:
+
+    ./nora selftest
+    ./nora spec
+    python3 examples/make_demo.py
+    ./nora eval examples/demo.nora --out demo-v1.wav --channels 1
+
+The executable needs no Python, FFmpeg, Rust compiler or Rattle toolchain at runtime. Python generates the demo input only. [Install, verify and build](docs/install.md).
+
+The first slice reads real WAV recordings, arranges them on an exact sample clock,
+balances stereo, applies gain and fades, sums into wide accumulators and emits a
+deterministic stereo or mono PCM16 WAV plus machine-readable statistics. Inputs must match
+the mix rate unless the layer ends in explicit `resample`, e.g.
+`layer recordings/cleats-44100.wav 72000 950 -250 240 resample`. Start and fade
+are in **mix-rate frames**. Native rate conversion uses a Blackman-windowed sinc
+with integer sample/phase scheduling and Q20 weights. It keeps boundary samples
+constant beyond each edge and preserves DC. Converted samples retain Q20
+headroom through mixing; saturation occurs at final PCM16 export. Same-rate conversion is bit-exact and bypasses the
+filter. The CLI and scoped MCP tools also read bounded mono/stereo 16/24-bit native FLAC directly into the same mixer. FLAC inspect and preflight read metadata without decoding, while rendering validates the full stream. [Input formats and limits](docs/ingest.md). No sample libraries are bundled. Run from the project directory with local recordings.
+Outputs must be new files, so iteration cannot accidentally erase source recordings.
+`clipped_samples` counts actual clipping for eval; `rail_hits` reports source PCM rail hits for inspect, not proof of clipping;
+`peak_pcm` is pre-clipping for eval. `sum_squares` is post-clipping PCM energy.
+
+## Direction
+
+- Rattle-authored DSP, parsing, rendering, batch orchestration, analysis and MCP.
+- Source-controlled, editable recipes and repeatable A/B runs.
+- Recorded Foley, crowd, ambience and voices; procedural techniques augment reality,
+  not replace it with synthetic noises.
+- High-resolution mono and stereo mastering (PCM16/PCM24/Float32), signed layer
+  gain, and measured reverb/delay/spatial processing through recipe buses;
+  next is compressed interchange.
+- Benchmark same inputs, processing quality and exported format against a real
+  audio pipeline, separately measuring cold start and steady-state work.
+
+See [performance contract and first portable comparison](docs/performance.md),
+[audio-team direction](docs/audio-direction.md), and [MCP contract](docs/mcp.md).
+
+
+## Benchmarks and agent workflow
+
+See [the reproducible comparison suite](bench/README.md),
+[sample-clock editing](docs/timeline.md), and [render cache](docs/render-cache.md).
+Nora's Rattle production source implements Q20 mixing, bandlimited source-rate
+conversion, edits/loops/crossfades, reusable render sessions, immutable artifacts,
+bounded sample-exact MCP audio previews and level-matched A/B plus batch
+rendering. Scoped asset discovery, typed parameter sweeps, warm Q20 conversion
+caching, and bounded waveform/LUFS/true-peak analysis are integrated. Stateful
+EQ, automation, compression and sample-peak limiting are routed through named
+tracks, buses and sidechains. Auditions can also produce exact standalone WAV
+artifacts without including audio in the tool reply. CLI master export supports PCM24 and
+Float32. MCP defaults to PCM16 and supports opt-in PCM24 and Float32 masters,
+format-aware analysis, mono export, signed layer gain, compact typed bus-effect
+sweeps and seekable four-second deferred WAV auditions. Inline preview
+size remains capped. Measured convolution, fractional delay and spatial panning
+are integrated into recipe buses with portable numerical tests.
+Independent processes can render the same input recordings without
+overwriting one another. The current runtime and benchmark receipts use the Rust projection; they do not claim direct Rattle compiler validation.
+
+See [MCP discovery and sweeps](docs/mcp-discovery-sweeps.md), [meters](docs/analysis.md),
+[effect primitives](docs/effects.md), and [bus routing](docs/bus-graph.md).
+
+See [WAV masters](docs/masters.md) and [acoustics](docs/acoustics.md).
