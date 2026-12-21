@@ -191,6 +191,63 @@ impl Compressor {
     }
 }
 
+struct Gate {
+    opening: f64,
+    closing: f64,
+    attack_frames: u32,
+    hold_frames: u32,
+    release_frames: u32,
+    inv_attack: f64,
+    inv_release: f64,
+    floor: f64,
+    sidechain: bool,
+    open: bool,
+    below: u32,
+    remaining: u32,
+    current: f64,
+    target: f64,
+    step: f64,
+}
+
+impl Gate {
+    fn gain(&mut self, detector: f64) -> f64 {
+        if self.floor == 1.0 { return 1.0; }
+        let was_open = self.open;
+        if self.open {
+            if detector >= self.closing {
+                self.below = 0;
+            } else if self.below < self.hold_frames {
+                self.below += 1;
+            } else {
+                self.open = false;
+                self.below = 0;
+            }
+        } else if detector >= self.opening {
+            self.open = true;
+            self.below = 0;
+        }
+        if self.open != was_open {
+            let (target, frames, reciprocal) = if self.open {
+                (1.0, self.attack_frames, self.inv_attack)
+            } else {
+                (self.floor, self.release_frames, self.inv_release)
+            };
+            self.remaining = frames;
+            self.target = target;
+            self.step = fmul(fsub(target, self.current), reciprocal);
+            if frames == 0 { self.current = target; }
+        }
+        if self.remaining != 0 {
+            self.remaining -= 1;
+            // Compute exact ends; a partial release reverses from its
+            // reached gain, never restarting at one or at the floor.
+            self.current = if self.remaining == 0 { self.target }
+                else { fadd(self.current, self.step).clamp(self.floor, 1.0) };
+        }
+        self.current
+    }
+}
+
 struct Limiter {
     ceiling: f64,
     release: f64,
@@ -213,6 +270,7 @@ enum Stage {
     Gain(Automation),
     Width(Width),
     Compress(Compressor),
+    Gate(Gate),
     Limit(Limiter),
     Room(room::Processor),
 }
@@ -406,6 +464,38 @@ pub fn compressor(settings: &CompressorSettings) -> Result<Effect, &'static str>
     }) })
 }
 
+pub(crate) struct GateSettings {
+    pub(crate) open_dbfs: f64,
+    pub(crate) close_dbfs: f64,
+    pub(crate) attack_frames: u32,
+    pub(crate) hold_frames: u32,
+    pub(crate) release_frames: u32,
+    pub(crate) floor_milli: u32,
+    pub(crate) use_sidechain: bool,
+}
+
+pub(crate) fn noise_gate(settings: &GateSettings) -> Result<Effect, &'static str> {
+    if !settings.open_dbfs.is_finite() || !settings.close_dbfs.is_finite()
+        || !(-90.0..=0.0).contains(&settings.open_dbfs)
+        || !(-90.0..=0.0).contains(&settings.close_dbfs) {
+        return Err("gate thresholds must be -90..0 dBFS");
+    }
+    if settings.close_dbfs > settings.open_dbfs { return Err("gate close threshold must not exceed open threshold"); }
+    if settings.floor_milli > 1000 { return Err("gate floor must be 0..1000 milli"); }
+    validate_time(settings.attack_frames)?;
+    validate_time(settings.hold_frames)?;
+    validate_time(settings.release_frames)?;
+    let inverse = |frames: u32| if frames == 0 { 0.0 } else { fdiv(1.0, frames as f64) };
+    let floor = fmul(settings.floor_milli as f64, 0.001);
+    Ok(Effect { stage: Stage::Gate(Gate {
+        opening: db_to_amplitude(settings.open_dbfs), closing: db_to_amplitude(settings.close_dbfs),
+        attack_frames: settings.attack_frames, hold_frames: settings.hold_frames, release_frames: settings.release_frames,
+        inv_attack: inverse(settings.attack_frames), inv_release: inverse(settings.release_frames),
+        floor, sidechain: settings.use_sidechain, open: false, below: 0,
+        remaining: 0, current: floor, target: floor, step: 0.0,
+    }) })
+}
+
 pub fn sample_peak_limiter(ceiling_dbfs: f64, release_frames: u32) -> Result<Effect, &'static str> {
     if !ceiling_dbfs.is_finite() || ceiling_dbfs < -60.0 || ceiling_dbfs > 0.0 {
         return Err("sample-peak limiter ceiling must be -60..0 dBFS");
@@ -441,6 +531,7 @@ impl Chain {
                 return Err("biquad sample rate does not match effect chain");
             }
             Stage::Compress(compressor) if compressor.sidechain => self.needs_sidechain = true,
+            Stage::Gate(gate) if gate.sidechain => self.needs_sidechain = true,
             _ => {}
         }
         self.stages.push(effect);
@@ -458,12 +549,12 @@ impl Chain {
             return Err("effect block or timeline exceeds frame budget");
         }
         if let Some(sidechain) = key {
-            if !self.needs_sidechain { return Err("effect chain has no keyed compressor"); }
+            if !self.needs_sidechain { return Err("effect chain has no keyed effect"); }
             if sidechain.len() != samples.len() { return Err("sidechain and effect block lengths differ"); }
             for sample in sidechain {
                 if !valid_frame(*sample) { return Err("sidechain exceeds mixer headroom"); }
             }
-        } else if self.needs_sidechain { return Err("keyed compressor requires sidechain frames"); }
+        } else if self.needs_sidechain { return Err("keyed effect requires sidechain frames"); }
         for sample in &*samples {
             if !valid_frame(*sample) { return Err("effect input exceeds mixer headroom"); }
         }
@@ -519,6 +610,10 @@ impl Chain {
                     Stage::Compress(compressor) => {
                         let detector = if compressor.sidechain { key_peak } else { left.abs().max(right.abs()) };
                         compressor.gain(detector)
+                    }
+                    Stage::Gate(gate) => {
+                        let detector = if gate.sidechain { key_peak } else { left.abs().max(right.abs()) };
+                        gate.gain(detector)
                     }
                     Stage::Limit(limiter) => limiter.gain(left.abs().max(right.abs())),
                 };

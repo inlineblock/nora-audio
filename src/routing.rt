@@ -1,7 +1,7 @@
 // Recipe-level bus declarations and effect specs; no audio storage here.
 use crate::audio::MAX_FRAMES;
 use crate::room;
-use crate::effects::{self, Effect, CompressorSettings, GainPoint};
+use crate::effects::{self, Effect, CompressorSettings, GateSettings, GainPoint};
 
 pub(crate) const DENSE_BUSES: usize = 16;
 // Stream bus storage: one signed 64-bit pair per frame in an 8 MiB working set.
@@ -63,6 +63,7 @@ pub(crate) enum EffectSpec {
     WidthCurve(Vec<GainPoint>),
     GainTransition(GainTransition),
     Compressor(CompressorSettings, Option<String>),
+    Gate(GateSettings, Option<String>),
     Limiter(f64, u32),
     Room(room::Spec),
 }
@@ -79,6 +80,7 @@ impl EffectSpec {
             EffectSpec::WidthCurve(points) => effects::stereo_width_curve(points),
             EffectSpec::GainTransition(transition) => transition.bind(),
             EffectSpec::Compressor(settings, _) => effects::compressor(settings),
+            EffectSpec::Gate(settings, _) => effects::noise_gate(settings),
             EffectSpec::Limiter(ceiling, release) => effects::sample_peak_limiter(*ceiling, *release),
             EffectSpec::Room(_) => Err("room effects bind after impulse admission"),
         }
@@ -86,7 +88,7 @@ impl EffectSpec {
 
     pub(crate) fn key_bus(&self) -> Option<&str> {
         match self {
-            EffectSpec::Compressor(_, Some(name)) => Some(name.as_str()),
+            EffectSpec::Compressor(_, Some(name)) | EffectSpec::Gate(_, Some(name)) => Some(name.as_str()),
             _ => None,
         }
     }
@@ -262,13 +264,7 @@ fn compressor(words: &[&str]) -> Result<EffectSpec, &'static str> {
     if words.len() < 5 || words.len() > 6 {
         return Err("expected compressor DBFS RATIO ATTACK_FRAMES RELEASE_FRAMES MAKEUP_DB [key=BUS]");
     }
-    let key = if words.len() == 6 {
-        let prefix = "key=";
-        if !words[5].starts_with(prefix) { return Err("expected compressor key=BUS"); }
-        let name = words[5].get(prefix.len()..).ok_or("invalid compressor key")?;
-        if !valid_bus_name(name) { return Err("invalid compressor key bus name"); }
-        Some(name.to_string())
-    } else { None };
+    let key = dynamics_key(words.get(5).copied(), "expected compressor key=BUS", "invalid compressor key bus name")?;
     let settings = CompressorSettings {
         threshold_dbfs: real(words[0])?,
         ratio: real(words[1])?,
@@ -278,6 +274,27 @@ fn compressor(words: &[&str]) -> Result<EffectSpec, &'static str> {
         use_sidechain: key.is_some(),
     };
     Ok(EffectSpec::Compressor(settings, key))
+}
+
+fn dynamics_key(word: Option<&str>, expected: &'static str, invalid_name: &'static str)
+    -> Result<Option<String>, &'static str> {
+    let Some(word) = word else { return Ok(None); };
+    let name = word.strip_prefix("key=").ok_or(expected)?;
+    if !valid_bus_name(name) { return Err(invalid_name); }
+    Ok(Some(name.to_string()))
+}
+
+fn gate(words: &[&str]) -> Result<EffectSpec, &'static str> {
+    if words.len() < 6 || words.len() > 7 {
+        return Err("expected gate OPEN_DBFS CLOSE_DBFS ATTACK HOLD RELEASE FLOOR_MILLI [key=BUS]");
+    }
+    let key = dynamics_key(words.get(6).copied(), "expected gate key=BUS", "invalid gate key bus name")?;
+    let floor = words[5].parse::<u32>().map_err(|_| "gate floor must be 0..1000 milli")?;
+    Ok(EffectSpec::Gate(GateSettings {
+        open_dbfs: real(words[0])?, close_dbfs: real(words[1])?,
+        attack_frames: frames(words[2])?, hold_frames: frames(words[3])?, release_frames: frames(words[4])?,
+        floor_milli: floor, use_sidechain: key.is_some(),
+    }, key))
 }
 
 fn reverb(words: &[&str]) -> Result<EffectSpec, &'static str> {
@@ -354,6 +371,7 @@ pub(crate) fn add_effect(
             }
         },
         "compressor" => compressor(arguments)?,
+        "gate" => gate(arguments)?,
         "reverb" => reverb(arguments)?,
         "delay" if arguments.len() == 2 => EffectSpec::Room(room::Spec::Delay {
             left: real(arguments[0])?,
@@ -380,7 +398,7 @@ pub(crate) fn add_effect(
         }
         "spatial" => spatial(arguments)?,
         "limiter" if arguments.len() == 2 => EffectSpec::Limiter(real(arguments[0])?, frames(arguments[1])?),
-        _ => return Err("expected lowpass HZ Q [HIGH_HZ cutoff_curve=NAME], highpass HZ Q, eq HZ Q DB, drive BOOST_DB TRIM_DB WET_MILLI, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], width MILLI|curve=NAME, compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME], phaser LOW_HZ HIGH_HZ RATE_MHZ WET_MILLI SPREAD_DEG [wet_curve=NAME], or spatial PAN DISTANCE_M [propagation]"),
+        _ => return Err("expected lowpass HZ Q [HIGH_HZ cutoff_curve=NAME], highpass HZ Q, eq HZ Q DB, drive BOOST_DB TRIM_DB WET_MILLI, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], width MILLI|curve=NAME, compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], gate OPEN_DBFS CLOSE_DBFS ATTACK HOLD RELEASE FLOOR_MILLI [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME], phaser LOW_HZ HIGH_HZ RATE_MHZ WET_MILLI SPREAD_DEG [wet_curve=NAME], or spatial PAN DISTANCE_M [propagation]"),
     };
     effects.push(effect);
     Ok(())

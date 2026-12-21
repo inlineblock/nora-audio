@@ -77,7 +77,7 @@ fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize)
         let mut stages = Vec::with_capacity(bus.effects.len());
         for spec in &bus.effects {
             if let Some(name) = spec.key_bus() {
-                let source = routing::find(&script.buses, name).ok_or("compressor references an unknown key bus")?;
+                let source = routing::find(&script.buses, name).ok_or("effect references an unknown key bus")?;
                 if key.is_some() && key != Some(source) {
                     return Err("a bus can use only one sidechain key bus");
                 }
@@ -290,7 +290,7 @@ impl Render {
 
 // Blocks own all effect chains for this request. They are never reopened at
 // a segment boundary. Q20 buffers are current-block only; an upstream block
-// is available to both its route destination and keyed compressor.
+// is available to both its route destination and keyed effects.
 #[derive(Drop)]
 pub(crate) struct StreamGraph {
     plan: Plan,
