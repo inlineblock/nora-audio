@@ -2,6 +2,7 @@
 // Half-open source ranges still use source frames.
 use crate::audio::{MAX_EVENTS, MAX_FRAMES, MAX_LAYERS};
 use crate::{instrument, routing};
+use std::collections::BTreeMap;
 use std::path::RefPath;
 
 const MAX_CUES: usize = 256;
@@ -58,6 +59,209 @@ fn define_cue(recipe: &mut Recipe, words: &[&str], score: &mut crate::score::Sco
     if frame >= recipe.frames { return Err("cue frame outside mix"); }
     recipe.cues.push(Cue { name: name.to_string(), frame });
     Ok(())
+}
+
+// A section selects exactly one note pattern at its fixed song-clock
+// position. All identifiers and filenames borrow existing recipe text.
+// Never open, schedule or advance instrument state for unselected takes.
+#[derive(Drop)]
+struct TakeSection<'a> {
+    line: usize,
+    span: TakeSpan,
+    takes: BTreeMap<&'a str,&'a str>,
+    selected: Option<&'a str>,
+    placed: bool,
+}
+
+// Both existing placement grammars validate the same authored pattern span.
+#[derive(Clone, Copy)]
+pub(crate) struct TakeSpan {
+    pub(crate) ppq: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+impl TakeSpan {
+    pub(crate) fn check_ppq(self, current: u64) -> Result<(), &'static str> {
+        if current != self.ppq { return Err("selected take pattern must match the section ppq"); }
+        Ok(())
+    }
+    pub(crate) fn check_gate(self, offset: u64, length: u64) -> Result<(), &'static str> {
+        if offset < self.start || offset >= self.end || length > self.end-offset {
+            return Err("selected take note or gate crosses its section bounds");
+        }
+        Ok(())
+    }
+}
+
+fn take_name(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 &&
+        value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+// The archive checks one recipe line at a time. Its dependency adapter can
+// reuse this same declaration/filename validation without planning audio.
+pub(crate) fn take_reference<'a>(words: &[&'a str]) -> Result<&'a str, &'static str> {
+    if words.len() != 4 || words[0] != "take" || !take_name(words[1]) || !take_name(words[2])
+        || !crate::file_open::scoped_name(words[3], ".norn") {
+        return Err("expected take SECTION NAME FILE.norn");
+    }
+    Ok(words[3])
+}
+
+// A take slot is never an asset path. Call this with the whole row from
+// dependency discovery as well as the renderer to retain strict syntax.
+pub(crate) fn take_placement<'a>(words: &[&'a str]) -> Result<Option<&'a str>, &'static str> {
+    if words.first().copied() != Some("pattern") { return Ok(None); }
+    let Some(section) = words.get(2).and_then(|word| word.strip_prefix("take=")) else { return Ok(None); };
+    let invalid = "expected pattern INSTRUMENT take=SECTION START BPM or tick=N [bus=NAME]";
+    if !take_name(section) || !take_name(words[1]) { return Err(invalid); }
+    let start = *words.get(3).ok_or(invalid)?;
+    let next = if let Some(tick) = start.strip_prefix("tick=") {
+        let _ = crate::score::tick(tick)?;
+        4
+    } else {
+        if let Some(cue) = start.strip_prefix('@') {
+            if !take_name(cue) { return Err(invalid); }
+        } else {
+            let _ = start.parse::<usize>().map_err(|_| invalid)?;
+        }
+        let _ = words.get(4).and_then(|b| b.parse::<u64>().ok())
+            .filter(|v| *v>=20 && *v<=400).ok_or(invalid)?;
+        5
+    };
+    if words.len()!=next && !(words.len()==next+1 && words[next].strip_prefix("bus=").map_or(false,take_name)) {
+        return Err(invalid);
+    }
+    Ok(Some(section))
+}
+
+fn section_line<'a>(sections: &mut BTreeMap<&'a str,TakeSection<'a>>,
+                    words: &[&'a str], line: usize) -> Result<(), &'static str> {
+    match words[0] {
+        "section" => {
+            if words.len()!=5 || !take_name(words[1]) {
+                return Err("expected section NAME ppq=N tick=START end_tick=END");
+            }
+            let ppq=words[2].strip_prefix("ppq=").and_then(|n| n.parse::<u64>().ok())
+                .filter(|n| *n>=1 && *n<=9600).ok_or("section ppq must be 1..9600")?;
+            let start=crate::score::tick(words[3].strip_prefix("tick=").ok_or("expected section tick=START")?)?;
+            let end=crate::score::tick(words[4].strip_prefix("end_tick=").ok_or("expected section end_tick=END")?)?;
+            if end<=start { return Err("section end tick must be after its start"); }
+            if sections.contains_key(words[1]) { return Err("duplicate section name"); }
+            sections.insert(words[1],TakeSection {line,span:TakeSpan {ppq,start,end},
+                takes:BTreeMap::new(),selected:None,placed:false});
+        }
+        "take" => {
+            let path=take_reference(words)?;
+            let section=sections.get_mut(words[1]).ok_or("define a section before declaring its takes")?;
+            if section.placed { return Err("declare all takes before placing the section"); }
+            if section.takes.contains_key(words[2]) { return Err("duplicate take name within section"); }
+            section.takes.insert(words[2],path);
+        }
+        "select" => {
+            if words.len()!=3 || !take_name(words[1]) || !take_name(words[2]) {
+                return Err("expected select SECTION TAKE");
+            }
+            let section=sections.get_mut(words[1]).ok_or("define a section before selecting its take")?;
+            if section.placed { return Err("select a take before placing its section"); }
+            if section.selected.is_some() { return Err("a section must have exactly one selection"); }
+            if !section.takes.contains_key(words[2]) { return Err("selected take is not declared in this section"); }
+            section.selected=Some(words[2]);
+        }
+        _ => return Err("invalid section declaration"),
+    }
+    Ok(())
+}
+
+fn resolve_take<'a>(sections: &mut BTreeMap<&'a str,TakeSection<'a>>, name: &str)
+                    -> Result<(&'a str,TakeSpan), &'static str> {
+    let section=sections.get_mut(name).ok_or("unknown pattern take section")?;
+    if section.placed { return Err("place each selected section exactly once"); }
+    let selected=section.selected.ok_or("select a declared take before placing its section")?;
+    let path=*section.takes.get(selected).ok_or("selected take is not declared in this section")?;
+    section.placed=true;
+    Ok((path,section.span))
+}
+
+fn words_for_takes(line: &str) -> Vec<&str> {
+    // Ordinary recipe lines need no allocation here. Record at most one
+    // extra token beyond the widest take placement so malformed rows fail.
+    let mut words=line.split_whitespace();
+    let Some(command)=words.next() else { return Vec::new(); };
+    if matches!(command,"section"|"take"|"select") {
+        let mut take=Vec::with_capacity(6);
+        take.push(command);
+        take.extend(words.take(5));
+        return take;
+    }
+    if command=="pattern" {
+        if let (Some(alias),Some(target))=(words.next(),words.next()) {
+            if target.starts_with("take=") {
+                let mut take=Vec::with_capacity(7);
+                take.extend([command,alias,target]);
+                take.extend(words.take(4));
+                return take;
+            }
+        }
+    }
+    Vec::new()
+}
+
+// Archive validation already streams unbounded ordinary recipe text. Keep
+// only its take clauses here, under the same caller-owned project metadata
+// budget; share syntax, catalog checks and note bounds with rendering.
+#[derive(Drop)]
+pub(crate) struct TakeMetadata { declarations: String }
+
+impl TakeMetadata {
+    pub(crate) fn new() -> Self { Self { declarations:String::new() } }
+
+    pub(crate) fn observe(&mut self, line: &str, remaining: &mut usize) -> Result<(), &'static str> {
+        if words_for_takes(line).is_empty() { return Ok(()); }
+        let bytes = line.len().checked_add(1).ok_or("take metadata budget exceeded")?;
+        if bytes > *remaining { return Err("take metadata budget exceeded"); }
+        *remaining -= bytes;
+        self.declarations.push_str(line);
+        self.declarations.push('\n');
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, remaining: &mut usize,
+            mut read: impl FnMut(&str,usize) -> Result<Vec<u8>, &'static str>) -> Result<(), &'static str> {
+        if self.declarations.is_empty() { return Ok(()); }
+        let mut sections = BTreeMap::new();
+        for (i,line) in self.declarations.lines().enumerate() {
+            let words=words_for_takes(line);
+            if words.is_empty() { continue; }
+            if words[0]=="pattern" {
+                let name=take_placement(&words)?.ok_or("invalid section placement")?;
+                let _=resolve_take(&mut sections,name)?;
+            } else {
+                section_line(&mut sections,&words,i+1)?;
+            }
+        }
+        let mut files:BTreeMap<&str,Vec<TakeSpan>>=BTreeMap::new();
+        for section in sections.values() {
+            if !section.placed { return Err("each declared take section needs one placement"); }
+            for path in section.takes.values() {
+                files.entry(*path).or_insert_with(Vec::new).push(section.span);
+            }
+        }
+        for (path,spans) in files {
+            let cap=(*remaining).min(32*1024);
+            if cap==0 { return Err("take metadata budget exceeded"); }
+            let data=read(path,cap)?;
+            if data.is_empty() || data.len()>cap { return Err("take metadata budget exceeded"); }
+            *remaining -= data.len();
+            let pattern=crate::pattern::parse(crate::library::source(&data)?)?;
+            for span in spans {
+                span.check_ppq(pattern.ticks)?;
+                for &(offset,_,_,length) in &pattern.notes { span.check_gate(offset,length)?; }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn start_frame(recipe: &Recipe, word: &str) -> Result<usize, &'static str> {
@@ -221,6 +425,7 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
     let mut recipe = Recipe { rate: 0, frames: 0, layers: Vec::new(), cues: Vec::new(), buses: routing::new(), bend_points: 0 };
     let mut instruments = instrument::Bank::new();
     let mut score = crate::score::Score::new();
+    let mut sections = BTreeMap::new();
     let mut presets = Vec::new();
     let mut curves = Vec::new();
     let mut send_budget = crate::graph::MAX_STREAM_EFFECT_STATE;
@@ -253,14 +458,25 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
             "tempo" if header => score.tempo(&words)?,
             "cue" if header => define_cue(&mut recipe, &words, &mut score)?,
             "instrument" if header => instrument::define(&mut instruments, &words, assets)?,
-            "pattern" if header && words.get(3).map_or(false, |value| value.starts_with("tick=")) => {
-                notes += score.place(&instruments, &recipe, &words, number + 1, assets, max_events - used - notes)?;
-                after_pending_note = true;
-            }
+            "section" | "take" | "select" if header => section_line(&mut sections,&words,number + 1)?,
             "pattern" if header => {
-                notes += crate::pattern::place(&mut instruments, &mut recipe, &words, number + 1, assets, max_events - used - notes)?;
-                score.bind(words[1], false)?;
-                after_pending_note = false;
+                let mut replaced=["";6];
+                let (placement,span): (&[&str],Option<TakeSpan>) = if let Some(name) = take_placement(&words)? {
+                    let (path,span)=resolve_take(&mut sections,name)?;
+                    // Replace only the basename, preserving the original clock, origin,
+                    // instrument alias and bus through the usual placement parser.
+                    replaced[..words.len()].copy_from_slice(&words);
+                    replaced[2]=path;
+                    (&replaced[..words.len()],Some(span))
+                } else { (&words,None) };
+                if placement.get(3).map_or(false, |value| value.starts_with("tick=")) {
+                    notes += score.place(&instruments,&recipe,placement,number+1,assets,max_events-used-notes,span)?;
+                    after_pending_note=true;
+                } else {
+                    notes += crate::pattern::place(&mut instruments,&mut recipe,placement,number+1,assets,max_events-used-notes,span)?;
+                    score.bind(placement[1],false)?;
+                    after_pending_note=false;
+                }
             }
             "note" if header => {
                 instrument::play(&mut instruments, &mut recipe, &words, number + 1)?;
@@ -286,7 +502,10 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
             match words[0] {
                 "instrument" if header => Diagnostic::new(line, "instrument", reason),
                 "note" if header => Diagnostic::new(line, "note", reason),
+                "pattern" if header && words.get(2).map_or(false, |value| value.starts_with("take=")) =>
+                    Diagnostic::new(line, "section take", reason),
                 "pattern" if header && words.get(3).map_or(false, |value| value.starts_with("tick=")) => Diagnostic::new(line, "pattern", reason),
+                "section" | "take" | "select" if header => Diagnostic::new(line, "section take", reason),
                 "pattern" if header => Diagnostic::new(line, "note", reason),
                 "clock" if header => Diagnostic::new(line, "clock", reason),
                 "tempo" if header => Diagnostic::new(line, "tempo", reason),
@@ -305,6 +524,9 @@ fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events
         })?;
     }
     if !header { return Err(Diagnostic::new(0, "mix", "missing mix header")); }
+    if let Some(line)=sections.values().filter(|s| !s.placed).map(|s| s.line).min() {
+        return Err(Diagnostic::new(line,"section take","each declared take section needs one placement"));
+    }
     score.finish(&mut instruments, &mut recipe)?;
     Ok(recipe)
 }

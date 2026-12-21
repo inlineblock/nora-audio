@@ -1,0 +1,2 @@
+instrument 1
+voice harmonic low=26 high=53 attack_ms=10 decay_ms=145 sustain_milli=560 release_ms=75 partials=1:1000,2:310,3:66

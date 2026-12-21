@@ -1,0 +1,2 @@
+instrument 1
+voice sub low=24 high=50 attack_ms=3 decay_ms=155 release_ms=31 brightness=137 variation=51 seed=684

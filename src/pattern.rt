@@ -53,7 +53,8 @@ pub(crate) fn parse(text: &str) -> Result<Pattern, &'static str> {
 
 #[unconfined]
 pub(crate) fn place(instruments: &mut instrument::Bank, session: &mut recipe::Recipe,
-                    words: &[&str], line: usize, assets: RefPath<'_>, remaining: usize) -> Result<usize, &'static str> {
+                    words: &[&str], line: usize, assets: RefPath<'_>, remaining: usize,
+                    span: Option<recipe::TakeSpan>) -> Result<usize, &'static str> {
     if !(words.len() == 5 || (words.len() == 6 && words[5].starts_with("bus=")))
         || !crate::file_open::scoped_name(words[2], ".norn") {
         return Err("expected pattern INSTRUMENT FILE.norn START BPM [bus=NAME]");
@@ -66,10 +67,23 @@ pub(crate) fn place(instruments: &mut instrument::Bank, session: &mut recipe::Re
     let scale = session.rate as u64 * 60;
     let denominator = bpm * pattern.ticks;
     let frame = |tick: u64| ((tick * scale + denominator/2) / denominator) as usize;
+    let section_end = if let Some(s) = span {
+        s.check_ppq(pattern.ticks)?;
+        let limit = frame(s.end);
+        if limit<=frame(s.start) || limit>session.frames-start {
+            return Err("take section must span at least one frame inside the mix");
+        }
+        Some(limit)
+    } else { None };
     for (i, &(at, key, velocity, length)) in pattern.notes.iter().enumerate() {
+        if let Some(s) = span { s.check_gate(at,length)?; }
         let offset = frame(at);
+        let event_frames = (frame(at+length)-offset).max(1);
+        if section_end.map_or(false,|end| offset+event_frames>end) {
+            return Err("selected take note or gate crosses its section end after frame rounding");
+        }
         let horizon = if pattern.bends[i].is_some() || pattern.amps[i].is_some() { audio::MAX_FRAMES } else { session.frames };
-        let duration = (frame(at+length)-offset).max(1).min(horizon);
+        let duration = event_frames.min(horizon);
         play_note(instruments, session, words[1], start + offset, key, velocity, duration, words.get(5).copied(), pattern.bends[i].as_ref().map(|s| s.as_str()),
             pattern.amps[i].as_ref().map(|s| s.as_str()), line)?;
     }

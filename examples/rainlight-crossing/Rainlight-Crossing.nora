@@ -1,0 +1,48 @@
+mix 48000 383040
+clock 480
+tempo 0 96
+cue Crosswalk tick=0
+cue Answer tick=1440
+cue Shelter tick=2880
+cue Home tick=4320
+instrument Signal Signal.nori
+instrument Shade Shade.nori
+instrument Rail Rail.nori
+instrument Rain Rain.nori
+instrument Step Step.nori
+bus Signal master
+bus Shade master
+bus Rail master
+bus Rain master
+bus Step master
+bus Distance master
+curve Depart 0:108 92500:156 178000:96 258000:165 322000:126 382900:0
+pattern Signal Signal.norn 0 96 bus=Signal
+pattern Shade Shade.norn 0 96 bus=Shade
+pattern Rail Rail.norn 0 96 bus=Rail
+pattern Rain Rain.norn 0 96 bus=Rain
+pattern Step Step.norn 0 96 bus=Step
+effect Signal gain 0:490
+effect Signal highpass 211 .707
+effect Signal lowpass 3900 .707
+effect Signal spatial -0.13 1.03
+effect Shade gain 0:255
+effect Shade highpass 129 .707
+effect Shade lowpass 2450 .707
+effect Shade spatial 0.19 1.02
+effect Rail gain 0:370
+effect Rail lowpass 310 .707
+effect Rain gain 0:127
+effect Rain highpass 1005 .707
+effect Rain spatial 0.28 1.02
+effect Step gain 0:410
+effect Step lowpass 260 .707
+send Signal Distance 850 curve=Depart
+send Rain Distance 53
+effect Distance delay 8900 16000
+effect Distance highpass 450 .707
+effect Distance lowpass 4100 .707
+effect Distance spatial 0.24 1.02
+effect master highpass 26 .707
+effect master compressor -18 1.4 540 3900 0.9
+effect master gain 0:1900

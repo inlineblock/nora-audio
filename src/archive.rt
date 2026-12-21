@@ -512,6 +512,20 @@ fn read_instrument_member(file: &mut File,e: &Entry,ticket: Option<&Ticket>) -> 
     parser.finish()
 }
 
+// An inactive take is bounded pattern text, never a recording to decode.
+// Use the exact indexed basename and verify the already staged body bytes.
+#[unconfined]
+fn take_pattern_body(file:&mut File,index:&Index,name:&str,cap:usize) -> Check<Vec<u8>> {
+    if !file_open::scoped_name(name,".norn") { return Err("take requires a scoped pattern member"); }
+    let e=look(file,index,name)?;
+    if e.bytes>cap as u64 { return Err("take pattern exceeds archive metadata byte budget"); }
+    let mut body=vec![0u8;e.bytes as usize];
+    seek(file,e.offset)?;
+    read(file,&mut body)?;
+    if sum(FNV_INIT,&body)!=e.hash { return Err("archive take pattern checksum mismatch"); }
+    Ok(body)
+}
+
 // Validate deterministic manifest/index binding and the dependency graph.
 // Text sizes follow the existing *resource parser* budgets; binary member
 // sizes follow only the archive's configured total bytes. No audio decode.
@@ -522,6 +536,7 @@ fn check_metadata(file: &mut File, index: &Index, name: &str) -> Check<String> {
     let mut cursor = Cursor::new(index.manifest,index.manifest_bytes);
     let mut expected_offset = 8;
     let mut previous = String::new();
+    let mut take_remaining=crate::stream::PLAN_METADATA_BYTES;
     cursor.next(file,&mut text,TEXT_LINE)?;
     let title = header(library::source(&text)?)?;
     let expected_header = canonical_header(&title);
@@ -553,13 +568,19 @@ fn check_metadata(file: &mut File, index: &Index, name: &str) -> Check<String> {
             let mut code = Cursor::new(e.offset,e.bytes);
             let mut row = Vec::new();
             let mut hash = FNV_INIT;
+            let mut takes=crate::recipe::TakeMetadata::new();
             while code.next(file,&mut row,RECIPE_LINE)? {
                 hash = sum(hash,&row);
-                for dep in library::references(tag,library::source(&row)?)? {
+                let authored=library::source(&row)?;
+                let line=authored.strip_suffix('\n').unwrap_or(authored);
+                let line=line.strip_suffix('\r').unwrap_or(line);
+                takes.observe(line,&mut take_remaining)?;
+                for dep in library::references(tag,line)? {
                     let _ = look(file,index,&dep)?;
                 }
             }
             if hash != e.hash { return Err("archive recipe checksum mismatch"); }
+            takes.finish(&mut take_remaining,|path,cap|take_pattern_body(file,index,path,cap))?;
         }
         else if tag == "instrument" {
             let bank=read_instrument_member(file,&e,None)?;

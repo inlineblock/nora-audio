@@ -170,7 +170,18 @@ pub(crate) fn references(tag: &str, text: &str) -> Check<Vec<String>> {
         crate::pattern::parse(text)?;
     } else if tag == "recipe" {
         for row in text.lines() {
-            let words: Vec<&str> = row.split_whitespace().take(4).collect();
+            let mut words: Vec<&str> = row.split_whitespace().take(4).collect();
+            if words.first().copied()==Some("take") ||
+                (words.first().copied()==Some("pattern") && words.get(2).map_or(false, |w| w.starts_with("take="))) {
+                // Match the shared take grammar, including one overlong
+                // token so invalid scopes cannot disguise a dependency.
+                words.extend(row.split_whitespace().skip(4).take(3));
+                if words.first().copied()==Some("take") {
+                    refs.push(crate::recipe::take_reference(&words)?.to_string());
+                    continue;
+                }
+                if crate::recipe::take_placement(&words)?.is_some() { continue; }
+            }
             let name = match words.as_slice() {
                 ["layer", path, ..] | ["instrument"|"pattern", _, path, ..]
                 | ["effect", _, "preset" | "reverb", path] => *path,
@@ -295,7 +306,21 @@ fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>
     let deps = references(tag, text)?;
     let mut budget = PACK;
     let mut audio_budget=crate::stream::READ_BYTES;
+    let mut checked_takes=std::collections::BTreeSet::new();
+    if tag=="recipe" {
+        let mut takes=crate::recipe::TakeMetadata::new();
+        let mut remaining=crate::stream::PLAN_METADATA_BYTES;
+        for line in text.lines() { takes.observe(line,&mut remaining)?; }
+        takes.finish(&mut remaining,|path,cap| {
+            if members.map_or(false,|names|!names.contains(&path)) { return Err("undeclared pack dependency"); }
+            let body=read(root,path,cap.min(budget))?;
+            budget-=body.len();
+            checked_takes.insert(path.to_string());
+            Ok(body)
+        })?;
+    }
     for dep in deps {
+        if checked_takes.contains(&dep) { continue; }
         if let Some(names) = members {
             if !names.contains(&dep.as_str()) { return Err("undeclared pack dependency"); }
         } else if file_open::source_name(&dep) {

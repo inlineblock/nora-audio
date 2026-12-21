@@ -10,6 +10,9 @@ is not verified.
 - **Build current source:** [Linux x86-64 or Apple Silicon source build](docs/install.md).
   [Create and reopen Clock Study](docs/clock-study-quickstart.md), an original
   example with a playable master.
+- **Open a complete musical example:** [Rainlight Crossing](examples/rainlight-crossing/README.md)
+  is an original sample-free cue with an editable score and a portable project.
+  Its documented native streaming render reproduces its embedded master.
 - **Author with MCP:** [Start a session from scratch](docs/agent-quickstart.md).
   Preflight and render a saved recipe by name, materialize a rendered WAV by
   handle, and build a portable project. Use inline manifest text to avoid
@@ -35,6 +38,8 @@ is not verified.
 - [Route post-rack sends](docs/sends.md) to a shared return without printing an intermediate file.
 - [Edit selected notes without resending a whole pattern](docs/typed-note-crud.md) and
   [read a large instrument map by revision](docs/library.md#large-instruments).
+- [Save a section's selected note take](docs/section-takes.md), while retaining
+  its alternatives in the same editable project.
 - [Carry exact retained credits](docs/indexed-archives.md#carry-source-credits-into-a-new-archive) into a new project.
 - [Bring selected resources and their dependencies into an existing project](docs/indexed-archives.md#reuse-selected-resources-in-an-open-project).
 - Render a full mix through bounded streamed MCP eval. Nora reads PCM16,

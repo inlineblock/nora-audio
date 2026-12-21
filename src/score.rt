@@ -36,7 +36,7 @@ pub(crate) struct Score<'a> {
     events: Vec<Event<'a>>,
 }
 
-fn tick(word: &str) -> Result<u64, &'static str> {
+pub(crate) fn tick(word: &str) -> Result<u64, &'static str> {
     word.parse::<u64>().ok().filter(|n| *n <= MAX_TICK).ok_or("ticks must be 0..100000000")
 }
 
@@ -130,7 +130,8 @@ impl<'a> Score<'a> {
 
     #[unconfined]
     pub(crate) fn place(&mut self, instruments: &instrument::Bank, session: &recipe::Recipe,
-                        words: &[&'a str], line: usize, assets: RefPath<'_>, remaining: usize) -> Result<usize, &'static str> {
+                        words: &[&'a str], line: usize, assets: RefPath<'_>, remaining: usize,
+                        span: Option<recipe::TakeSpan>) -> Result<usize, &'static str> {
         if !(words.len() == 4 || (words.len() == 5 && words[4].starts_with("bus=")))
             || !file_open::scoped_name(words[2], ".norn") {
             return Err("expected pattern INSTRUMENT FILE.norn tick=N [bus=NAME]");
@@ -153,10 +154,22 @@ impl<'a> Score<'a> {
         };
         let pattern = &self.patterns[index].1;
         if pattern.notes.len() > remaining { return Err("pattern exceeds remaining event budget"); }
+        let section_end_frame = if let Some(s) = span {
+            s.check_ppq(pattern.ticks)?;
+            let frame = self.frame(at,s.end,s.ppq,session.rate);
+            if frame<=self.frame(at,s.start,s.ppq,session.rate) || frame>session.frames as u64 {
+                return Err("take section must span at least one frame inside the mix");
+            }
+            Some(frame)
+        } else { None };
         for (row, &(offset, key, velocity, length)) in pattern.notes.iter().enumerate() {
+            if let Some(s) = span { s.check_gate(offset,length)?; }
             let when = self.frame(at, offset, pattern.ticks, session.rate);
             if when >= session.frames as u64 { return Err("start frame outside mix"); }
             let end = self.frame(at, offset + length, pattern.ticks, session.rate);
+            if section_end_frame.map_or(false, |boundary| when+(end-when).max(1)>boundary) {
+                return Err("selected take note or gate crosses its section end after frame rounding");
+            }
             let horizon = if pattern.bends[row].is_some() || pattern.amps[row].is_some() { crate::audio::MAX_FRAMES } else { session.frames };
             let duration = (end - when).max(1).min(horizon as u64) as usize;
             self.events.push(Event { line, name: words[1], bus: words.get(4).copied(),

@@ -1,0 +1,2 @@
+instrument 1
+voice pluck low=61 high=96 attack_ms=2 decay_ms=43 release_ms=24 brightness=727 variation=157 seed=1409
