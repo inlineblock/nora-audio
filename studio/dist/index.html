@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#191c21">
+  <meta name="color-scheme" content="dark">
+  <title>Nora Studio</title>
+  <meta name="description" content="Open a Nora project, explore its tracks, and play the embedded mix. Read-only, in your browser.">
+  <link rel="icon" href="./nora.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./studio.css">
+  <link rel="stylesheet" href="./view.css">
+  <link rel="stylesheet" href="./notes.css">
+  <link rel="stylesheet" href="./resources.css">
+  <link rel="stylesheet" href="./audition.css">
+  <script type="module" src="./icon.js"></script>
+  <script type="module" src="./viewer.mjs"></script>
+</head>
+<body>
+  <header class="nr-top">
+    <div class="nr-project">
+      <h1 class="nr-brand" aria-label="Nora Studio">
+        <img src="./nora.svg" alt="" width="24" height="24"><span>Nora</span>
+      </h1>
+      <div class="nr-session">
+        <div class="nr-pick">
+          <select id="session" aria-label="Session" title="Select a session"></select>
+          <span class="nr-select-caret" data-icon="down"></span>
+        </div>
+        <div class="nr-meta"><span id="session-kind">Read-only</span><span id="session-privacy"></span><span id="tracks"></span><span id="rate"></span><span id="narrow-bpm"></span></div>
+      </div>
+    </div>
+    <div class="nr-drive" role="group" aria-label="Playback">
+      <div class="nr-transport">
+        <button class="nr-icon" id="restart" title="Go to start" aria-label="Go to start" data-icon="restart" disabled></button>
+        <button class="nr-icon" id="play" title="Play" aria-label="Play" data-mode="idle" disabled>
+          <span id="play-glyph" data-icon="play"></span><span id="play-label" hidden></span>
+        </button>
+        <button class="nr-icon" id="end" title="Go to end" aria-label="Go to end" data-icon="end" disabled></button>
+        <button class="nr-icon" id="loop" title="Loop" aria-label="Loop" aria-pressed="false" data-icon="loop" disabled></button>
+      </div>
+      <div class="nr-readout">
+        <span id="time" role="timer" aria-label="Position">00:00.00</span>
+        <span class="nr-total"><span aria-hidden="true">/</span><span id="duration" aria-label="Duration">00:00.00</span></span>
+      </div>
+      <span id="bpm"></span>
+    </div>
+    <div class="nr-actions" role="group" aria-label="Session and view">
+      <div class="nr-worktools">
+        <button class="nr-icon nr-labeled" id="open" aria-label="Open Nora file" title="Open a .norie project, .norp pack or .nora arrangement"><span data-icon="folder"></span><span class="nr-tool-label">Open</span></button>
+        <button class="nr-icon nr-labeled" id="library" title="Play instruments and explore files" aria-label="Instrument library" aria-haspopup="dialog" aria-controls="libraryDialog"><span data-icon="keys"></span><span class="nr-tool-label">Instruments</span></button>
+      </div>
+      <div class="nr-viewtools">
+        <button class="nr-icon" id="info" title="Toggle inspector" aria-label="Toggle inspector" aria-controls="inspectorPanel" aria-pressed="true" data-icon="inspect"></button>
+        <details class="nr-more">
+          <summary class="nr-icon" title="More options" aria-label="More options" aria-controls="project-actions" data-icon="more"></summary>
+          <div class="nr-menu" id="project-actions">
+            <span class="nr-menu-label">Project</span>
+            <button id="audio"><span data-icon="wave"></span>Attach a mix</button>
+            <button id="source"><span data-icon="layers"></span>Add source audio</button>
+            <button id="recipe"><span data-icon="download"></span>Download .nora</button>
+            <button id="project-notes" hidden aria-haspopup="dialog" aria-controls="notesDialog"><span data-icon="file"></span>Notes &amp; credits</button>
+            <a class="nr-menu-link" id="demo-project" hidden download><span data-icon="download"></span>Download .norie</a>
+            <button class="nr-menu-view" id="full" title="Full screen" aria-label="Full screen"><span id="full-glyph" data-icon="full"></span><span id="full-label">Full screen</span></button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </header>
+  <main class="nr-body">
+    <section id="timeline" tabindex="0" aria-label="Session timeline" aria-description="Scroll to move through tracks. Trackpad pinch or Control or Command plus scroll zooms at the pointer. Shift plus scroll pans sideways. Plus and minus zoom; zero fits."><div class="nr-local-start"><h2>Open a Nora project</h2><p>Explore locally. Files stay in this browser.</p><button id="open-empty" type="button">Open project</button></div></section>
+    <aside id="inspectorPanel" aria-label="Inspector">
+      <div class="nr-heading"><h2>Inspector</h2><button class="nr-icon" id="closeInfo" title="Close inspector" aria-label="Close inspector" data-icon="close"></button></div>
+      <div id="inspector"></div>
+    </aside>
+    <footer class="nr-footer">
+      <div class="nr-state"><span data-icon="lock" title="Read-only"></span><span id="status" role="status">Read-only</span></div>
+      <div class="nr-overview"><canvas id="overview" aria-label="Session overview"></canvas></div>
+      <div class="nr-size" role="group" aria-label="Timeline zoom">
+        <button class="nr-icon" id="zoomOut" title="Zoom out (−); Ctrl or ⌘ + scroll over tracks" aria-label="Zoom out" data-icon="minus"></button>
+        <span id="zoom">100%</span>
+        <button class="nr-icon" id="zoomIn" title="Zoom in (+); Ctrl or ⌘ + scroll over tracks" aria-label="Zoom in" data-icon="plus"></button>
+        <button class="nr-icon" id="fit" title="Fit session (0)" aria-label="Fit session" data-icon="fit"></button>
+      </div>
+    </footer>
+  </main>
+  <div id="drop" hidden><div><span data-icon="folder"></span><strong>Open in Nora</strong><span>Drop a .norie project, .norp pack, arrangement or local audio here</span></div></div>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="libraryDialog" aria-labelledby="libTitle">
+    <div class="lib-shell">
+      <header class="lib-titlebar"><div><h2 id="libTitle">Instrument lab</h2><small>Play sounds. Explore the source.</small></div><div class="lib-actions"><button id="libOpen" class="lib-action primary">Open files</button><button id="libClose" class="lib-action" aria-label="Close instrument lab">Close</button></div></header>
+      <div class="lib-grid"><nav id="libFiles" class="lib-files" aria-label="Local resources"></nav><section id="libDetail" class="lib-detail"></section></div>
+      <footer id="libStatus" class="lib-foot" role="status">Local, read-only audition. Nothing uploaded.</footer>
+    </div>
+    <input id="libInput" type="file" multiple hidden>
+  </dialog>
+  <dialog id="notesDialog" aria-label="Notes and credits">
+    <div class="notes-shell">
+      <header class="notes-heading">
+        <div><div class="notes-kicker">Notes &amp; credits</div><h2 id="notes-title"></h2></div>
+        <button class="nr-icon" id="notes-close" aria-label="Close notes and credits" data-icon="close" type="button"></button>
+      </header>
+      <div class="notes-content" id="notes-body"></div>
+    </div>
+  </dialog>
+  <input id="file" type="file" multiple hidden>
+  <input id="mixFile" type="file" accept="audio/*,.wav,.flac,.ogg,.m4a,.aac,.mp3" hidden>
+  <input id="sourceFiles" type="file" multiple accept="audio/*,.wav,.flac,.ogg,.m4a,.aac,.mp3" hidden>
+</body>
+</html>

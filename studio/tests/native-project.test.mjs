@@ -1,0 +1,22 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {openAsBlob} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {openIndexedArchive} from '../dist/indexed-archive.mjs';
+import {openIndexedSession} from '../dist/indexed-session.mjs';
+import {archiveNotes} from '../dist/project-notes.mjs';
+import {musicalTracks} from '../dist/music.mjs';
+const supplied=process.env.NORA_VIEWER_PROJECT;
+test('optional locally generated native Clock Study project', {skip:!supplied}, async()=>{
+  const f=new File([await openAsBlob(supplied)],'Clock-Study.norie');
+  const archive=await openIndexedArchive(f);
+  const {mix,resources,master}=await openIndexedSession(archive);
+  assert.equal(archive.name,'Clock-Study');
+  assert.equal(archive.count,13);
+  assert.equal(mix.frames,888000);assert.equal(mix.rate,48000);
+  assert.equal(musicalTracks(mix,resources).flatMap(l=>l.notes).length,161);
+  assert.equal(master.blob.type,'audio/wav');
+  assert.match(await archiveNotes(archive),/Clock Study/);
+  const body=Buffer.from(await master.blob.arrayBuffer());
+  assert.equal(createHash('sha256').update(body).digest('hex'),'ab12909ff9997f1a6550d3d1bbb071e9c21d9a202e2052ef55f0cd892e391272');
+});

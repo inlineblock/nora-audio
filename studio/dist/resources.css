@@ -1,0 +1,45 @@
+/* Resource workspace is independent of the arrangement; no layout jump. */
+#libraryDialog{width:min(1120px,calc(100vw - 32px));height:min(780px,calc(100dvh - 40px));max-width:100%;max-height:100%;padding:0;border:1px solid #3d414b;border-radius:18px;background:#191c21;color:var(--ink);box-shadow:0 18px 80px #000a;overflow:hidden}
+#libraryDialog::backdrop{background:#080a0fbb;backdrop-filter:blur(6px)}
+.lib-shell{height:100%;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+.lib-titlebar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:20px 24px;border-bottom:1px solid var(--line)}
+.lib-titlebar h2{margin:0;font-size:22px;letter-spacing:-.045em}
+.lib-titlebar small{color:var(--muted);font-size:13px}
+.lib-actions{display:flex;gap:7px;flex-wrap:wrap}
+.lib-action{border:1px solid #444a55;border-radius:9px;padding:10px 14px;font-weight:600;min-height:42px}
+.lib-action.primary{background:var(--accent);color:#14200c;border-color:var(--accent)}
+.lib-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);min-height:0}
+.lib-files{border-right:1px solid var(--line);padding:14px;overflow:auto;min-height:0}
+.lib-files h3{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:9px 5px 12px}
+.lib-item{display:grid;grid-template-columns:30px minmax(0,1fr);gap:9px;width:100%;text-align:left;padding:10px 7px;margin:2px 0;border-radius:7px;align-items:center}
+.lib-item[aria-current=true]{background:#d1fb7314;color:var(--accent)}
+.lib-item:hover{background:#fff1}
+.lib-item .type{font-family:var(--mono);font-size:11px;background:#303640;border-radius:5px;text-align:center;padding:6px 2px;text-transform:uppercase}
+.lib-item strong,.lib-item small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.lib-item small{color:var(--muted);font-size:12px}
+.lib-detail{padding:24px;overflow:auto}
+.lib-detail h3{font-size:25px;margin:0 0 4px;letter-spacing:-.04em;overflow-wrap:anywhere}
+.lib-detail h4{font-size:14px;letter-spacing:.025em;color:#e0e3e9;margin:24px 0 9px}
+.lib-summary{color:var(--muted);font-size:14px;margin:0 0 20px}
+.lib-table-wrap{overflow:auto;border:1px solid var(--line);border-radius:10px}
+.lib-table{width:100%;border-collapse:collapse;font-size:14px;text-align:left}
+.lib-table th{font-weight:600;color:var(--muted);font-size:12px;padding:10px 12px;white-space:nowrap;background:#20242a}
+.lib-table td{padding:9px 12px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.lib-table td:last-child{font:12px var(--mono);color:#b4bbc8}
+.lib-table button{text-align:left;color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.lib-source{font:12px/1.6 var(--mono);background:#101215;border:1px solid var(--line);border-radius:8px;padding:14px;max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.lib-foot{border-top:1px solid var(--line);padding:10px 24px;color:var(--muted);font-size:13px;min-height:40px;overflow-wrap:anywhere}
+.lib-piano{position:relative;height:220px;background:repeating-linear-gradient(0deg,#252930 0 1px,#14171b 1px 20px);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.lib-note{position:absolute;background:#a7d975;border-radius:2px;min-width:2px;height:8px;opacity:.9}
+.lib-musical{position:relative;cursor:crosshair;min-height:0;overflow:hidden}
+.lib-musical:focus-visible{outline-offset:-2px}
+.note-canvas{position:absolute;top:0;pointer-events:none}
+@media(max-width:720px){#libraryDialog{width:calc(100vw - 12px);height:calc(100dvh - 12px);border-radius:12px}.lib-titlebar{padding:12px;align-items:flex-start}.lib-titlebar h2{font-size:19px}.lib-actions{justify-content:flex-end}.lib-action{padding:8px;font-size:12px;min-height:38px}.lib-grid{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}.lib-files{display:flex;gap:5px;overflow:auto;padding:7px;border-right:0;border-bottom:1px solid var(--line);max-height:100px}.lib-files h3{display:none}.lib-item{min-width:135px;width:135px;margin:0}.lib-detail{padding:16px}.lib-foot{padding:9px 14px}.lib-table{font-size:13px}}
+
+#libraryDialog .lib-actions{max-width:68%}
+@media(max-width:720px){#libraryDialog .lib-actions{max-width:70%}}
+
+.lib-archive-actions,.lib-archive-pages{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem;margin-block:1rem}
+.lib-archive-pages{justify-content:space-between}
+.lib-archive-pages .lib-action:disabled{opacity:.38;cursor:default}
+.lib-player{width:100%;margin-block:.65rem}
+.lib-detail>.lib-action+ .lib-action{margin-inline-start:.4rem}
