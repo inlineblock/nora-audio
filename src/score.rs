@@ -1,11 +1,25 @@
 // A song clock determines placement, not mixing. Its notes still use the
 // instrument resolver, so source selection, pitching and choke stay in one place.
 use crate::{file_open, instrument, library, pattern, recipe, routing};
+use std::collections::BTreeMap;
+use std::mem::size_of;
 use std::path::Path;
 
 const MAX_TICK: u64 = 100_000_000;
 const MAX_POINTS: usize = 128;
-const MAX_PATTERNS: usize = 128;
+const PATTERN_CACHE_BYTES: usize = crate::stream::PLAN_METADATA_BYTES;
+
+// Borrow authored file names; events retain integer slots into the one cache.
+// Charge backing capacity, plus conservative vector/index overhead per key,
+// before inserting. Raw source work is admitted independently of residency.
+fn pattern_cache_bytes(pattern: &pattern::Pattern) -> usize {
+    let vectors = pattern.notes.capacity() * size_of::<(u64, u8, u8, u64)>()
+        + (pattern.bends.capacity() + pattern.amps.capacity()) * size_of::<Option<String>>();
+    let expressions = pattern.bends.iter().chain(&pattern.amps)
+        .filter_map(Option::as_ref).map(String::capacity).sum::<usize>();
+    let bookkeeping = 4 * size_of::<pattern::Pattern>() + 16 * size_of::<(&str, usize)>();
+    vectors + expressions + bookkeeping
+}
 
 struct Point {
     tick: u64,
@@ -32,7 +46,10 @@ pub(crate) struct Score<'a> {
     clock_line: usize,
     used: bool,
     points: Vec<Point>,
-    patterns: Vec<(&'a str, pattern::Pattern)>,
+    patterns: Vec<pattern::Pattern>,
+    pattern_ids: BTreeMap<&'a str, usize>,
+    pattern_bytes_left: usize,
+    pattern_source_left: usize,
     modes: Vec<(&'a str, bool)>,
     events: Vec<Event<'a>>,
 }
@@ -65,7 +82,9 @@ fn micros(word: &str) -> Result<u64, &'static str> {
 impl<'a> Score<'a> {
     pub(crate) fn new() -> Self {
         Self { ppq: 0, clock_line: 0, used: false, points: Vec::new(),
-            patterns: Vec::new(), modes: Vec::new(), events: Vec::new() }
+            patterns: Vec::new(), pattern_ids: BTreeMap::new(),
+            pattern_bytes_left: PATTERN_CACHE_BYTES, pattern_source_left: PATTERN_CACHE_BYTES,
+            modes: Vec::new(), events: Vec::new() }
     }
 
     pub(crate) fn clock(&mut self, words: &[&str], line: usize) -> Result<(), &'static str> {
@@ -150,16 +169,27 @@ impl<'a> Score<'a> {
         }
         self.ready()?;
         self.bind(words[1], true)?;
-        let index = match self.patterns.iter().position(|pair| pair.0 == words[2]) {
-            Some(index) => index,
+        let name = words[2];
+        let index = match self.pattern_ids.get(name) {
+            Some(&index) => index,
             None => {
-                if self.patterns.len() >= MAX_PATTERNS { return Err("too many musical patterns (maximum 128)"); }
-                let bytes = library::read(assets, words[2], 32 * 1024)?;
-                self.patterns.push((words[2], pattern::parse(library::source(&bytes)?)?));
-                self.patterns.len() - 1
+                if self.pattern_source_left == 0 { return Err("score patterns exceed source byte budget"); }
+                let bytes = library::read(assets, name, 32 * 1024)?;
+                let source_left = self.pattern_source_left.checked_sub(bytes.len())
+                    .ok_or("score patterns exceed source byte budget")?;
+                let pattern = pattern::parse(library::source(&bytes)?)?;
+                if pattern.notes.len() > remaining { return Err("pattern exceeds remaining event budget"); }
+                let bytes_left = self.pattern_bytes_left.checked_sub(pattern_cache_bytes(&pattern))
+                    .ok_or("score patterns exceed planning metadata budget")?;
+                let index = self.patterns.len();
+                self.patterns.push(pattern);
+                self.pattern_ids.insert(name, index);
+                self.pattern_source_left = source_left;
+                self.pattern_bytes_left = bytes_left;
+                index
             }
         };
-        let pattern = &self.patterns[index].1;
+        let pattern = &self.patterns[index];
         if pattern.notes.len() > remaining { return Err("pattern exceeds remaining event budget"); }
         let section = if let Some(s) = span {
             s.check_ppq(pattern.ticks)?;
@@ -198,8 +228,8 @@ impl<'a> Score<'a> {
         for event in &self.events {
             pattern::play_note(instruments, session, event.name, event.when, event.key, event.velocity,
                 event.duration, event.bus,
-                self.patterns[event.bend_pattern].1.bends[event.bend_row].as_ref().map(|x| x.as_str()),
-                self.patterns[event.bend_pattern].1.amps[event.bend_row].as_ref().map(|x| x.as_str()),
+                self.patterns[event.bend_pattern].bends[event.bend_row].as_ref().map(|x| x.as_str()),
+                self.patterns[event.bend_pattern].amps[event.bend_row].as_ref().map(|x| x.as_str()),
                 event.line,event.section_floor)
                 .map_err(|reason| recipe::Diagnostic::new(event.line, "pattern", reason))?;
         }
