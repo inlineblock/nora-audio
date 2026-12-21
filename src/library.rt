@@ -58,7 +58,7 @@ pub(crate) fn read(root: RefPath<'_>, name: &str, budget: usize) -> Check<Vec<u8
 }
 
 #[unconfined]
-fn read_opened(file: std::fs::File, size: u64, cap: usize) -> Check<Vec<u8>> {
+pub(crate) fn read_opened(file: std::fs::File, size: u64, cap: usize) -> Check<Vec<u8>> {
     if size == 0 || size > cap as u64 { return Err("empty, linked or oversized library resource"); }
     let mut data = Vec::with_capacity(size as usize);
     file.take(size + 1).read_to_end(&mut data).map_err(|_| "cannot read library resource")?;
@@ -66,9 +66,11 @@ fn read_opened(file: std::fs::File, size: u64, cap: usize) -> Check<Vec<u8>> {
     Ok(data)
 }
 
+pub(crate) fn legacy_magic(prefix: &[u8]) -> bool { HEADER.starts_with(prefix) }
+
 #[unconfined]
 pub(crate) fn legacy_pack(name: &str, file: std::fs::File, size: u64, get: bool, prefix: &[u8]) -> Check<String> {
-    if !HEADER.starts_with(prefix) { return Err("not a Nora pack"); }
+    if !legacy_magic(prefix) { return Err("not a Nora pack"); }
     describe(name,&read_opened(file,size,PACK)?,get)
 }
 
@@ -485,7 +487,8 @@ fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &
     if action == "create" {
         if !args.only(&["action", "name", "text", "from"]) { return Err("unexpected create option"); }
     } else {
-        let current = read(root, name, PACK)?;
+        let current = if tag == "pack" { crate::archive::legacy_pack_bytes(root,name,PACK)? }
+            else { read(root,name,PACK)? };
         if action == "replace" || action == "delete" {
             checked_revision(args, &current)?;
             if action == "delete" {

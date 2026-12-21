@@ -112,8 +112,13 @@ with tempfile.TemporaryDirectory(prefix="nora-indexed-") as path:
         (r/"Pack.txt").write_text("pack 2 Reuse 1.0.0\npattern Beat.norn\nsample kick.wav CC0-1.0 Generated\ninstrument Kit.nori\n")
         assert build(r,o,"Pack.txt","Reuse.norp")["entry"] is None
         assert footer(r/"Reuse.norp")[-1]==2**64-1
+        # Use an unreserved name so this isolates host byte admission
+        # from the earlier explicit refusal to overwrite an existing edition.
         env={**os.environ,"NORA_ARCHIVE_MAX_BYTES":"1024"}
-        assert "exceeds" in build(r,o,"Pack.txt","Reuse.norp",False,env)
+        existing_pack=filehash(r/"Reuse.norp")
+        (r/"Limited.txt").write_text((r/"Pack.txt").read_text().replace("pack 2 Reuse ", "pack 2 Limited ",1))
+        assert "exceeds" in build(r,o,"Limited.txt","Limited.norp",False,env)
+        assert not (r/"Limited.norp").exists() and filehash(r/"Reuse.norp")==existing_pack
         (r/"Bad.txt").write_text("project 2 Bad 1.0.0 Project.nora\nsong Project.nora\n")
         assert "missing archive member" in build(r,o,"Bad.txt","Bad.norie",False)
         (r/"Bad.txt").write_text("pack 2 Bad 1.0.0\npattern ../Beat.norn\n")

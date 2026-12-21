@@ -61,7 +61,9 @@ automatically. Do not distribute private text accidentally.
 Existing no-notes files still open unchanged. Deploy a reader that understands
 this optional member before publishing a new notes-bearing archive to it.
 
-The archive basename is the manifest identity plus the correct extension.
+An archive basename is its manifest identity, optionally followed by
+`-VERSION`, plus the correct extension. Versioned replacements always use
+the latter, so different editions can live in one root.
 The named entry and master must be in the index. Use one row with role
 `master` for the exact master name, with explicit LICENSE ORIGIN.
 An audio row requires `ROLE NAME LICENSE ORIGIN`. Text rows may also
@@ -88,12 +90,26 @@ ledger intact.
 | Action | Options (plus `name`) | Result |
 | --- | --- | --- |
 | `archive_create` | `manifest`, scoped UTF-8 .txt in the asset root | New file in the asset root, never replace |
-| `archive_inspect` | optional `member` | Title, count, index-selected metadata; no audio |
+| `archive_inspect` | optional `member` or `retired:true` | Title, count, local revision and index-selected metadata; no audio |
 | `archive_members` | `offset` default 0, `limit` default 32, max 64 | Data-free member page + `next_offset` |
 | `archive_get_notes` | none | `{name,bytes,text}` from the declared and checksummed Markdown only; no files written |
 | `archive_extract` | `member`, exact scoped name | Checksummed selected member written to outputs, no overwrite |
 | `archive_export` | none | Checksummed whole archive written to outputs, no overwrite |
 | `archive_import` | none | Validated new directory at `NAME-VERSION` under assets |
+| `archive_replace` | current `revision`, `manifest` | Validate and publish strictly newer `NAME-VERSION.norp/.norie`, no overwrite. Previous version stays. |
+| `archive_retire` | current `revision` | Move one edition into this root's private retirement folder. |
+| `archive_restore` | retired `revision` | Move that edition back, only if the active name is free. |
+
+Use the revision from `inspect` or `archive_inspect` with the exact name.
+It is a local stale-write guard built from opened-file metadata, not a
+content digest, signature, or permission. Inspect again after a copy or
+move. For a retired edition, use `archive_inspect` with `retired:true`.
+A replacement keeps the selected archive's identity and advances its
+version relative to that edition. A version's canonical and base names share
+one reservation, even while that edition is retired. A retirement changes only the archive,
+not its installed directories, dependent editable assets or exports.
+No hard deletion is exposed here, and v1 mutation tools do not modify an
+indexed archive.
 
 `archive_inspect` with a `member`, each `archive_members` item and the
 `archive_extract` receipt include `role` and `rights`. Rights are either
@@ -141,9 +157,9 @@ publish via an atomic no-replace hard link from private staging.
 Whole installs publish by rename behind cooperative library locking and
 never overwrite an existing path under that policy. Keep host-selected
 roots trusted and do not mix a writer that ignores the root lock. The
-older v1 code is still available for the existing pack clients. Indexed
-remove/replace and optional retention can be addressed in a later pass
-without making a reader overwrite or delete existing projects.
+older v1 code is still available for its existing pack clients. Versioned
+replacements, retirement and restoration use the same cooperative
+writer gate, never remove installed directories and refuse collisions.
 
 The archive has no v1 48 MiB/128-member/16 MiB audio cap. Host safety
 defaults: `NORA_ARCHIVE_MAX_BYTES` 64 GiB,
