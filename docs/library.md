@@ -142,6 +142,36 @@ expanded frame-timed and reusable pattern forms render exactly, and cold-imports
 the pack before comparing the complete rendered file. This is functional
 coverage, not a music-quality or performance benchmark.
 
+## Load a staged instrument without sending its text through MCP
+
+The host or an agent with authorized filesystem access can stage a
+portable `.nori` in the current working asset directory. Start Nora
+with that directory as `--assets`; the tool expects an existing basename,
+not a path, URL, render handle or upload. For example, put Staged-Band.nori
+in the directory from which you launch the server, then start:
+
+    /absolute/path/to/nora mcp --assets "$PWD" --outputs /absolute/separate/output-directory --writable-assets
+
+The source file stays where it is. For a host-built map larger than a
+normal MCP message:
+
+    {"action":"create","name":"Band.nori","from":"Staged-Band.nori"}
+
+To replace an existing target, read its current revision with
+`nora_inspect { "asset": "Band.nori" }` and pass it unchanged:
+
+    {"action":"replace","name":"Band.nori","from":"Staged-Band.nori","revision":"<target-revision>"}
+
+If the agent previously inspected the staged source, it can also pass
+`from_revision` with that source revision. Both names must be distinct
+scoped `.nori` basenames, including folded aliases. Destination creation
+cannot overwrite an existing file. Invalid syntax, an absent recording,
+a changed source, stale destination, or cancellation before publication
+leaves no partial instrument. The reply is a compact revision receipt,
+not the original text. The file uses the same parser, dependency checks
+and planning budgets as an instrument read from disk or an indexed
+archive; no inline request budget changes and no extra render happen.
+
 ## Edit a few notes without replacing a whole pattern
 
 `nora_library` (also `nora library ... JSON`) accepts a typed event page:

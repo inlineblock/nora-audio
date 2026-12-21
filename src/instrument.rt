@@ -281,10 +281,10 @@ fn read_with_budget(assets: RefPath<'_>, name: &str, remaining: usize) -> Result
     if !metadata.file_type().is_file() || metadata.len()>MAX_BYTES as u64 {
         return Err("instrument must be a regular file within the planning metadata budget");
     }
-    parse_stream(file,remaining,|_| {})
+    parse_stream(file,remaining,|_| Ok(()))
 }
 
-fn parse_stream(input: impl Read, remaining:usize, mut observe:impl FnMut(&[u8])) -> Result<Instrument,&'static str> {
+pub(crate) fn parse_stream(input: impl Read, remaining:usize, mut observe:impl FnMut(&[u8])->Result<(),&'static str>) -> Result<Instrument,&'static str> {
     let mut reader=BufReader::new(input);
     let mut parser=Parser::new(remaining)?;
     let mut line=Vec::new();
@@ -295,7 +295,7 @@ fn parse_stream(input: impl Read, remaining:usize, mut observe:impl FnMut(&[u8])
         if n==0 { break; }
         if n>LINE_BYTES { return Err("instrument line exceeds bounded 4096-byte declaration"); }
         parser.line(&line)?;
-        observe(&line);
+        observe(&line)?;
     }
     parser.finish()
 }
@@ -309,7 +309,7 @@ pub(crate) fn read(assets: RefPath<'_>, name: &str) -> Result<Instrument,&'stati
 pub(crate) fn read_versioned(assets: RefPath<'_>, name:&str) -> Result<(Instrument,usize,u64),&'static str> {
     if !file_open::instrument_name(name) { return Err("expected a scoped .nori basename"); }
     crate::library::read_versioned_source(assets,name,MAX_BYTES,|file,hash|
-        parse_stream(file,MAX_BYTES,|line| *hash=crate::library::digest_more(*hash,line)))
+        parse_stream(file,MAX_BYTES,|line| { *hash=crate::library::digest_more(*hash,line); Ok(()) }))
 }
 
 pub(crate) fn parse(text: &str) -> Result<Instrument,&'static str> {

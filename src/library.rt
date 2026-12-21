@@ -70,25 +70,41 @@ fn open_resource(root: RefPath<'_>, name: &str, cap: usize, artifact: bool) -> C
     Ok((file,info.len()))
 }
 
-// Decode a bounded text snapshot without allocating byte-sized JSON or a
-// second parser. Match the same revision used by replace/delete on the
-// same raw UTF-8 bytes, not a normalized view of declarations.
+// Keep the admitted descriptor and its initial identity for a complete
+// source read, or through the publication of an explicitly staged copy.
+#[derive(Drop)]
+struct TextSnapshot { file: std::fs::File, bytes: u64, version: AudioStamp }
+
+#[unconfined]
+fn text_snapshot(root: RefPath<'_>, name: &str, cap: usize) -> Check<TextSnapshot> {
+    let (file,bytes)=open_resource(root,name,cap,false)?;
+    let opened=file.metadata().map_err(|_| "cannot inspect opened source")?;
+    let version=audio_stamp(&opened,false)?;
+    if version[2]!=bytes { return Err("source changed before inspection"); }
+    Ok(TextSnapshot { file,bytes,version })
+}
+
+#[unconfined]
+fn text_still_current(root: RefPath<'_>, name: &str, input: &mut TextSnapshot) -> Check<()> {
+    let after=input.file.metadata().map_err(|_| "cannot recheck opened source")?;
+    let path=std::fs::symlink_metadata(root.join(name).as_path()).map_err(|_| "source changed during inspection")?;
+    if audio_stamp(&after,false)?!=input.version || audio_stamp(&path,false)?!=input.version ||
+        input.file.stream_position().map_err(|_| "cannot recheck read extent")?!=input.bytes {
+        return Err("source changed during inspection; start again");
+    }
+    Ok(())
+}
+
+// Decode a bounded source snapshot without allocating byte-sized JSON.
+// Match the same revision used by replace/delete on the raw UTF-8 bytes.
 #[unconfined]
 pub(crate) fn read_versioned_source<T>(root: RefPath<'_>, name: &str, cap: usize,
     read: impl FnOnce(&mut std::fs::File, &mut u64) -> Check<T>) -> Check<(T, usize, u64)> {
-    let (mut file,bytes)=open_resource(root,name,cap,false)?;
-    let opened=file.metadata().map_err(|_| "cannot inspect opened source")?;
-    let before=audio_stamp(&opened,false)?;
-    if before[2]!=bytes { return Err("source changed before inspection"); }
+    let mut input=text_snapshot(root,name,cap)?;
     let mut revision=CONTENT_INIT;
-    let value=read(&mut file,&mut revision)?;
-    let after=file.metadata().map_err(|_| "cannot recheck opened source")?;
-    let path=std::fs::symlink_metadata(root.join(name).as_path()).map_err(|_| "source changed during inspection")?;
-    if audio_stamp(&after,false)?!=before || audio_stamp(&path,false)?!=before ||
-        file.stream_position().map_err(|_| "cannot recheck read extent")?!=bytes {
-        return Err("source changed during inspection; start again");
-    }
-    Ok((value,bytes as usize,revision))
+    let value=read(&mut input.file,&mut revision)?;
+    text_still_current(root,name,&mut input)?;
+    Ok((value,input.bytes as usize,revision))
 }
 
 #[unconfined]
@@ -181,12 +197,17 @@ fn list_page(root:RefPath<'_>, filter:&str, query:&str, after:&str, n:usize, ret
     Ok(format!("{{\"items\":[{}],\"next_after\":{}}}", keys.join(","), next))
 }
 
+fn instrument_references(bank: &instrument::Instrument) -> Vec<String> {
+    let refs:std::collections::BTreeSet<&str>=bank.sources().collect();
+    refs.into_iter().map(str::to_string).collect()
+}
+
 // Collect the declared references, including instruments that happen not to
 // be played. Repeated uses of one file are legal; duplicate pack rows aren't.
 pub(crate) fn references(tag: &str, text: &str) -> Check<Vec<String>> {
     let mut refs = Vec::new();
     if tag == "instrument" {
-        for path in instrument::parse(text)?.sources() { refs.push(path.to_string()); }
+        return Ok(instrument_references(&instrument::parse(text)?));
     } else if tag == "effect" {
         for path in preset::parse(text)?.sources() { refs.push(path.to_string()); }
     } else if tag == "pattern" {
@@ -328,7 +349,6 @@ fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>
     let text = source(data)?;
     let deps = references(tag, text)?;
     let mut budget = PACK;
-    let mut audio_budget=crate::stream::READ_BYTES;
     let mut checked_takes=std::collections::BTreeSet::new();
     if tag=="recipe" {
         let mut takes=crate::recipe::TakeMetadata::new();
@@ -342,7 +362,17 @@ fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>
             Ok(body)
         })?;
     }
+    validate_dependencies(root,deps,members,&checked_takes,budget,None)?;
+    if tag == "recipe" { crate::mcp::validate_recipe(root, text)?; }
+    Ok(())
+}
+
+#[unconfined]
+fn validate_dependencies(root: RefPath<'_>, deps:Vec<String>, members:Option<&[&str]>,
+    checked_takes:&std::collections::BTreeSet<String>, mut budget:usize, ticket:Option<&Ticket>) -> Check<()> {
+    let mut audio_budget=crate::stream::READ_BYTES;
     for dep in deps {
+        audio_check_ticket(ticket)?;
         if checked_takes.contains(&dep) { continue; }
         if let Some(names) = members {
             if !names.contains(&dep.as_str()) { return Err("undeclared pack dependency"); }
@@ -350,15 +380,14 @@ fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>
             let mut clip=open_audio(root,&dep,false)?;
             if clip.bytes>audio_budget { return Err("audio dependencies exceed stream read budget"); }
             audio_budget-=clip.bytes;
-            validate_recording(&mut clip.file,&dep,clip.bytes,None)?;
+            validate_recording(&mut clip.file,&dep,clip.bytes,ticket)?;
             audio_unchanged(root,&dep,&clip)?;
         } else {
             let bytes = read(root, &dep, budget)?;
             budget -= bytes.len();
         }
     }
-    if tag == "recipe" { crate::mcp::validate_recipe(root, text)?; }
-    Ok(())
+    audio_check_ticket(ticket)
 }
 
 #[unconfined]
@@ -1039,6 +1068,89 @@ fn no_pattern_writers(folder: RefPath<'_>) -> Check<()> {
     }
 }
 
+// Same staged name and atomic publication for inline and descriptor inputs.
+#[unconfined]
+fn publish_pending(root: RefPath<'_>, scratch: RefPath<'_>, name:&str, action:&str) -> Check<()> {
+    let temp=scratch.join("pending");
+    let dest=root.join(name);
+    if action=="create" {
+        std::fs::hard_link(temp.as_path(),dest.as_path()).map_err(|_|"cannot create; resource must not exist")?;
+    } else {
+        std::fs::rename(temp.as_path(),dest.as_path()).map_err(|_|"cannot replace resource")?;
+    }
+    Ok(())
+}
+
+// The worker does not commit this path at claim: copy/validation are
+// cancellable up to the same no-replace link or guarded rename.
+pub(crate) fn cancellable_instrument_file(args:&Json) -> bool {
+    matches!(args.field("action"),Some("create"|"replace")) && args.get("from").is_some() &&
+        args.field("name").map_or(false,file_open::instrument_name)
+}
+
+#[unconfined]
+fn instrument_revision(input:&mut TextSnapshot,ticket:Option<&Ticket>) -> Check<u64> {
+    let mut left=input.bytes;
+    let mut hash=CONTENT_INIT;
+    let mut buffer=vec![0u8;(left as usize).min(flac::IO_BYTES)];
+    while left>0 {
+        audio_check_ticket(ticket)?;
+        let n=(left as usize).min(buffer.len());
+        input.file.read_exact(&mut buffer[..n]).map_err(|_|"instrument revision changed or was truncated")?;
+        hash=digest_more(hash,&buffer[..n]);
+        left-=n as u64;
+    }
+    Ok(hash)
+}
+
+#[unconfined]
+fn change_instrument_file(root:RefPath<'_>, scratch:RefPath<'_>, args:&Json,
+    action:&str, name:&str, ticket:Option<&Ticket>) -> Check<String> {
+    audio_check_ticket(ticket)?;
+    let mut allowed=vec!["action","name","from","from_revision"];
+    if action=="replace" { allowed.push("revision"); }
+    if !args.only(&allowed) { return Err("instrument file import requires from alone; replace also needs its revision"); }
+    let from=args.field("from").ok_or("expected a scoped instrument source basename")?;
+    if !file_open::instrument_name(from) { return Err("from must be a scoped .nori basename"); }
+    if from.eq_ignore_ascii_case(name) { return Err("instrument source and destination must be distinct basenames"); }
+    let mut previous=if action=="replace" {
+        let mut p=text_snapshot(root,name,instrument::MAX_BYTES)?;
+        checked_digest(args,instrument_revision(&mut p,ticket)?)?;
+        text_still_current(root,name,&mut p)?;
+        Some(p)
+    } else {
+        match std::fs::symlink_metadata(root.join(name).as_path()) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
+            _ => return Err("cannot create; resource must not exist"),
+        }
+        None
+    };
+    let mut input=text_snapshot(root,from,instrument::MAX_BYTES)?;
+    let mut pending=std::io::BufWriter::new(resource_file(scratch,"pending",false)?);
+    let mut revision=CONTENT_INIT;
+    let bank=instrument::parse_stream(&mut input.file,instrument::MAX_BYTES,|row| {
+        audio_check_ticket(ticket)?;
+        pending.write_all(row).map_err(|_|"cannot stage complete instrument; check disk space")?;
+        revision=digest_more(revision,row);
+        Ok(())
+    })?;
+    text_still_current(root,from,&mut input)?;
+    if let Some(rev)=args.field("from_revision") {
+        if rev!=format!("{:016x}",revision).as_str() { return Err("stale instrument source revision; inspect the source again"); }
+    }
+    let deps=instrument_references(&bank);
+    drop(bank);
+    validate_dependencies(root,deps,None,&std::collections::BTreeSet::new(),PACK,ticket)?;
+    pending.flush().map_err(|_|"cannot flush staged instrument; check disk space")?;
+    pending.get_ref().sync_all().map_err(|_|"cannot sync staged instrument; check disk space")?;
+    drop(pending);
+    text_still_current(root,from,&mut input)?;
+    if let Some(p)=previous.as_mut() { text_still_current(root,name,p)?; }
+    audio_commit(ticket)?;
+    publish_pending(root,scratch,name,action)?;
+    receipt_digest(name,input.bytes as usize,revision,"")
+}
+
 // Cooperative exclusive writer. All checks, including the revision guard,
 // run AFTER taking this lock. Staging never changes an existing live file.
 #[unconfined]
@@ -1046,7 +1158,6 @@ fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &
           action: &str, name: &str) -> Check<String> {
     let tag = kind(name)?;
     let dest = root.join(name);
-    let temp = scratch.join("pending");
     let staging = scratch.join("install");
     let mut previous = None;
     if action == "create" {
@@ -1109,11 +1220,7 @@ fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &
     } else { text.as_bytes().to_vec() };
     if tag != "pack" { validate(root, name, &bytes, None)?; }
     write(scratch, "pending", &bytes, true)?;
-    if action == "create" {
-        std::fs::hard_link(temp.as_path(), dest.as_path()).map_err(|_| "cannot create; resource must not exist")?;
-    } else {
-        std::fs::rename(temp.as_path(), dest.as_path()).map_err(|_| "cannot replace resource")?;
-    }
+    publish_pending(root,scratch,name,action)?;
     receipt(name, &bytes, "")
 }
 
@@ -1140,7 +1247,7 @@ fn transaction(root: RefPath<'_>, pattern: Option<&str>, apply: impl FnOnce(RefP
 
 #[unconfined]
 pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args: &Json, ticket: Option<&Ticket>) -> Check<String> {
-    for key in ["name", "kind", "text", "revision", "from", "artifact", "after", "q"] {
+    for key in ["name", "kind", "text", "revision", "from", "from_revision", "artifact", "after", "q"] {
         if args.get(key).is_some() && args.field(key).is_none() { return Err("expected string option"); }
     }
     let action = args.field("action").ok_or("expected library action")?;
@@ -1161,6 +1268,11 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args:
         });
     }
     let tag = kind(name)?;
+    if cancellable_instrument_file(args) {
+        if !writable { return Err("read-only library; host must set --writable-assets to enable writes"); }
+        audio_check_ticket(ticket)?;
+        return transaction(root,None,|scratch|change_instrument_file(root,scratch,args,action,name,ticket));
+    }
     if cancellable_audio(args) {
         if matches!(action,"get"|"inspect") { return loose_audio_read(root,name,args,ticket); }
         if !writable { return Err("read-only library; host must set --writable-assets to enable writes"); }

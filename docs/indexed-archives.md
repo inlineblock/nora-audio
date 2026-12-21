@@ -176,6 +176,14 @@ to copy, and whether exact existing files can be reused. Inspect individual
 source records for redacted rights details. Selected recordings use the same
 format and size checks as other loose WAV/FLAC resources.
 
+If a new recipe will play a standalone WAV or FLAC from this archive directly
+with `layer`, include that exact audio basename in the selection. Merely keeping it in the
+same archive does not make it an instrument or effect dependency. If creating
+the recipe returns `missing library resource`, check the recipe's declared
+files against the planned members, attach the missing authorized resource at
+the current archive revision, then retry. Nora does not publish the incomplete
+recipe.
+
 Use `archive_import` with the same `members` and the plan's archive
 `revision` to attach those resources to the current root. It rechecks
 destination state rather than trusting the plan as permission. Matching existing
