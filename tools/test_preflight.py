@@ -39,11 +39,13 @@ def verify(root):
         def call(name, recipe, **options):
             return rpc("tools/call", {"name":name,"arguments":{"recipe":recipe,**options}})
 
-        def fail(recipe, line, field, reason):
+        def fail(recipe, line, field, reason, resource=None):
             result = call("nora_preflight", recipe)
             assert result["isError"], result
             data = result["structuredContent"]
-            assert data == {"ok":False, "line":line, "field":field, "error":reason}, data
+            expected={"ok":False, "line":line, "field":field, "error":reason}
+            if resource is not None:expected["resource"]=resource
+            assert data == expected, data
             assert not any(outputs.iterdir())
 
         rpc("initialize", {"protocolVersion":"2025-11-25","capabilities":{},
@@ -70,7 +72,7 @@ def verify(root):
         fail(good.replace(" out=8 resample", " out=8", 1), 6, "resample", "sample-rate mismatch; add resample to the layer")
         fail(good.replace("Bowl_Loop.wav", "../private.wav", 1), 6, "asset", "WAV or FLAC asset must be a portable basename")
         fail(good.replace("Bowl_Loop.wav", "alias.wav", 1), 6, "asset", "asset must be a regular file, not a link")
-        fail(good.replace("Bowl_Loop.wav", "absent.wav", 1), 6, "asset", "cannot read asset")
+        fail(good.replace("Bowl_Loop.wav", "absent.wav", 1), 6, "asset", "cannot read asset",resource="absent.wav")
         fail(good.replace("Wide master", "Wide Nonexistent"), None, "graph", "bus routes to an unknown output bus")
         fail(intro+"effect Wide reverb Bowl_Loop.wav 1 .5", None, "reverb", "reverb impulse rate must match the mix; resample it first")
 

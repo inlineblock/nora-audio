@@ -906,10 +906,14 @@ fn complete_takes(outputs: RefPath<'_>, staged: Vec<Result<Take, &'static str>>,
 
 fn preflight_error(error: &recipe::Diagnostic) -> String {
     let line = if error.line == 0 { "null".to_string() } else { error.line.to_string() };
-    let message = if error.line == 0 { format!("{}: {}", error.field, error.reason) }
-        else { format!("Line {} ({}): {}", error.line, error.field, error.reason) };
-    format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{\"ok\":false,\"line\":{},\"field\":{},\"error\":{}}},\"isError\":true}}",
-        quoted(&message), line, quoted(error.field), quoted(error.reason))
+    let named=error.resource.as_deref().map(|name|format!("could not read the scoped clip {}",name));
+    let detail=named.as_deref().unwrap_or(error.reason);
+    let message = if error.line == 0 { format!("{}: {}", error.field, detail) }
+        else { format!("Line {} ({}): {}", error.line, error.field, detail) };
+    let resource = error.resource.as_deref()
+        .map_or_else(String::new,|name|format!(",\"resource\":{}",quoted(name)));
+    format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{\"ok\":false,\"line\":{},\"field\":{},\"error\":{}{}}},\"isError\":true}}",
+        quoted(&message), line, quoted(error.field), quoted(error.reason), resource)
 }
 
 #[unconfined]
@@ -1916,13 +1920,22 @@ fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_
         },
         Some("nora_batch") if args.only(&["recipes", "format", "channels"]) => batch(assets, outputs, args, ticket),
         Some("nora_assets") if args.only(&["after", "limit", "kind"]) => asset_page(assets, args),
-        Some("nora_library") => crate::library::run(assets, outputs, writable, args, Some(ticket)).map(|data| {
-            if args.field("action").map_or(false, crate::archive::action) {
-                format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Archive result in structuredContent.\"}}],\"structuredContent\":{},\"isError\":false}}", data)
-            } else if matches!(args.field("action"), Some("read_events" | "patch_events" | "transform_events")) {
-                format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Pattern events. See structuredContent.\"}}],\"structuredContent\":{},\"isError\":false}}", data)
-            } else { report(&data) }
-        }),
+        Some("nora_library") => {
+            let mut diagnostic=None;
+            match crate::library::run(assets, outputs, writable, args, Some(ticket),Some(&mut diagnostic)) {
+                Ok(data) => {
+                    if args.field("action").map_or(false, crate::archive::action) {
+                        Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Archive result in structuredContent.\"}}],\"structuredContent\":{},\"isError\":false}}", data))
+                    } else if matches!(args.field("action"), Some("read_events" | "patch_events" | "transform_events")) {
+                        Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Pattern events. See structuredContent.\"}}],\"structuredContent\":{},\"isError\":false}}", data))
+                    } else { Ok(report(&data)) }
+                },
+                Err(reason) => match diagnostic.as_ref() {
+                    Some(error) => Ok(preflight_error(error)),
+                    None => Err(reason),
+                },
+            }
+        },
         Some("nora_output_status") if args.only(&[]) => output_status(outputs),
         Some("nora_preflight") if args.only(&["recipe", "recipe_file", "format", "channels", "stems"]) => {
             if args.get("recipe_file").is_none() && args.field("recipe").is_none() {
@@ -1966,7 +1979,7 @@ pub fn run(assets: &str, outputs: &str, writable: bool, command: Option<&str>) -
         }
         parser.skip();
         if parser.i != s.len() { return Err("extra data after library JSON"); }
-        let json = crate::library::run(assets, outputs, writable, &args, None)?;
+        let json = crate::library::run(assets, outputs, writable, &args, None,None)?;
         return writeln!(std::io::stdout(), "{}", json).map_err(|_| "library stdout failed");
     }
     serve(assets, outputs, writable)

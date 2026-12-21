@@ -343,7 +343,8 @@ fn audio(name: &str, data: &[u8]) -> Check<()> {
 // All pack reads and recipe parses target one private, assembled directory.
 // Neighboring files in the author's library cannot mask a missing dependency.
 #[unconfined]
-fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>) -> Check<()> {
+fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>,
+    diagnostic:Option<&mut Option<crate::recipe::Diagnostic>>) -> Check<()> {
     let tag = kind(name)?;
     if tag == "audio" { return audio(name, data); }
     let text = source(data)?;
@@ -362,14 +363,16 @@ fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>
             Ok(body)
         })?;
     }
-    validate_dependencies(root,deps,members,&checked_takes,budget,None)?;
+    validate_dependencies(root,deps,members,&checked_takes,budget,None,
+        if tag=="recipe" { diagnostic } else { None })?;
     if tag == "recipe" { crate::mcp::validate_recipe(root, text)?; }
     Ok(())
 }
 
 #[unconfined]
 fn validate_dependencies(root: RefPath<'_>, deps:Vec<String>, members:Option<&[&str]>,
-    checked_takes:&std::collections::BTreeSet<String>, mut budget:usize, ticket:Option<&Ticket>) -> Check<()> {
+    checked_takes:&std::collections::BTreeSet<String>, mut budget:usize, ticket:Option<&Ticket>,
+    mut diagnostic:Option<&mut Option<crate::recipe::Diagnostic>>) -> Check<()> {
     let mut audio_budget=crate::stream::READ_BYTES;
     for dep in deps {
         audio_check_ticket(ticket)?;
@@ -377,7 +380,14 @@ fn validate_dependencies(root: RefPath<'_>, deps:Vec<String>, members:Option<&[&
         if let Some(names) = members {
             if !names.contains(&dep.as_str()) { return Err("undeclared pack dependency"); }
         } else if file_open::source_name(&dep) {
-            let mut clip=open_audio(root,&dep,false)?;
+            let mut clip=open_audio(root,&dep,false).map_err(|reason| {
+                if reason=="missing library resource" {
+                    if let Some(out)=diagnostic.as_deref_mut() {
+                        *out=Some(crate::recipe::Diagnostic::new(0,"asset",reason).with_scoped_audio(&dep));
+                    }
+                }
+                reason
+            })?;
             if clip.bytes>audio_budget { return Err("audio dependencies exceed stream read budget"); }
             audio_budget-=clip.bytes;
             validate_recording(&mut clip.file,&dep,clip.bytes,ticket)?;
@@ -395,7 +405,7 @@ fn stage(dir: RefPath<'_>, pack: &Snapshot<'_>, installing: bool) -> Check<()> {
     std::fs::DirBuilder::new().mode(0o700).create(dir).map_err(|_| "cannot create staging directory")?;
     for (name, data) in pack.spec.files.iter().zip(pack.data.iter()) { write(dir, name, data, installing)?; }
     for (name, data) in pack.spec.files.iter().zip(pack.data.iter()) {
-        validate(dir, name, data, Some(&pack.spec.files))?;
+        validate(dir, name, data, Some(&pack.spec.files),None)?;
     }
     if installing { write(dir, "PACK.txt", pack.text.as_bytes(), true)?; }
     Ok(())
@@ -1140,7 +1150,7 @@ fn change_instrument_file(root:RefPath<'_>, scratch:RefPath<'_>, args:&Json,
     }
     let deps=instrument_references(&bank);
     drop(bank);
-    validate_dependencies(root,deps,None,&std::collections::BTreeSet::new(),PACK,ticket)?;
+    validate_dependencies(root,deps,None,&std::collections::BTreeSet::new(),PACK,ticket,None)?;
     pending.flush().map_err(|_|"cannot flush staged instrument; check disk space")?;
     pending.get_ref().sync_all().map_err(|_|"cannot sync staged instrument; check disk space")?;
     drop(pending);
@@ -1155,7 +1165,7 @@ fn change_instrument_file(root:RefPath<'_>, scratch:RefPath<'_>, args:&Json,
 // run AFTER taking this lock. Staging never changes an existing live file.
 #[unconfined]
 fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &Json,
-          action: &str, name: &str) -> Check<String> {
+          action: &str, name: &str, diagnostic:Option<&mut Option<crate::recipe::Diagnostic>>) -> Check<String> {
     let tag = kind(name)?;
     let dest = root.join(name);
     let staging = scratch.join("install");
@@ -1193,7 +1203,7 @@ fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &
                 }
             } else {
                 if action == "import" { return Err("import requires a staged .norp pack"); }
-                validate(root, name, &current, None)?;
+                validate(root, name, &current, None,None)?;
             }
             // The output root may be on a different filesystem.
             let temp_name = format!(".nora-{}.part", crate::mcp::job_id()?);
@@ -1218,7 +1228,7 @@ fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &
         stage(staging.as_path(), &pack, false)?;
         bytes
     } else { text.as_bytes().to_vec() };
-    if tag != "pack" { validate(root, name, &bytes, None)?; }
+    if tag != "pack" { validate(root, name, &bytes, None,diagnostic)?; }
     write(scratch, "pending", &bytes, true)?;
     publish_pending(root,scratch,name,action)?;
     receipt(name, &bytes, "")
@@ -1246,7 +1256,8 @@ fn transaction(root: RefPath<'_>, pattern: Option<&str>, apply: impl FnOnce(RefP
 }
 
 #[unconfined]
-pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args: &Json, ticket: Option<&Ticket>) -> Check<String> {
+pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args: &Json, ticket: Option<&Ticket>,
+    diagnostic:Option<&mut Option<crate::recipe::Diagnostic>>) -> Check<String> {
     for key in ["name", "kind", "text", "revision", "from", "from_revision", "artifact", "after", "q"] {
         if args.get(key).is_some() && args.field(key).is_none() { return Err("expected string option"); }
     }
@@ -1303,6 +1314,6 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args:
     transaction(root, pattern_write(args).then_some(name), |scratch| {
         if action == "patch_events" { patch_events(root, scratch, name, args) }
         else if action == "transform_events" { transform_events(root, scratch, name, args) }
-        else { change(root, outputs, scratch, args, action, name) }
+        else { change(root, outputs, scratch, args, action, name, diagnostic) }
     })
 }

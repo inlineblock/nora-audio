@@ -372,15 +372,23 @@ fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, afte
     Ok(used + plays)
 }
 
+#[derive(Drop)]
 pub(crate) struct Diagnostic {
     pub(crate) line: usize, // zero means no reliable recipe position
     pub(crate) field: &'static str,
     pub(crate) reason: &'static str,
+    pub(crate) resource: Option<String>,
 }
 
 impl Diagnostic {
     pub(crate) fn new(line: usize, field: &'static str, reason: &'static str) -> Self {
-        Self { line, field, reason }
+        Self { line, field, reason, resource:None }
+    }
+
+    pub(crate) fn with_scoped_audio(mut self, name:&str) -> Self {
+        // Only an admitted authored basename may leave the workspace.
+        if crate::file_open::source_name(name) { self.resource=Some(name.to_string()); }
+        self
     }
 
     pub(crate) fn layer(line: usize, reason: &'static str) -> Self {

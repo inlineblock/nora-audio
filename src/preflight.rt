@@ -161,8 +161,11 @@ pub(crate) fn prepare(
             prepared.push(stream::Prepared { source: None, plan });
             continue;
         }
-        let index = headers.resolve(&layer.path, limits, &mut read)
-            .map_err(|reason| Diagnostic::new(layer.line, "asset", reason))?;
+        let index = headers.resolve(&layer.path, limits, &mut read).map_err(|reason| {
+            let diagnostic=Diagnostic::new(layer.line, "asset", reason);
+            if reason=="cannot read asset" { diagnostic.with_scoped_audio(&layer.path) }
+            else { diagnostic }
+        })?;
         let layout = &headers.sources[index].1;
         let plan = timeline::plan_shape(script, layout.frames, layout.rate, layer)
             .map_err(|reason| Diagnostic::layer(layer.line, reason))?;
