@@ -1,0 +1,14 @@
+project 2 Rainlight-Crossing 1.0.1 Rainlight-Crossing.nora master=Rainlight-Crossing-Master.wav notes=Notes.md
+notes Notes.md
+instrument Rail.nori
+pattern Rail.norn
+instrument Rain.nori
+pattern Rain.norn
+master Rainlight-Crossing-Master.wav CC0-1.0 Nora-native render of an original sample-free musical work | creator=Inlineblock contributors
+song Rainlight-Crossing.nora CC0-1.0 Original musical work and score newly authored for unrestricted reuse | creator=Inlineblock contributors
+instrument Shade.nori
+pattern Shade.norn
+instrument Signal.nori
+pattern Signal.norn
+instrument Step.nori
+pattern Step.norn

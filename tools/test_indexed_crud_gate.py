@@ -34,7 +34,9 @@ with tempfile.TemporaryDirectory(prefix="nora-joined-storage-") as tmp:
     seed = call("read_events", name=name)
 
     # Simulate a different process already past the per-pattern handshake.
-    pattern_lock = root / ".nora-pattern-lock-song.norn"
+    registry = root / ".nora-pattern-writers"
+    registry.mkdir(mode=0o700)
+    pattern_lock = registry / "song.norn"
     pattern_lock.mkdir()
     assert "pattern edits in progress" in call(
         "archive_create", status=False, name="Stage.norp", manifest="Encode.txt")
@@ -71,5 +73,6 @@ with tempfile.TemporaryDirectory(prefix="nora-joined-storage-") as tmp:
     assert resource.read_text() == amended
     dest = call("archive_import", name="Stage.norp")["directory"]
     assert (root / dest / name).read_text() == original
-    assert not any(path.name.startswith(".nora-") for path in root.iterdir())
+    assert not list(registry.iterdir())
+    assert not any(path.name.startswith(".nora-") for path in root.iterdir() if path!=registry)
 print("PASS: archive/pattern shared two-way writer gate; readonly & scoped output independent; 520 indexed members and archive offset 513")

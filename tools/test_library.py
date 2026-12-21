@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory(prefix="nora-library-test-") as temp:
     assert call(request("inspect","session.nora"))["references"] == ["kit.nori","mix.nore","roll.norn"]
     a=call({"action":"list","limit":2})
     b=call({"action":"list","limit":2,"after":a["next_after"]})
-    assert a["items"]+b["items"] == sorted(p.name for p in assets.iterdir())[:4]
+    assert a["items"]+b["items"] == sorted(p.name for p in assets.iterdir() if p.is_file())[:4]
     for args in [{"action":"list","limit":0},{"action":"list","limit":65},{"action":"list","q":23},
                  request("delete","roll.norn", revision=p["revision"]),request("delete","kit.nori", revision=k["revision"]),
                  request("delete","one.wav",revision=call(request("get","one.wav"))["revision"]),

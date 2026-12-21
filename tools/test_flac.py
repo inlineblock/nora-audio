@@ -166,13 +166,14 @@ def authored_fixtures(cwd):
 def invalid_fixtures(cwd):
     source = (cwd / "assigned_16_8.flac").read_bytes()
 
-    def reject(name, data, want):
+    def reject(name, data, want, streamed=None):
         f = cwd / f"{name}.flac"
         f.write_bytes(data)
         cli(cwd, "inspect", f.name, failure=want)
         recipe = cwd / f"{name}.nora"
-        recipe.write_text(f"mix 48000 32\nlayer {f.name} 0 1000 0 0\n")
-        cli(cwd, "eval", recipe.name, "--out", f"{name}.wav", failure=want)
+        clip = " out=21" if streamed else ""
+        recipe.write_text(f"mix 48000 32\nlayer {f.name} 0 1000 0 0{clip}\n")
+        cli(cwd, "eval", recipe.name, "--out", f"{name}.wav", failure=streamed or want)
         assert not (cwd / f"{name}.wav").exists()
 
     reject("junk", b"Not audio", "expected native FLAC or WAV")
@@ -183,7 +184,10 @@ def invalid_fixtures(cwd):
     off = 42 + 6
     reject("bad_header_crc", source[:off] + bytes([source[off] ^ 1]) + source[off + 1:], "frame header CRC")
     reject("undetermined", native_header(48000, 2, 16, 0) + source[42:], "known bounded sample count")
-    reject("enormous", native_header(48000, 2, 24, 6000000) + source[42:], "resident limit")
+    # Inspect checks the full-decode bound. A short valid mix window makes
+    # eval prove source frame authentication, not just on-screen duration.
+    reject("enormous", native_header(48000, 2, 24, 6000000) + source[42:],
+           "resident limit", streamed="invalid FLAC metadata or frame header")
     reject("unsupported", native_header(48000, 2, 32, 21) + source[42:], "mono/stereo 16/24-bit")
     reject("partial_metadata", b"fLaC\0" + source[5:42], "invalid FLAC metadata")
     oversize = cwd / "beyond.flac"

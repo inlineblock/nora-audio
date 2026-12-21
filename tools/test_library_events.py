@@ -37,7 +37,9 @@ def bad(result,expect):
     assert result["isError"] and expect in result["content"][0]["text"],result
 
 def no_lock(root):
-    assert not [p for p in root.iterdir() if p.name.startswith(".nora-")]
+    registry=root/".nora-pattern-writers"
+    assert registry.is_dir() and not list(registry.iterdir())
+    assert not [p for p in root.iterdir() if p.name.startswith(".nora-") and p!=registry]
 
 with tempfile.TemporaryDirectory(prefix="nora-event-check-") as tmp:
     root, outputs = Path(tmp)/"assets", Path(tmp)/"outputs"
@@ -78,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix="nora-event-check-") as tmp:
 
     # Deterministic ownership witness; one held marker can't block another
     # pattern. Root-wide operations still see it and refuse to publish.
-    marker=root/".nora-pattern-lock-one.norn";marker.mkdir()
+    marker=root/".nora-pattern-writers"/"one.norn";marker.mkdir()
     sentinel=marker/"owned-by-other";sentinel.write_text("untouched")
     bad(call(root,outputs,action="patch_events",name="One.norn",revision=rev,edits=[{"index":0,"key":10}]),"pattern busy")
     bad(call(root,outputs,action="delete",name="One.norn",revision=rev),"pattern edits in progress")

@@ -129,7 +129,37 @@ def rejection_cases(root):
         ("bus A master\nlayer bed.wav 0 1000 0 0\nlayer key.wav 0 1000 0 0 bus=A xfade=2", "same bus"),
     ]:
         evaluate(root, 8, body, error)
-    evaluate(root, 10_000_000, "bus A master", "memory budget")
+    # The streaming CLI no longer allocates one full-duration PCM buffer
+    # per bus. Preserve the old 10M case as a positive native admission
+    # test, checking actual complete silent output, not just the header.
+    frames = 10_000_000
+    score = root / "graph.nora"
+    output = root / "render.wav"
+    score.write_text(recipe(frames, "bus A master"))
+    run = subprocess.run([NORA,"eval",score.name,"--out",output.name,"--channels","1"],
+                         cwd=root,capture_output=True,text=True,timeout=15)
+    assert run.returncode==0,run.stderr
+    stats=json.loads(run.stdout)
+    assert stats["frames"]==frames and stats["channels"]==1
+    assert stats["peak_pcm"]==stats["sum_squares"]==stats["clipped_samples"]==0
+    silence=bytes(65536)
+    with wave.open(str(output),"rb") as rendered:
+        assert (rendered.getframerate(),rendered.getnchannels(),rendered.getsampwidth(),rendered.getnframes())==(RATE,1,2,frames)
+        left=frames
+        while left:
+            got=rendered.readframes(min(left,32768))
+            assert len(got)==2*min(left,32768) and got==silence[:len(got)]
+            left-=len(got)//2
+        assert rendered.readframes(1)==b""
+    assert output.stat().st_size==44+frames*2
+    output.unlink()
+
+    # Preserve a genuine early graph rejection with the production
+    # proportional check: 18 routes and 288 ordered stages, >8B units.
+    buses=[f"B{i:02d}" for i in range(18)]
+    routes=[f"bus {bus} master" for bus in buses]
+    dsp=[f"effect {bus} gain 0:500" for bus in buses for _ in range(16)]
+    evaluate(root, 28_800_000, "\n".join(routes+dsp), "bus graph effect work exceeds budget")
 
 
 def mcp_render(root, graph, expected, frames):

@@ -43,9 +43,9 @@ Run the stdio MCP server with two existing, separate directories. Add
 
 [Agent quickstart](agent-quickstart.md) covers first authoring and a cold import.
 [Rainlight Crossing](../examples/rainlight-crossing/README.md) is a complete
-sample-free example for native streaming, with its editable score and embedded
-master. Advanced projects can hit the smaller whole-session work limit in
-ordinary CLI `eval`. A hosted service and account tokens are not needed.
+sample-free example. Render it from its editable score using either the
+[streaming CLI or MCP](stream-eval.md). A hosted service and account tokens
+are not needed.
 
 ## Historical Linux download: v0.1.0
 

@@ -171,10 +171,12 @@ retrying a stale edit. A matching no-op keeps the same revision. Patch
 requires the same host `--writable-assets` opt-in as replacement.
 
 Different pattern files can be created, replaced or patched concurrently.
-Writes to the same name serialize, including case-folded aliases on Mac.
-Pack creation, replacement, import, export and deletion still reserve the
-whole root; other asset mutations and dependency checks do too. A busy
-transaction returns a retryable message, not a partial edit. In one MCP
+Writes to the same name serialize, including ASCII-case aliases.
+Root-wide mutations reserve the library gate first, then check only the
+private pattern writer directory. They do not scan unrelated asset names
+to look for active writers. A busy transaction returns a retryable
+message, not a partial edit. Listing and removing resources with potential
+dependents still have their independent search budgets. In one MCP
 connection, concurrent pattern edits form an ordered block of work; an
 earlier parse/render finishes before them, and a later one waits until
 the block finishes. Separate processes cannot promise a snapshot across
@@ -182,12 +184,14 @@ unrelated recipe reads while another process edits; use an immutable pack
 for that requirement.
 
 All cooperative writers of one asset directory must run the same
-locking version. An older write process does not honor the per-file
-markers. Restart writers together before using a shared writable root.
-The host still chooses trusted roots; do not let other programs or
-untrusted users mutate live assets or coordination directories. As before,
-an abrupt process exit may leave its own lock marker for the host to
-inspect and clean after all writers stop.
+locking version. Stop all old writers before upgrading a shared writable
+root. The reserved private directory `.nora-pattern-writers` is created on
+the first pattern write and can remain empty. An abrupt exit may leave a
+marker inside it or leave `.nora-library-lock`; inspect and remove an
+abandoned marker only after every writer stops. For an upgraded workspace,
+also check an abandoned old `.nora-pattern-lock-*` marker before resuming.
+Use trusted host-selected roots and do not let unrelated programs or
+untrusted users mutate assets or coordination directories.
 
 ## Transform a pattern in one revision
 

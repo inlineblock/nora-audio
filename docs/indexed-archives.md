@@ -133,6 +133,16 @@ not its installed directories, dependent editable assets or exports.
 No hard deletion is exposed here, and v1 mutation tools do not modify an
 indexed archive.
 
+To recover an edition without remembering its exact name, use library
+list with retired:true and optional kind:pack or kind:project. The same
+after, limit and q options give bounded pages of retired basenames.
+Normal list still shows active resources only. Use archive_inspect with
+the chosen name and retired:true to get its fresh revision, then
+archive_restore. Listing reads only names and file metadata in the
+retirement directory, not the active library, audio, rights or notes.
+A missing directory is empty. A page check can be cancelled; it does not
+hold a write reservation.
+
 `archive_inspect` with a `member`, each `archive_members` item and the
 `archive_extract` receipt include `role` and `rights`. Rights are either
 `null` (undeclared), or declared license and origin. To credit a specific

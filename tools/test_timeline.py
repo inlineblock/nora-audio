@@ -58,6 +58,16 @@ def check_edits(root):
     chain = pair + "\nlayer a.wav 8 1000 0 0 xfade=4"
     assert evaluate(root, 16, chain) == mono([6000] * 5 + [3000, 0, -3000, -3000, 0, 3000] + [6000] * 5)
     assert evaluate(root, 128, "layer a.wav 0 1000 0 0 plays=128 out=1") == mono([6000] * 128)
+    # The stream schedules real intervals. A total of 129 plays has no
+    # reason to fail the old 128-layer accumulator admission.
+    path = "layer a.wav 0 1000 0 0"
+    assert evaluate(root, 1024, path+" plays=128\n"+path) == mono([12000]*8+[6000]*1016)
+    assert evaluate(root, 1032, path+" plays=129")==mono([6000]*1032)
+    # Exercise the actual metadata budget rather than the obsolete
+    # dense accumulator count. Nonoverlapping one-frame play intervals
+    # keep voice overlap and PCM tiny on both sides of the guard.
+    assert evaluate(root, 16384, path+" plays=16384 out=1")==mono([6000]*16384)
+    evaluate(root, 16385, path+" plays=16384 out=1\n"+path+" out=1","schedule memory budget")
     loop = "layer ramp.wav 0 1000 0 1:2 plays=3 seam=4"
     assert evaluate(root, 22, loop) == mono([
         0, 300, 600, 900, 1200, 1500, 1800, 1500, 1200, 900, 1200, 1500,
@@ -84,8 +94,8 @@ def check_rejections(root):
         ("in=9", "source range"), ("out=9", "source range"), ("in=2 out=2", "greater than in"),
         ("in=3 out=2", "greater than in"), ("in=-1", "option value"), ("out=", "option value"),
         ("out=1=2", "option=N"), ("in=1 in=1", "duplicate"), ("unknown", "expected in="),
-        ("resample resample", "duplicate"), ("plays=0", "plays"), ("plays=129", "plays"),
-        ("plays=128\n" + layer, "plays"), ("plays=2 seam=1", "seam"), ("seam=3", "seam"),
+        ("resample resample", "duplicate"), ("plays=0", "plays"), ("plays=129", "fit mix"),
+        ("plays=2 seam=1", "seam"), ("seam=3", "seam"),
         ("plays=3 seam=5", "overlap"), ("plays=2 seam=8", "seam"), ("xfade=4", "preceding"),
         ("plays=18446744073709551615", "plays"), ("seam=18446744073709551615 plays=2", "seam"),
     ]:

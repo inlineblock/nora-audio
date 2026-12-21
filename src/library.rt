@@ -124,24 +124,47 @@ fn write(root: RefPath<'_>, name: &str, bytes: &[u8], durable: bool) -> Check<()
 }
 
 #[unconfined]
-fn list(root: RefPath<'_>, args: &Json) -> Check<String> {
-    if !args.only(&["action", "after", "limit", "kind", "q"]) { return Err("unexpected list option"); }
+fn list(root: RefPath<'_>, args: &Json, ticket: Option<&Ticket>) -> Check<String> {
+    if !args.only(&["action", "after", "limit", "kind", "q", "retired"]) { return Err("unexpected list option"); }
     let query = args.field("q").unwrap_or("").to_ascii_lowercase();
     if query.len() > 96 { return Err("query exceeds 96 bytes"); }
     let filter = args.field("kind").unwrap_or("all");
     if !matches!(filter, "all"|"audio"|"instrument"|"effect"|"pattern"|"recipe"|"pack"|"project"|"notes") { return Err("unknown kind"); }
+    let retired=match args.get("retired") {
+        None => false,
+        Some(Json::Bool(v)) => *v,
+        _ => return Err("retired listing requires true or false"),
+    };
+    if retired && !matches!(filter,"all"|"pack"|"project") {
+        return Err("retired listing is only for pack or project resources");
+    }
     let after = args.field("after").unwrap_or("");
-    if !after.is_empty() { let _ = kind(after)?; }
+    if !after.is_empty() {
+        let k=kind(after)?;
+        if retired && !matches!(k,"pack"|"project") { return Err("retired cursor must be an archive basename"); }
+    }
     let n = if args.get("limit").is_none() { 32 } else { args.frame("limit").unwrap_or(0) };
     if n == 0 || n > 64 { return Err("limit must be 1..64"); }
+    if retired {
+        let page=crate::archive::with_retired_catalog(root, |scope|
+            list_page(scope,filter,&query,after,n,true,ticket))?;
+        return Ok(page.unwrap_or_else(|| String::from("{\"items\":[],\"next_after\":null}")));
+    }
+    list_page(root,filter,&query,after,n,false,None)
+}
+
+#[unconfined]
+fn list_page(root:RefPath<'_>, filter:&str, query:&str, after:&str, n:usize, retired:bool, ticket:Option<&Ticket>) -> Check<String> {
     let mut page: Vec<String> = Vec::with_capacity(n+1);
     for (i, entry) in std::fs::read_dir(root).map_err(|_| "cannot list library")?.enumerate() {
-        if i >= MAX_SCAN { return Err("library exceeds 16384 entries"); }
+        if !retired && i >= MAX_SCAN { return Err("library exceeds 16384 entries"); }
+        if let Some(t) = ticket { t.check()?; }
         let entry = entry.map_err(|_| "cannot read library entry")?;
         let key = entry.file_name();
         let name = match key.to_str() { Some(s) if s > after => s, _ => continue };
         let tag = match kind(name) { Ok(t) if filter == "all" || t == filter => t, _ => continue };
-        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) { continue; }
+        if retired && !matches!(tag,"pack"|"project") { continue; }
+        if !query.is_empty() && !name.to_ascii_lowercase().contains(query) { continue; }
         let pos = page.partition_point(|k| k.as_str() < name);
         if pos > n { continue; }
         let meta = entry.metadata().map_err(|_| "resource changed during listing")?;
@@ -972,7 +995,7 @@ fn change_audio(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, a
 }
 
 const GLOBAL_LOCK: &str = ".nora-library-lock";
-const PATTERN_LOCK_PREFIX: &str = ".nora-pattern-lock-";
+const PATTERN_WRITERS: &str = ".nora-pattern-writers";
 
 pub(crate) fn pattern_write(args: &Json) -> bool {
     matches!(args.field("action"), Some("create"|"replace"|"patch_events"|"transform_events")) &&
@@ -987,16 +1010,33 @@ fn global_available(root: RefPath<'_>) -> Check<()> {
     }
 }
 
+// Private coordination state, not a resource catalog. Keep this directory
+// between writes so admission never races the last pattern removing it.
 #[unconfined]
-fn no_pattern_writers(root: RefPath<'_>) -> Check<()> {
-    for (i, entry) in std::fs::read_dir(root).map_err(|_| "cannot check active library edits")?.enumerate() {
-        if i >= MAX_SCAN { return Err("library exceeds 16384 entries"); }
-        let entry = entry.map_err(|_| "cannot check active pattern edits")?;
-        if entry.file_name().to_str().map_or(false, |s| s.starts_with(PATTERN_LOCK_PREFIX)) {
-            return Err("pattern edits in progress; retry the transaction");
+fn pattern_directory(folder: RefPath<'_>, create: bool) -> Check<bool> {
+    if create {
+        match std::fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(_) => return Err("cannot create pattern writer directory"),
         }
     }
-    Ok(())
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.file_type().is_dir() && (meta.mode() & 0o077) == 0 => Ok(true),
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err("pattern writer directory must be a private real directory"),
+    }
+}
+
+#[unconfined]
+fn no_pattern_writers(folder: RefPath<'_>) -> Check<()> {
+    if !pattern_directory(folder, false)? { return Ok(()); }
+    let mut entries = std::fs::read_dir(folder).map_err(|_| "cannot check active pattern edits")?;
+    match entries.next() {
+        None => Ok(()),
+        Some(Ok(_)) => Err("pattern edits in progress; retry the transaction"),
+        Some(Err(_)) => Err("cannot check active pattern edits"),
+    }
 }
 
 // Cooperative exclusive writer. All checks, including the revision guard,
@@ -1082,14 +1122,17 @@ fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &
 fn transaction(root: RefPath<'_>, pattern: Option<&str>, apply: impl FnOnce(RefPath<'_>) -> Check<String>) -> Check<String> {
     let local = pattern.is_some();
     if local { global_available(root)?; }
-    let lock_name = pattern.map(|name| format!("{}{}", PATTERN_LOCK_PREFIX, name.to_ascii_lowercase()));
-    let lock = root.join(lock_name.as_deref().unwrap_or(GLOBAL_LOCK));
+    let writers = root.join(PATTERN_WRITERS);
+    let lock = if let Some(name) = pattern {
+        pattern_directory(writers.as_path(), true)?;
+        writers.join(name.to_ascii_lowercase())
+    } else { root.join(GLOBAL_LOCK) };
     std::fs::DirBuilder::new().mode(0o700).create(lock.as_path()).map_err(|_| {
         if local { "pattern busy or not writable; retry the edit" } else { "library busy or not writable" }
     })?;
     // Both entrants register before checking the other's gate. Racing
     // entrants can both retry, but they must not both change resources.
-    let result = (if local { global_available(root) } else { no_pattern_writers(root) })
+    let result = (if local { global_available(root) } else { no_pattern_writers(writers.as_path()) })
         .and_then(|_| apply(lock.as_path()));
     let _ = std::fs::remove_dir_all(lock.as_path());
     result
@@ -1101,7 +1144,7 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args:
         if args.get(key).is_some() && args.field(key).is_none() { return Err("expected string option"); }
     }
     let action = args.field("action").ok_or("expected library action")?;
-    if action == "list" { return list(root, args); }
+    if action == "list" { return list(root, args, ticket); }
     let name = args.field("name").ok_or("expected library name")?;
     if crate::archive::action(action) {
         if crate::archive::read_only(action) {

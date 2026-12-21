@@ -166,7 +166,9 @@ def test(f):
     assert sum(not v["isError"] for v in votes)==1,votes
     log=votes[0]["isError"]
     assert f.page("Race.norn")["events"][0][3]==(91 if log else 116)
-    assert not any(p.name.startswith(".nora-") for p in f.root.iterdir())
+    registry=f.root/".nora-pattern-writers"
+    assert registry.is_dir() and not list(registry.iterdir())
+    assert not any(p.name.startswith(".nora-") for p in f.root.iterdir() if p!=registry)
     print("PASS: compact authored operations, bend retention and exact PCM, sticky selectors, seeded chord timing, and one mixed-writer winner")
 
 if __name__=="__main__":

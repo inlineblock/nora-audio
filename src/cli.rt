@@ -21,26 +21,34 @@ pub(crate) fn stats_json(audio: &audio::Audio, stats: &audio::Stats, preclip: bo
     result
 }
 
+const CLI_WAV_CONTAINER_BYTES: usize = 512 * 1024 * 1024;
+
 #[unconfined]
-fn load(path: &str, follow_symlinks: bool) -> Result<master::SourceAudio, &'static str> {
+fn open_local(path: &str, follow_symlinks: bool) -> Result<crate::stream_io::Opened, &'static str> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    // Nonblocking before descriptor inspection; CLI may use normal local
-    // paths, but never accept special files or read an open-ended stream.
+    // Trusted CLI paths keep the original local working directory, explicit
+    // absolute input, and magic detection, but not special files or streams.
     let mut file = std::fs::OpenOptions::new().read(true).custom_flags(crate::file_open::read_flags(follow_symlinks)?)
         .open(path).map_err(|_| if path.ends_with(".flac") { "cannot read FLAC input" } else { "cannot read WAV input" })?;
     let size = file.metadata().map_err(|_| "cannot read audio input metadata")?;
     if !size.file_type().is_file() || size.len() < 4 { return Err("expected a regular audio input file"); }
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic).map_err(|_| "cannot read audio input signature")?;
-    let is_flac = &magic == b"fLaC";
-    if !is_flac && &magic != b"RIFF" { return Err("expected native FLAC or WAV (Ogg is not supported)"); }
-    let cap = if is_flac { flac::MAX_INPUT } else { 512 * 1024 * 1024 };
+    let flac = &magic == b"fLaC";
+    if !flac && &magic != b"RIFF" { return Err("expected native FLAC or WAV (Ogg is not supported)"); }
+    let cap = if flac { crate::flac::MAX_INPUT } else { CLI_WAV_CONTAINER_BYTES };
     if size.len() > cap as u64 { return Err("audio input exceeds container byte limit"); }
+    Ok(crate::stream_io::Opened { file, length: size.len() as usize, flac })
+}
+
+#[unconfined]
+fn load(path: &str, follow_symlinks: bool) -> Result<master::SourceAudio, &'static str> {
+    let crate::stream_io::Opened { mut file, length, flac: is_flac } = open_local(path, follow_symlinks)?;
     let mut bytes = Vec::new();
-    bytes.resize(size.len() as usize, 0u8);
-    for (out, input) in bytes[..4].iter_mut().zip(magic.iter()) { *out = *input; }
-    file.read_exact(&mut bytes[4..]).map_err(|_| "cannot read complete audio input")?;
+    bytes.resize(length, 0u8);
+    let mut budget = length;
+    crate::stream_io::read_at(&mut file, 0, &mut bytes, &mut budget)?;
     if is_flac { flac::decode(&bytes, MAX_DECODED_BYTES) } else { master::decode(&bytes) }
 }
 
@@ -236,59 +244,6 @@ pub(crate) fn render_recipe(
     session.render(script,std::path::PathBuf::from(".").as_path(),&std::cell::Cell::new(crate::mcp::MAX_JOB_INPUT),check)
 }
 
-// Trusted CLI jobs can exceed MCP's job limits. Stream unique recordings,
-// retain only clips needed again, and release them on their last use.
-#[unconfined]
-fn render_file_mix(script: &recipe::Recipe,assets:RefPath<'_>) -> Result<audio::Mix, &'static str> {
-    let mut graph_plan = graph::plan(script)?;
-    graph_plan.prepare_rooms(crate::room::MAX_ROOM_WORK, |path, out, remaining| {
-        let source = load(path, true)?;
-        crate::room::Impulse::from_source(&source, script.rate, out, remaining)
-    })?;
-    let bank=crate::wavetable_source::Bank::collect(script,assets,crate::mcp::MAX_INPUT,crate::mcp::MAX_JOB_INPUT,
-        MAX_DECODED_BYTES,crate::voice::MAX_WORK,None,&||Ok(())).map_err(|e|e.reason)?;
-    let mut resident_bytes=bank.cost.resident;
-    let mut synth_work=bank.cost.work;
-    let tables=bank.prepare(&||Ok(()))?;
-    let mut graph = graph::Render::new(graph_plan)?;
-    let mut sources = Vec::new();
-    for (position, layer) in script.layers.iter().enumerate() {
-        if let Some((note,voice))=layer.note.as_ref().and_then(|n|n.synth.as_ref().map(|v|(n,v))) {
-            let plan = crate::timeline::plan_shape(script, voice.frames(script.rate), script.rate, layer)?;
-            let work = voice.work(script.rate,plan.play_frames,plan.synth_bend.as_ref())?;
-            if work > crate::voice::MAX_WORK - synth_work { return Err("session voice work limit exceeded"); }
-            synth_work += work;
-            let source = voice.render(script.rate, plan.play_frames, plan.synth_bend.as_ref(),
-                plan.synth_envelope.as_ref(),(tables.get(voice.table())?,note.authored_span()),&||Ok(()))?;
-            crate::timeline::render_layer(graph.bus(layer.bus)?, &source, layer, &plan)?;
-            continue;
-        }
-        let index = match source_index(&sources, &layer.path) {
-            Some(index) => index,
-            None => {
-                // Shared instruments never follow links, including when an
-                // ordinary layer requests the same file before a note does.
-                let scoped = script.layers.iter().any(|l| l.note.is_some() && l.path == layer.path);
-                let source = load(&layer.path, !scoped)?;
-                resident_bytes += source.resident_bytes();
-                sources.push((layer.path.to_string(), source));
-                sources.len() - 1
-            }
-        };
-        let source = &sources.get(index).ok_or("missing decoded source")?.1;
-        let plan = crate::timeline::plan(script, source, layer)?;
-        crate::timeline::render_layer(graph.bus(layer.bus)?, source, layer, &plan)?;
-        let bytes = source.resident_bytes();
-        let needed = script.layers.iter().skip(position + 1).any(|later| later.path == layer.path);
-        if !needed || resident_bytes > MAX_DECODED_BYTES {
-            resident_bytes -= bytes;
-            let _ = sources.swap_remove(index);
-        }
-    }
-    tables.check_sources()?;
-    graph.master()
-}
-
 pub(crate) fn master_stats_json(rate: u32, channels: u16, frames: usize, format: &str, meter: &master::Meter) -> String {
     format!("{{\"ok\":true,\"rate\":{},\"channels\":{},\"frames\":{},\"sample_format\":\"{}\",\"peak_q20_pcm\":{},\"over_full_scale_samples\":{},\"clipped_samples\":{}}}\n",
         rate, channels, frames, format, meter.peak_q20_pcm, meter.over_full_scale, meter.clipped_samples)
@@ -316,16 +271,43 @@ pub(crate) fn encode_result(
 
 #[unconfined]
 fn evaluate(path: &str, output: &str, options: &ExportOptions) -> Result<(), &'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let source = std::fs::read_to_string(path).map_err(|_| "cannot read recipe")?;
-    let root=std::path::PathBuf::from(".");
-    let script = recipe::parse(&source,root.as_path())?;
-    let mix = render_file_mix(&script,root.as_path())?;
-    let (bytes, report, _, _) = encode_result(&mix, options)?;
-    // Never overwrite a source asset accidentally; version output filenames.
-    use std::io::Write;
-    std::fs::OpenOptions::new().write(true).create_new(true).open(output)
-        .and_then(|mut file| file.write_all(&bytes)).map_err(|_| "cannot create output (must not already exist)")?;
-    say(&report);
+    let root = std::path::PathBuf::from(".");
+    let script = recipe::parse_stream(&source,root.as_path()).map_err(|e|e.reason)?;
+    let limits = crate::preflight::Limits { asset_bytes: CLI_WAV_CONTAINER_BYTES,
+        job_bytes: crate::stream::READ_BYTES, decoded_bytes: MAX_DECODED_BYTES };
+    // The exact same scoped instrument name wins before any descriptor is
+    // opened, including when a direct layer appeared earlier in the recipe.
+    let mut scoped = std::collections::BTreeSet::new();
+    for layer in &script.layers {
+        if layer.note.is_some() && !layer.path.is_empty() { scoped.insert(layer.path.as_str()); }
+    }
+    let check = || Ok(());
+    let (plan,sources) = crate::stream_io::plan(&script,root.as_path(),&limits,true,
+        |name| open_local(name, !scoped.contains(name)), &check).map_err(|e|e.reason)?;
+
+    // Stage alongside the explicitly named destination. A finished WAV is
+    // linked in exactly once, without ever opening an existing target to write.
+    let destination = std::path::PathBuf::from(output);
+    let parent = destination.parent().ok_or("cannot identify output folder")?;
+    if destination.file_name().is_none() { return Err("output needs a file name"); }
+    let stage = parent.join(format!(".nora-cli-{}.tmp",crate::mcp::job_id()?));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(stage.as_path()).map_err(|_| "cannot stage output beside destination")?;
+    let report = crate::stream_io::write(&mut file,&script,plan,sources,options,&check);
+    drop(file);
+    let result = report.and_then(|report|{
+        check()?;
+        std::fs::hard_link(stage.as_path(),destination.as_path())
+            .map_err(|_| "cannot publish fresh output (target must not exist and folder must support hard links)")?;
+        Ok(report)
+    });
+    // No filename or partial bytes were published if stream validation,
+    // rendering, flush, or the final no-replace publication failed.
+    let _ = std::fs::remove_file(stage.as_path());
+    say(&result?);
     Ok(())
 }
 

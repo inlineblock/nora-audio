@@ -844,6 +844,22 @@ fn retired_directory(folder: RefPath<'_>, create: bool) -> Check<()> {
     Ok(())
 }
 
+
+// Enumerate only the host-scoped retirement namespace, using the same
+// private real directory check as retired inspect and restore.
+#[unconfined]
+pub(crate) fn with_retired_catalog<T>(root: RefPath<'_>, browse: impl FnOnce(RefPath<'_>) -> Check<T>) -> Check<Option<T>> {
+    let folder=root.join(RETIRED);
+    let path=folder.as_path();
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot inspect archive retirement folder"),
+        Ok(_) => {}
+    }
+    retired_directory(path,false)?;
+    browse(path).map(Some)
+}
+
 // Reuse the cooperative writer gate used for the rest of this root.
 // Atomic same-volume rename, with no overwrite and no installed data touched.
 #[unconfined]

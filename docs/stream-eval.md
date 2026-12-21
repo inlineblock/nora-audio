@@ -23,9 +23,17 @@ asset/container and timeline admission bounds still apply. Use
 `nora_analyze` with an explicit frame range for long results; FLAC audition and
 analysis keep only the selected PCM while checking the complete stream.
 
-This does not expand the dense CLI `nora eval`, `nora_batch`, or `nora_sweep`
-limits. Use a single MCP eval for a long arrangement. Separate requests are
-separately cancellable; no engine should combine agents' requests implicitly.
+Single CLI `eval` also uses this renderer. Run from the directory containing
+the assets, using a fresh output filename:
+
+    /absolute/path/to/nora eval Score.nora --out Fresh.wav --format pcm24 --channels 2
+
+Both entry points use the same single-render resource planning. The CLI
+keeps its explicit local input/output paths; the MCP server still uses
+its configured asset root and opaque output handles. Neither overwrites
+an existing output. No flag enables streaming. The batch and sweep work
+limits and behavior are unchanged. MCP requests remain individually
+cancellable. A forced process termination may leave a private CLI staging file.
 
 To preserve the master and edit inputs together, create an indexed v2
 `.norie` project (see [Indexed Nora packs and projects](indexed-archives.md)).
