@@ -48,6 +48,11 @@ fn stage_cutoff_curve<'a>(mut words:impl Iterator<Item=&'a str>)->Option<&'a str
     words.nth(3).and_then(|s|s.strip_prefix("cutoff_curve="))
 }
 
+fn stage_width_curve<'a>(mut words:impl Iterator<Item=&'a str>)->Option<&'a str> {
+    if words.next()? != "width" {return None;}
+    words.next().and_then(|word|word.strip_prefix("curve="))
+}
+
 fn control(macros: &mut Vec<Control>, words: &[&str]) -> Result<(), &'static str> {
     if words.len() != 5 { return Err("expected macro NAME DEFAULT MIN MAX"); }
     let key = words[1];
@@ -89,6 +94,7 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
         // one placeholder knot; actual use always resolves the recipe curve.
         let curve = match words[0] {
             "gain_curve" => words.get(1).copied(),
+            "width" => stage_width_curve(words.iter().copied()),
             "lowpass" => stage_cutoff_curve(words.iter().copied()),
             _ => stage_wet_curve(words.iter().copied()),
         };
@@ -192,8 +198,16 @@ impl Preset {
         }
         let moving=if cutoff_curves.is_empty() {String::new()}
             else {format!(",\"cutoff_curves\":[\"{}\"]",cutoff_curves.join("\",\""))};
-        format!("{{\"effect\":1,\"stages\":[{}],\"macros\":[{}],\"sources\":[{}]{}{}}}",
-                stages.join(","),macros.join(","),sources.join(","),curves,moving)
+        let mut width_curves=Vec::new();
+        for stage in &self.stages {
+            if let Some(name)=stage_width_curve(stage.line.split_whitespace()) {
+                if !width_curves.contains(&name) {width_curves.push(name);}
+            }
+        }
+        let width=if width_curves.is_empty() {String::new()}
+            else {format!(",\"width_curves\":[\"{}\"]",width_curves.join("\",\""))};
+        format!("{{\"effect\":1,\"stages\":[{}],\"macros\":[{}],\"sources\":[{}]{}{}{}}}",
+                stages.join(","),macros.join(","),sources.join(","),curves,moving,width)
     }
 }
 

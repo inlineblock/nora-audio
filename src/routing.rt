@@ -59,6 +59,8 @@ pub(crate) enum EffectSpec {
     Peaking(f64, f64, f64),
     Drive(f64, f64, u32),
     Gain(Vec<GainPoint>),
+    Width(u32),
+    WidthCurve(Vec<GainPoint>),
     GainTransition(GainTransition),
     Compressor(CompressorSettings, Option<String>),
     Limiter(f64, u32),
@@ -73,6 +75,8 @@ impl EffectSpec {
             EffectSpec::Peaking(frequency, q, db) => effects::peaking_eq(rate, *frequency, *q, *db),
             EffectSpec::Drive(boost, trim, wet) => effects::drive(*boost, *trim, *wet),
             EffectSpec::Gain(points) => effects::gain_automation(points),
+            EffectSpec::Width(milli) => effects::stereo_width(*milli),
+            EffectSpec::WidthCurve(points) => effects::stereo_width_curve(points),
             EffectSpec::GainTransition(transition) => transition.bind(),
             EffectSpec::Compressor(settings, _) => effects::compressor(settings),
             EffectSpec::Limiter(ceiling, release) => effects::sample_peak_limiter(*ceiling, *release),
@@ -338,6 +342,17 @@ pub(crate) fn add_effect(
             arguments[2].parse::<u32>().map_err(|_| "drive wet mix must be an integer 0..1000")?),
         "gain" => EffectSpec::Gain(gain_points(arguments, mix_frames)?),
         "gain_curve" => curve_effect(curves, arguments, mix_frames)?,
+        "width" if arguments.len()==1 => {
+            if let Some(name)=arguments[0].strip_prefix("curve=") {
+                let curve=curves.iter().find(|c|c.name.as_str()==name)
+                    .ok_or("unknown stereo width curve; define it before use")?;
+                EffectSpec::WidthCurve(curve.points.clone())
+            } else {
+                let milli=arguments[0].parse::<u32>().ok().filter(|v|*v<=4000)
+                    .ok_or("stereo width must be 0..4000 milli or curve=NAME")?;
+                EffectSpec::Width(milli)
+            }
+        },
         "compressor" => compressor(arguments)?,
         "reverb" => reverb(arguments)?,
         "delay" if arguments.len() == 2 => EffectSpec::Room(room::Spec::Delay {
@@ -365,7 +380,7 @@ pub(crate) fn add_effect(
         }
         "spatial" => spatial(arguments)?,
         "limiter" if arguments.len() == 2 => EffectSpec::Limiter(real(arguments[0])?, frames(arguments[1])?),
-        _ => return Err("expected lowpass HZ Q [HIGH_HZ cutoff_curve=NAME], highpass HZ Q, eq HZ Q DB, drive BOOST_DB TRIM_DB WET_MILLI, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME], phaser LOW_HZ HIGH_HZ RATE_MHZ WET_MILLI SPREAD_DEG [wet_curve=NAME], or spatial PAN DISTANCE_M [propagation]"),
+        _ => return Err("expected lowpass HZ Q [HIGH_HZ cutoff_curve=NAME], highpass HZ Q, eq HZ Q DB, drive BOOST_DB TRIM_DB WET_MILLI, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], width MILLI|curve=NAME, compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME], phaser LOW_HZ HIGH_HZ RATE_MHZ WET_MILLI SPREAD_DEG [wet_curve=NAME], or spatial PAN DISTANCE_M [propagation]"),
     };
     effects.push(effect);
     Ok(())

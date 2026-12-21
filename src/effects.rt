@@ -211,9 +211,35 @@ enum Stage {
     Filter(Biquad),
     Drive(crate::drive::Processor),
     Gain(Automation),
+    Width(Width),
     Compress(Compressor),
     Limit(Limiter),
     Room(room::Processor),
+}
+
+#[derive(Drop)]
+enum Width {
+    Fixed(f64),
+    Curve(Automation),
+}
+
+impl Width {
+    fn at(&mut self,frame:usize)->f64 {
+        match self {Self::Fixed(v)=>*v,Self::Curve(curve)=>curve.gain(frame)}
+    }
+}
+
+pub(crate) fn stereo_width(milli:u32)->Result<Effect,&'static str> {
+    if milli>4000 {return Err("stereo width must be 0..4000 milli");}
+    Ok(Effect {stage:Stage::Width(Width::Fixed(fmul(milli as f64,0.001)))})
+}
+
+pub(crate) fn stereo_width_curve(points:&[GainPoint])->Result<Effect,&'static str> {
+    let curve=scalar_automation(points,4000,"stereo width curve takes in-range frames and width 0..4000 milli")?;
+    if let Some(first)=points.first() {
+        if points.iter().all(|p|p.gain_milli==first.gain_milli) {return stereo_width(first.gain_milli);}
+    }
+    Ok(Effect {stage:Stage::Width(Width::Curve(curve))})
 }
 
 #[derive(Drop)]
@@ -474,6 +500,22 @@ impl Chain {
                         continue;
                     }
                     Stage::Gain(automation) => automation.gain(frame),
+                    Stage::Width(control) => {
+                        let width=control.at(frame);
+                        if width==0.0 {
+                            let mid=mono_fold((left,right));
+                            left=mid;
+                            right=mid;
+                        } else if width!=1.0 && left!=right {
+                            // Equal and opposite moves preserve the center
+                            // without attenuating either input ahead of time.
+                            let side=fmul(fsub(left,right),0.5);
+                            let delta=fmul(side,fsub(width,1.0));
+                            left=fadd(left,delta);
+                            right=fsub(right,delta);
+                        }
+                        continue;
+                    },
                     Stage::Compress(compressor) => {
                         let detector = if compressor.sidechain { key_peak } else { left.abs().max(right.abs()) };
                         compressor.gain(detector)
