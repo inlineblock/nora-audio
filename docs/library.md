@@ -161,3 +161,35 @@ The host still chooses trusted roots; do not let other programs or
 untrusted users mutate live assets or coordination directories. As before,
 an abrupt process exit may leave its own lock marker for the host to
 inspect and clean after all writers stop.
+
+## Transform a pattern in one revision
+
+Read the current revision with 'read_events'. Pass the same '.norn' basename
+and revision to 'transform_events'. Select original note onsets with optional
+'start_tick' (inclusive), 'end_tick' (exclusive), and 'keys' (unique MIDI integers).
+Selection stays with the note through the complete operation chain, even
+if an onset moves outside the range. Omit a selector to cover the whole range.
+
+    {"action":"transform_events","name":"Pocket.norn","revision":"0123456789abcdef","keys":[38],"ops":[{"op":"quantize","grid_ticks":480,"strength_milli":750,"groove_ticks":[0,12]},{"op":"shape","velocity_milli":950}]}
+
+- 'quantize': positive 'grid_ticks', optional 'strength_milli' (1000 default)
+  and repeated 'groove_ticks' offsets (starts at zero; magnitude under half a grid).
+  Ties favor the earlier grid point; duration stays fixed.
+- 'shape': optional 'semitones' (0), 'velocity_milli' (1000), 'velocity_add' (0).
+  A pitch outside MIDI 0–127 rejects the whole edit; velocities clip to 1–127.
+- 'humanize': required integer 'seed', optional 'timing_ticks' (maximum the
+  pattern ticks per quarter), and optional 'velocity' (0–126). Chords share
+  timing offsets. The same source and seed give exact repeatable results;
+  read a fresh revision before applying again to a changed pattern.
+- 'arp': positive 'step_ticks', optional 'gate_milli' (1000), 'direction'
+  ('up', 'down', or 'up_down'), and 'chord_window_ticks' (less than step; default
+  zero). Stop by earliest note-off or next selected group, whichever comes first.
+  Isolated notes pass unchanged; a too-short chord does not silently lose notes.
+
+Apply up to eight operations including at most one arp. Preserves note-local
+bend contours; a retrigger copies the originating articulation to the new
+note duration. Comments are preserved; sorted output consumes the original
+note slots in order, with extra arp notes in the final slot. The output must
+fit the existing pattern event and byte budgets. Invalid or stale actions
+never write. The small receipt returns 'selected', 'event_count', 'changed'
+and 'revision'; use 'read_events' for rows. A no-op keeps the old revision.

@@ -3,6 +3,7 @@
 // A pack is frozen data, not a live link to editable source files.
 use crate::{file_open, flac, instrument, master, preset};
 use crate::mcp::{Json, quoted};
+use crate::pattern_transform::{self, Op, Direction, Selection};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::RefPath;
@@ -437,20 +438,145 @@ fn patch_events(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &Json
     let original = crate::pattern::parse(text)?;
     let edits = edits(args, original.notes.len())?;
     let next = edit_text(text, &edits)?;
-    if next.len() > TEXT { return Err("patched pattern exceeds 32768 bytes"); }
-    crate::pattern::parse(&next)?;
-    if next.as_bytes() != current.as_slice() {
-        write(scratch, "pending", next.as_bytes(), true)?;
-        std::fs::rename(scratch.join("pending").as_path(), root.join(name).as_path()).map_err(|_| "cannot replace resource")?;
-    }
+    publish_pattern(root, scratch, name, &current, &next)?;
     receipt(name, next.as_bytes(), &format!(",\"edited\":{}", edits.len()))
+}
+
+// Both typed mutations publish through the same existing staged rename.
+// Caller holds the scoped writer and checked the input revision under it.
+#[unconfined]
+fn publish_pattern(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, prior: &[u8], next: &str) -> Check<()> {
+    if next.len() > TEXT { return Err("patched pattern exceeds 32768 bytes"); }
+    if next.as_bytes() == prior { return Ok(()); }
+    crate::pattern::parse(next)?;
+    write(scratch, "pending", next.as_bytes(), true)?;
+    std::fs::rename(scratch.join("pending").as_path(), root.join(name).as_path()).map_err(|_| "cannot replace resource")?;
+    Ok(())
+}
+
+fn optional_uint(args: &Json, name: &str, default: usize, lo: usize, hi: usize, why: &'static str) -> Check<usize> {
+    if args.get(name).is_none() { return Ok(default); }
+    args.frame(name).filter(|&n| n >= lo && n <= hi).ok_or(why)
+}
+
+fn signed(value: &Json, lo: i32, hi: i32, why: &'static str) -> Check<i32> {
+    if let Json::Number(n) = value {
+        return n.parse::<i32>().ok().filter(|&x| x >= lo && x <= hi).ok_or(why);
+    }
+    Err(why)
+}
+
+fn optional_int(args: &Json, name: &str, default: i32, lo: i32, hi: i32, why: &'static str) -> Check<i32> {
+    match args.get(name) {
+        Some(v) => signed(v, lo, hi, why),
+        None => Ok(default),
+    }
+}
+
+fn transform_selection(args: &Json) -> Check<Selection> {
+    let max = pattern_transform::MAX_TICK as usize;
+    let start = optional_uint(args,"start_tick",0,0,max,"start_tick out of range")? as u64;
+    let end = optional_uint(args,"end_tick",max+1,1,max+1,"end_tick out of range")? as u64;
+    let mut keys=[true;128];
+    if let Some(value) = args.get("keys") {
+        if let Json::Array(array) = value {
+            if array.is_empty() || array.len() > keys.len() { return Err("keys must contain 1..128 distinct MIDI keys"); }
+            keys = [false;128];
+            for v in array {
+                let key = signed(v,0,127,"keys must contain MIDI integers 0..127")? as usize;
+                if keys[key] { return Err("duplicate selection key"); }
+                keys[key] = true;
+            }
+        } else { return Err("keys must be an array"); }
+    }
+    Ok(Selection {start,end,keys})
+}
+
+fn transform_ops(args: &Json) -> Check<Vec<Op>> {
+    let rows = match args.get("ops") {
+        Some(Json::Array(rows)) if !rows.is_empty() && rows.len() <= pattern_transform::MAX_TRANSFORMS => rows,
+        _ => return Err("ops must contain 1..8 transforms"),
+    };
+    let max = pattern_transform::MAX_TICK as usize;
+    let mut ops = Vec::with_capacity(rows.len());
+    for row in rows {
+        let op = match row.field("op") {
+            Some("quantize") => {
+                if !row.only(&["op","grid_ticks","strength_milli","groove_ticks"]) { return Err("unexpected quantize field"); }
+                let mut groove = Vec::new();
+                if let Some(value) = row.get("groove_ticks") {
+                    if let Json::Array(values) = value {
+                        if values.len() > 32 { return Err("groove_ticks has at most 32 offsets"); }
+                        groove = Vec::with_capacity(values.len());
+                        for v in values { groove.push(signed(v,-50_000_000,50_000_000,"groove_ticks expects signed tick offsets")?); }
+                    } else { return Err("groove_ticks must be an array"); }
+                }
+                let grid = row.frame("grid_ticks").filter(|v| *v > 0 && *v <= max).ok_or("quantize needs grid_ticks in range")? as u64;
+                let strength = optional_uint(row,"strength_milli",1000,0,1000,"quantize strength_milli outside 0..1000")? as u32;
+                Op::Quantize { grid, strength, groove }
+            }
+            Some("shape") => {
+                if !row.only(&["op","semitones","velocity_milli","velocity_add"]) { return Err("unexpected shape field"); }
+                let semitones = optional_int(row,"semitones",0,-127,127,"semitones outside MIDI range")?;
+                let velocity_milli = optional_uint(row,"velocity_milli",1000,0,2000,"velocity_milli outside 0..2000")? as u32;
+                let velocity_add = optional_int(row,"velocity_add",0,-126,126,"velocity_add outside -126..126")?;
+                Op::Shape { semitones,velocity_milli,velocity_add }
+            }
+            Some("humanize") => {
+                if !row.only(&["op","seed","timing_ticks","velocity"]) { return Err("unexpected humanize field"); }
+                let seed = row.frame("seed").filter(|v| *v <= u32::MAX as usize).ok_or("humanize requires an integer seed 0..4294967295")? as u32;
+                let timing = optional_uint(row,"timing_ticks",0,0,9600,"humanize timing_ticks outside range")? as u32;
+                let velocity = optional_uint(row,"velocity",0,0,126,"humanize velocity outside 0..126")? as u32;
+                Op::Humanize { seed,timing,velocity }
+            }
+            Some("arp") => {
+                if !row.only(&["op","step_ticks","gate_milli","chord_window_ticks","direction"]) { return Err("unexpected arp field"); }
+                let step = row.frame("step_ticks").filter(|v| *v > 0 && *v <= max).ok_or("arp needs step_ticks in range")? as u64;
+                let gate = optional_uint(row,"gate_milli",1000,1,1000,"arp gate_milli outside 1..1000")? as u32;
+                let window = optional_uint(row,"chord_window_ticks",0,0,max,"arp chord_window_ticks outside range")? as u64;
+                let direction = if row.get("direction").is_none() { Direction::Up } else {
+                    match row.field("direction") {
+                        Some("up") => Direction::Up,
+                        Some("down") => Direction::Down,
+                        Some("up_down") => Direction::UpDown,
+                        _ => return Err("arp direction must be up, down or up_down"),
+                    }
+                };
+                Op::Arp { step,gate,window,direction }
+            }
+            _ => return Err("unknown transform op; expected quantize, shape, humanize or arp"),
+        };
+        ops.push(op);
+    }
+    Ok(ops)
+}
+
+#[unconfined]
+fn transform_events(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &Json) -> Check<String> {
+    if !file_open::scoped_name(name, ".norn") || !args.only(&["action","name","revision","ops","keys","start_tick","end_tick"]) {
+        return Err("transform_events requires a .norn file, revision, ops and only event selection options");
+    }
+    let current = read(root, name, TEXT)?;
+    checked_revision(args, &current)?;
+    let text = source(&current)?;
+    let original = crate::pattern::parse(text)?;
+    let scope = transform_selection(args)?;
+    let ops = transform_ops(args)?;
+    let result = pattern_transform::transform(&original.notes, original.ticks, &scope, &ops)?;
+    let fields = |changed: bool| format!(",\"selected\":{},\"event_count\":{},\"changed\":{}",
+        result.selected,result.rows.len(),changed);
+    if !result.changed { return receipt(name, &current, &fields(false)); }
+    let next = pattern_transform::rewrite_source(text, &original.notes, &result, TEXT)?;
+    let changed = next.as_bytes() != current.as_slice();
+    publish_pattern(root, scratch, name, &current, &next)?;
+    receipt(name, next.as_bytes(), &fields(changed))
 }
 
 const GLOBAL_LOCK: &str = ".nora-library-lock";
 const PATTERN_LOCK_PREFIX: &str = ".nora-pattern-lock-";
 
 pub(crate) fn pattern_write(args: &Json) -> bool {
-    matches!(args.field("action"), Some("create"|"replace"|"patch_events")) &&
+    matches!(args.field("action"), Some("create"|"replace"|"patch_events"|"transform_events")) &&
         args.field("name").map_or(false, |name| file_open::scoped_name(name, ".norn"))
 }
 
@@ -609,11 +735,13 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args:
     }
     if tag == "project" { return Err("use indexed archive actions for .norie"); }
     if action == "read_events" { return read_events(root, name, args); }
-    if !matches!(action, "create"|"replace"|"delete"|"import"|"export"|"patch_events") { return Err("unknown library action"); }
+    if !matches!(action, "create"|"replace"|"delete"|"import"|"export"|"patch_events"|"transform_events") { return Err("unknown library action"); }
     if !writable { return Err("read-only library; host must set --writable-assets to enable writes"); }
     if action == "patch_events" && !pattern_write(args) { return Err("patch_events requires a .norn pattern"); }
+    if action == "transform_events" && !pattern_write(args) { return Err("transform_events requires a .norn pattern"); }
     transaction(root, pattern_write(args).then_some(name), |scratch| {
         if action == "patch_events" { patch_events(root, scratch, name, args) }
+        else if action == "transform_events" { transform_events(root, scratch, name, args) }
         else { change(root, outputs, scratch, args, action, name) }
     })
 }

@@ -28,6 +28,7 @@ mod mcp_queue;
 mod library;
 mod archive;
 mod pattern;
+mod pattern_transform;
 mod score;
 mod stream;
 mod sustain;
