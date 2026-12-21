@@ -16,6 +16,9 @@ Successful renders return measured metadata and scoped handles. Preview requests
   Use nora_library with list for patterns, recipes, notes and indexed archives.
 - nora_inspect(asset | artifact): audio format, sample count and amplitude statistics,
   or the note and velocity ranges and take counts of an [instrument](instruments.md).
+- nora_analyze(asset | artifact, start_frame?, frame_count?, meters?): waveform,
+  rail locations and optional integrated loudness and true peak. Omit the range
+  for the full programme; the analysis does not change or render the source.
 - nora_preflight(recipe | recipe_file, format?, channels?, stems?): same source
   and graph checks as streaming eval without rendering or publishing.
 - nora_eval(recipe | recipe_file, output?, format?, channels?): one or two output
@@ -62,9 +65,15 @@ Ordinary streaming eval admits up to 28,800,000 output frames subject to
 work, source, output and memory budgets. CLI, batch and sweep have separate
 limits. MCP batch and sweep cap combined output at 2,880,000 frames.
 Scoped WAV containers up to 512 MiB may be discovered and seek-previewed
-where declared sample layout fits the frame limit. Whole-file analysis may
-need a selected range; inspect falls back to format and duration when an
-asset exceeds the full-metering budget. See [WAV masters](masters.md),
+where the declared sample layout fits the frame limit. Use `nora_analyze`
+with `meters:true` to scan a supported mono or stereo WAV or FLAC in
+bounded blocks, without loading the full decoded programme into memory.
+Integrated loudness is available at 44.1, 48 and 96 kHz; true peak at
+48 and 96 kHz. The source codec and input limits still apply. You can
+supply both `start_frame` and `frame_count` to measure only that range.
+Cancel a long running analysis using the MCP cancellation notification.
+`nora_inspect` can still fall back to format and duration; use
+`nora_analyze` for waveform or meter values. See [WAV masters](masters.md),
 [streamed evaluation](stream-eval.md) and [source limits](ingest.md).
 
 Processes can run concurrently in a trusted output directory. Each render
@@ -138,10 +147,10 @@ artifacts. Read [encoding limits and byte/work accounting](ingest.md).
 
 MCP replies use the original request ID, not the order of input lines.
 Send initialization before tools. Wait for a render handle before sending
-a request that uses it. Independent renders run in at most two slots per
-process. Asset inspection and recipe preflight have a separate slot.
-Named WAV writes keep their relative order. Output inventory, artifact
-reads and most library operations form a barrier. Indexed archive metadata
+a request that uses it. Independent renders and analysis share at most
+two active slots per process. Asset inspection and recipe preflight have a
+separate slot. Named WAV writes keep their relative order. Output
+inventory, other artifact reads and most library operations form a barrier. Indexed archive metadata
 reads use the metadata lane. Adjacent disjoint pattern edits can overlap
 without letting renders or metadata cross that block. The host must separately limit concurrent Nora processes;
 the per-process queue is not a machine-wide limit.
@@ -157,7 +166,9 @@ Send `notifications/cancelled` with `params.requestId` equal to the original
 call ID, including its numeric or string type. Cancellation has no reply.
 Queued calls are removed. Active eval, batch and sweep check cancellation
 between blocks and discard their private staged output if cancellation wins
-before publication. A late cancel does not touch published files. Other
+before publication. Active analysis checks cancellation between blocks
+and returns no result if cancellation wins. A late cancel does not touch
+published files. Other
 exclusive operations can be canceled while queued; once active, they retain
 their current write semantics. Unknown and repeated notifications do
 nothing. Closing stdin drains accepted work, so send cancellations first.

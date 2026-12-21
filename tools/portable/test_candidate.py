@@ -10,8 +10,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-ARG = {"test_fidelity": "--nora", "test_masters": "--nora",
-       "test_native_voices": ""}
+ARG = {"test_agent_quickstart": "--nora", "test_fidelity": "--nora",
+       "test_masters": "--nora", "test_native_voices": "", "test_synth_bend": ""}
 CODEC = {"test_flac", "test_mcp_flac"}
 
 def main():
@@ -45,6 +45,8 @@ def main():
             if ARG[name]:
                 cmd.append(ARG[name])
             cmd.append(str(binary))
+        if name == "test_agent_quickstart":
+            cmd.append("--require-named-recipe")
         if name == "test_masters" and ffmpeg:
             cmd += ["--ffmpeg", ffmpeg]
         start = time.monotonic()

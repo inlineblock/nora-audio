@@ -167,31 +167,62 @@ fn describe_channel(sum: &Accumulator, frames: usize) -> ChannelStats {
     }
 }
 
-pub fn summarize(audio: &Audio, bins: usize, rail_limit: usize) -> Result<Summary, &'static str> {
-    let frames = audio::pcm_frames(audio)?;
-    if !(8000..=96000).contains(&audio.sample_rate) {
-        return Err("analysis requires a sample rate in 8000..96000 Hz");
-    }
-    if bins > MAX_WAVEFORM_BINS { return Err("waveform bins must be 0..2048"); }
-    if rail_limit > MAX_RAIL_LOCATIONS { return Err("rail location limit must be 0..1024"); }
+#[derive(Drop)]
+pub(crate) enum Scanned { Pcm16(Summary), Wide(WideSummary) }
 
-    let channel_count = audio.channels as usize;
-    let bin_count = bins.min(frames);
-    let mut waveform: Vec<WaveBin> = Vec::with_capacity(bin_count * channel_count);
-    let mut rail_locations: Vec<RailLocation> = Vec::new();
-    let mut omitted_rail_locations = 0;
-    let mut totals = [EMPTY; 2];
-    // No bins requested: still scan once for channel totals.
-    let partitions = bin_count.max(1);
-    for partition in 0..partitions {
-        let first = partition * frames / partitions;
-        let end = (partition + 1) * frames / partitions;
-        let mut partials = [EMPTY; 2];
-        for frame in first..end {
-            let base = frame * channel_count;
-            for channel in 0..channel_count {
-                let sample = audio.samples[base + channel];
-                let total = &mut partials[channel];
+// Same partitions, per-channel accumulation order and rail order for an
+// arbitrary reader chunking and for the resident CLI/test callers.
+#[derive(Drop)]
+pub(crate) struct Scan {
+    rate: u32,
+    frames: usize,
+    channels: usize,
+    frame: usize,
+    bins: usize,
+    partition: usize,
+    first: usize,
+    border: usize,
+    pcm16: bool,
+    pcm24: bool,
+    rail_limit: usize,
+    totals: [Accumulator; 2],
+    partials: [Accumulator; 2],
+    wide: [WideAccumulator; 2],
+    low: [i64; 2],
+    high: [i64; 2],
+    narrow_bins: Vec<WaveBin>,
+    wide_bins: Vec<WideBin>,
+    rails: Vec<RailLocation>,
+    omitted: usize,
+}
+
+impl Scan {
+    pub(crate) fn new(rate: u32, frames: usize, channels: usize, bins: usize, rail_limit: usize,
+                      pcm16: bool, pcm24: bool) -> Result<Self, &'static str> {
+        if !(8000..=96000).contains(&rate) { return Err("analysis requires a sample rate in 8000..96000 Hz"); }
+        if channels != 1 && channels != 2 { return Err("invalid analysis channel count"); }
+        if bins > MAX_WAVEFORM_BINS { return Err("waveform bins must be 0..2048"); }
+        if rail_limit > MAX_RAIL_LOCATIONS { return Err("rail location limit must be 0..1024"); }
+        let bins = bins.min(frames);
+        Ok(Self { rate, frames, channels, frame: 0, bins, partition: 0, first: 0, border: frames / bins.max(1),
+                  pcm16, pcm24, rail_limit, totals: [EMPTY; 2], partials: [EMPTY; 2], wide: [WIDE_EMPTY; 2],
+                  low: [i64::MAX; 2], high: [i64::MIN; 2],
+                  narrow_bins: Vec::with_capacity(if pcm16 { bins * channels } else { 0 }),
+                  wide_bins: Vec::with_capacity(if pcm16 { 0 } else { bins * channels }),
+                  rails: Vec::new(), omitted: 0 })
+    }
+
+    fn mark_rail(&mut self, channel: usize) {
+        if self.rails.len() < self.rail_limit {
+            self.rails.push(RailLocation { channel: channel as u16, frame: self.frame });
+        } else { self.omitted += 1; }
+    }
+
+    pub(crate) fn push(&mut self, row: &[i64; 2]) {
+        for channel in 0..self.channels {
+            if self.pcm16 {
+                let sample = (row[channel] / audio::PCM_UNIT) as i16;
+                let total = &mut self.partials[channel];
                 total.min_pcm = total.min_pcm.min(sample);
                 total.max_pcm = total.max_pcm.max(sample);
                 let value = sample as i64;
@@ -199,107 +230,105 @@ pub fn summarize(audio: &Audio, bins: usize, rail_limit: usize) -> Result<Summar
                 total.sum_squares_pcm += (value * value) as u64;
                 if sample == i16::MIN || sample == i16::MAX {
                     total.rail_samples += 1;
-                    if rail_locations.len() < rail_limit {
-                        rail_locations.push(RailLocation { channel: channel as u16, frame });
-                    } else {
-                        omitted_rail_locations += 1;
-                    }
+                    self.mark_rail(channel);
                 }
-            }
-        }
-
-        for channel in 0..channel_count {
-            let partial = &partials[channel];
-            let total = &mut totals[channel];
-            total.min_pcm = total.min_pcm.min(partial.min_pcm);
-            total.max_pcm = total.max_pcm.max(partial.max_pcm);
-            total.sum_pcm += partial.sum_pcm;
-            total.sum_squares_pcm += partial.sum_squares_pcm;
-            total.rail_samples += partial.rail_samples;
-            if bin_count > 0 {
-                waveform.push(WaveBin {
-                    channel: channel as u16,
-                    first_frame: first,
-                    end_frame: end,
-                    min_pcm: partial.min_pcm,
-                    max_pcm: partial.max_pcm,
-                    sum_squares_pcm: partial.sum_squares_pcm,
-                });
-            }
-        }
-    }
-
-    let mut channels: Vec<ChannelStats> = Vec::with_capacity(channel_count);
-    for channel in 0..channel_count {
-        channels.push(describe_channel(&totals[channel], frames));
-    }
-    Ok(Summary {
-        sample_rate: audio.sample_rate, frames, channels, waveform,
-        rail_locations, omitted_rail_locations,
-    })
-}
-
-pub(crate) fn summarize_q20(
-    source: &impl SampleSource, bins: usize, rail_limit: usize, pcm24: bool,
-) -> Result<WideSummary, &'static str> {
-    let frames = audio::pcm_frames(source)?;
-    if source.rate() < 8000 || source.rate() > 96000 { return Err("unsupported analysis sample rate"); }
-    if bins > MAX_WAVEFORM_BINS || rail_limit > MAX_RAIL_LOCATIONS { return Err("analysis summary limit exceeded"); }
-    let channel_count = source.channels() as usize;
-    let bin_count = bins.min(frames);
-    let partitions = bin_count.max(1);
-    let mut waveform = Vec::with_capacity(bin_count * channel_count);
-    let mut rail_locations = Vec::new();
-    let mut omitted_rail_locations = 0;
-    let mut totals = [WIDE_EMPTY; 2];
-    for partition in 0..partitions {
-        let first = partition * frames / partitions;
-        let end = (partition + 1) * frames / partitions;
-        let mut low = [i64::MAX; 2];
-        let mut high = [i64::MIN; 2];
-        for frame in first..end {
-            for channel in 0..channel_count {
-                let sample = source.sample_q20(frame * channel_count + channel);
-                low[channel] = low[channel].min(sample);
-                high[channel] = high[channel].max(sample);
-                let total = &mut totals[channel];
-                let abs = sample.unsigned_abs();
-                total.peak = total.peak.max(abs);
-                let normalized = normalized_q20(sample);
-                total.sum = fadd(total.sum, normalized);
-                total.energy = fadd(total.energy, fmul(normalized, normalized));
-                if abs > audio::FULL_SCALE_Q20 as u64 { total.over_full_scale += 1; }
-                if pcm24 && (sample == -audio::FULL_SCALE_Q20 || sample == audio::FULL_SCALE_Q20 - 4096) {
+            } else {
+                let sample = row[channel];
+                self.low[channel] = self.low[channel].min(sample);
+                self.high[channel] = self.high[channel].max(sample);
+                let total = &mut self.wide[channel];
+                let magnitude = sample.unsigned_abs();
+                total.peak = total.peak.max(magnitude);
+                let value = normalized_q20(sample);
+                total.sum = fadd(total.sum, value);
+                total.energy = fadd(total.energy, fmul(value, value));
+                if magnitude > audio::FULL_SCALE_Q20 as u64 { total.over_full_scale += 1; }
+                if self.pcm24 && (sample == -audio::FULL_SCALE_Q20 || sample == audio::FULL_SCALE_Q20 - 4096) {
                     total.rails += 1;
-                    if rail_locations.len() < rail_limit {
-                        rail_locations.push(RailLocation { channel: channel as u16, frame });
-                    } else { omitted_rail_locations += 1; }
+                    self.mark_rail(channel);
                 }
             }
         }
-        if bin_count > 0 {
-            for channel in 0..channel_count {
-                waveform.push(WideBin { channel, first_frame: first, end_frame: end,
-                    min_q20_pcm: low[channel], max_q20_pcm: high[channel] });
+        self.frame += 1;
+        if self.frame != self.border { return; }
+        for channel in 0..self.channels {
+            if self.pcm16 {
+                let partial = &self.partials[channel];
+                let total = &mut self.totals[channel];
+                total.min_pcm = total.min_pcm.min(partial.min_pcm);
+                total.max_pcm = total.max_pcm.max(partial.max_pcm);
+                total.sum_pcm += partial.sum_pcm;
+                total.sum_squares_pcm += partial.sum_squares_pcm;
+                total.rail_samples += partial.rail_samples;
+                if self.bins != 0 {
+                    self.narrow_bins.push(WaveBin {
+                        channel: channel as u16, first_frame: self.first, end_frame: self.frame,
+                        min_pcm: partial.min_pcm, max_pcm: partial.max_pcm, sum_squares_pcm: partial.sum_squares_pcm,
+                    });
+                }
+            } else if self.bins != 0 {
+                self.wide_bins.push(WideBin { channel, first_frame: self.first, end_frame: self.frame,
+                                            min_q20_pcm: self.low[channel], max_q20_pcm: self.high[channel] });
             }
         }
+        self.partials = [EMPTY; 2];
+        self.low = [i64::MAX; 2];
+        self.high = [i64::MIN; 2];
+        self.first = self.frame;
+        self.partition += 1;
+        if self.partition < self.bins { self.border = (self.partition + 1) * self.frames / self.bins; }
     }
-    let count = (frames.max(1) as u32) as f64;
-    let mut channels = Vec::with_capacity(channel_count);
-    for channel in 0..channel_count {
-        let total = &totals[channel];
-        let mean_square = fdiv(total.energy, count);
-        let peak = fmul(wide_float(total.peak), Q20_NORMALIZATION);
-        let crest_db = if mean_square == 0.0 { None }
-            else { Some(energy_db(fdiv(fmul(peak, peak), mean_square))) };
-        channels.push(WideChannel { peak_q20_pcm: total.peak,
-            rms: f64::from_bits(MaybeNan::new(mean_square).sqrt().to_bits()), dc: fdiv(total.sum, count),
-            crest_db, rail_samples: total.rails, over_full_scale: total.over_full_scale });
+
+    pub(crate) fn finish(self) -> Result<Scanned, &'static str> {
+        if self.frame != self.frames { return Err("incomplete analysis frame stream"); }
+        if self.pcm16 {
+            let mut channels = Vec::with_capacity(self.channels);
+            for channel in 0..self.channels { channels.push(describe_channel(&self.totals[channel], self.frames)); }
+            Ok(Scanned::Pcm16(Summary { sample_rate: self.rate, frames: self.frames, channels,
+                 waveform: self.narrow_bins, rail_locations: self.rails, omitted_rail_locations: self.omitted }))
+        } else {
+            let count = (self.frames.max(1) as u32) as f64;
+            let mut channels = Vec::with_capacity(self.channels);
+            for channel in 0..self.channels {
+                let total = &self.wide[channel];
+                let mean_square = fdiv(total.energy, count);
+                let peak = fmul(wide_float(total.peak), Q20_NORMALIZATION);
+                let crest_db = if mean_square == 0.0 { None }
+                    else { Some(energy_db(fdiv(fmul(peak, peak), mean_square))) };
+                channels.push(WideChannel { peak_q20_pcm: total.peak,
+                    rms: f64::from_bits(MaybeNan::new(mean_square).sqrt().to_bits()), dc: fdiv(total.sum, count),
+                    crest_db, rail_samples: total.rails, over_full_scale: total.over_full_scale });
+            }
+            Ok(Scanned::Wide(WideSummary { frames: self.frames, channels, waveform: self.wide_bins,
+                 rail_locations: self.rails, omitted_rail_locations: self.omitted }))
+        }
     }
-    Ok(WideSummary { frames, channels, waveform, rail_locations, omitted_rail_locations })
 }
 
-#[derive(Drop)]
+fn scan_source(source: &impl SampleSource, bins: usize, rail_limit: usize, pcm16: bool, pcm24: bool) -> Result<Scanned, &'static str> {
+    let frames = audio::pcm_frames(source)?;
+    let channels = source.channels() as usize;
+    let mut scan = Scan::new(source.rate(), frames, channels, bins, rail_limit, pcm16, pcm24)?;
+    for frame in 0..frames {
+        let mut row = [0; 2];
+        for c in 0..channels { row[c] = source.sample_q20(frame * channels + c); }
+        scan.push(&row);
+    }
+    scan.finish()
+}
+
+pub fn summarize(audio: &Audio, bins: usize, rail_limit: usize) -> Result<Summary, &'static str> {
+    match scan_source(audio, bins, rail_limit, true, false)? {
+        Scanned::Pcm16(value) => Ok(value), _ => Err("invalid PCM16 analysis state"),
+    }
+}
+
+pub(crate) fn summarize_q20(source: &impl SampleSource, bins: usize, rail_limit: usize, pcm24: bool) -> Result<WideSummary, &'static str> {
+    match scan_source(source, bins, rail_limit, false, pcm24)? {
+        Scanned::Wide(value) => Ok(value), _ => Err("invalid wide analysis state"),
+    }
+}
+
 pub struct TruePeak {
     // Per-channel values; silence is None, not a JSON infinity or a fake zero.
     pub channel_dbtp: Vec<Option<f64>>,
@@ -338,55 +367,77 @@ fn peak_db(q13: u64, shift: u32) -> Option<f64> {
     }
 }
 
-// Meter a finite clip with zero outside its bounds, flushing both FIR tails.
-// The estimate is never below the actual sample peak. 48 and 96 kHz inputs
-// yield at least 192 kHz oversampling; 44.1 kHz is deliberately not labeled dBTP.
-pub(crate) fn true_peak(source: &impl SampleSource) -> Result<TruePeak, &'static str> {
-    let frames = audio::pcm_frames(source)?;
-    if source.rate() != 48000 && source.rate() != 96000 {
-        return Err("true peak requires 48000 or 96000 Hz");
+// Both resident and streamed measurements share the same FIR state and flush.
+// Outside the selected programme is silence, including the right FIR tail.
+struct PeakState {
+    channels: usize,
+    shift: u32,
+    padded: [[i64; TRUE_PEAK_TAPS]; 2],
+    peak_q13: [u64; 2],
+    original: [u64; 2],
+}
+
+impl PeakState {
+    fn new(channels: usize, shift: u32) -> Self {
+        Self { channels, shift, padded: [[0; TRUE_PEAK_TAPS]; 2],
+               peak_q13: [0; 2], original: [0; 2] }
     }
-    let channel_count = source.channels() as usize;
-    let raw_pcm16 = source.pcm16();
-    let shift = if raw_pcm16.is_some() { 20 } else {
-        let mut maximum = 0u64;
-        for i in 0..source.sample_count() {
-            maximum = maximum.max(source.sample_q20(i).unsigned_abs());
-        }
-        let mut shift = 0;
-        while maximum >> shift > 1 << 45 { shift += 1; }
-        shift
-    };
-    let mut max_peak = None;
-    let mut channel_dbtp = Vec::with_capacity(channel_count);
-    for channel in 0..channel_count {
-        let mut peak_q13 = 0;
-        let mut padded = [0i64; TRUE_PEAK_TAPS];
-        let mut original_peak = 0u64;
-        for cursor in 0..frames + TRUE_PEAK_TAPS - 1 {
-            let sample = if cursor < frames {
-                let index = cursor * channel_count + channel;
-                match raw_pcm16 { Some(samples) => samples[index] as i64 * audio::PCM_UNIT,
-                    None => source.sample_q20(index) }
-            } else { 0 };
-            original_peak = original_peak.max(sample.unsigned_abs());
-            let newest = sample / (1i64 << shift);
+
+    fn push(&mut self, row: &[i64; 2]) {
+        for channel in 0..self.channels {
+            let sample = row[channel];
+            self.original[channel] = self.original[channel].max(sample.unsigned_abs());
+            let padded = &mut self.padded[channel];
             for tap in 0..TRUE_PEAK_TAPS - 1 {
                 padded[tap] = padded[tap + 1];
             }
-            padded[TRUE_PEAK_TAPS - 1] = newest;
-            peak_q13 = peak_q13.max(phase_peak(&padded));
+            padded[TRUE_PEAK_TAPS - 1] = sample / (1i64 << self.shift);
+            self.peak_q13[channel] = self.peak_q13[channel].max(phase_peak(padded));
         }
-        let fir_db = peak_db(peak_q13, shift);
-        let sample_db = if original_peak > 0 {
-            let amplitude = fmul(wide_float(original_peak), Q20_NORMALIZATION);
-            Some(energy_db(fmul(amplitude, amplitude)))
-        } else { None };
-        let value = max_db(fir_db, sample_db);
-        max_peak = max_db(max_peak, value);
-        channel_dbtp.push(value);
     }
-    Ok(TruePeak { channel_dbtp, max_dbtp: max_peak })
+
+    fn finish(mut self) -> TruePeak {
+        for _ in 0..TRUE_PEAK_TAPS - 1 { self.push(&[0; 2]); }
+        let mut channel_dbtp = Vec::with_capacity(self.channels);
+        let mut max_dbtp = None;
+        for c in 0..self.channels {
+            let fir_db = peak_db(self.peak_q13[c], self.shift);
+            let sample_db = if self.original[c] == 0 { None } else {
+                let amplitude = fmul(wide_float(self.original[c]), Q20_NORMALIZATION);
+                Some(energy_db(fmul(amplitude, amplitude)))
+            };
+            let v = max_db(fir_db, sample_db);
+            max_dbtp = max_db(max_dbtp, v);
+            channel_dbtp.push(v);
+        }
+        TruePeak { channel_dbtp, max_dbtp }
+    }
+}
+
+fn peak_shift(maximum: u64) -> u32 {
+    let mut shift = 0;
+    while maximum >> shift > 1 << 45 { shift += 1; }
+    shift
+}
+
+fn peak_rate(rate: u32) -> bool { rate == 48000 || rate == 96000 }
+
+pub(crate) fn true_peak(source: &impl SampleSource) -> Result<TruePeak, &'static str> {
+    let frames = audio::pcm_frames(source)?;
+    if !peak_rate(source.rate()) { return Err("true peak requires 48000 or 96000 Hz"); }
+    let channels = source.channels() as usize;
+    let shift = if source.pcm16().is_some() { 20 } else {
+        let mut maximum = 0;
+        for i in 0..source.sample_count() { maximum = maximum.max(source.sample_q20(i).unsigned_abs()); }
+        peak_shift(maximum)
+    };
+    let mut state = PeakState::new(channels, shift);
+    for frame in 0..frames {
+        let mut row = [0; 2];
+        for c in 0..channels { row[c] = source.sample_q20(frame * channels + c); }
+        state.push(&row);
+    }
+    Ok(state.finish())
 }
 
 fn max_db(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -456,72 +507,150 @@ fn filter(input: f64, eq: &BiquadCoefficients, state: &mut BiquadState) -> f64 {
     output
 }
 
-// BS.1770-5 integrated programme loudness for the available mono/stereo
-// layouts (unity channel weights). One energy per 100 ms hop is stored,
-// not a copy of the samples. Incomplete 400 ms blocks are ignored.
+// One state for the specified programme. Never restart a filter at an I/O
+// boundary or average local LUFS. The only programme-size dependent storage
+// is one f64 per complete 100 ms gate step above the absolute floor.
+#[derive(Drop)]
+struct LoudnessState {
+    shelf: BiquadCoefficients,
+    high_pass: BiquadCoefficients,
+    shelf_state: [BiquadState; 2],
+    high_pass_state: [BiquadState; 2],
+    channels: usize,
+    hop_size: usize,
+    in_hop: usize,
+    hops: usize,
+    hop_square_sum: f64,
+    recent_hops: [f64; 4],
+    energies: Vec<f64>,
+    above_absolute_total: f64,
+}
+
+impl LoudnessState {
+    fn new(rate: u32, channels: usize) -> Result<Self, &'static str> {
+        let (shelf, high_pass) = k_weighting(rate)?;
+        Ok(Self { shelf, high_pass, shelf_state: [ZERO_STATE; 2], high_pass_state: [ZERO_STATE; 2],
+                  channels, hop_size: (rate / 10) as usize, in_hop: 0, hops: 0,
+                  hop_square_sum: 0.0, recent_hops: [0.0; 4], energies: Vec::new(),
+                  above_absolute_total: 0.0 })
+    }
+
+    fn push(&mut self, row: &[i64; 2]) {
+        for channel in 0..self.channels {
+            let filtered = filter(normalized_q20(row[channel]), &self.shelf, &mut self.shelf_state[channel]);
+            let weighted = filter(filtered, &self.high_pass, &mut self.high_pass_state[channel]);
+            self.hop_square_sum = fadd(self.hop_square_sum, fmul(weighted, weighted));
+        }
+        self.in_hop += 1;
+        if self.in_hop != self.hop_size { return; }
+        self.recent_hops[self.hops % 4] = self.hop_square_sum;
+        self.in_hop = 0;
+        self.hop_square_sum = 0.0;
+        self.hops += 1;
+        if self.hops < 4 { return; }
+        let window_frames = ((self.hop_size * 4) as u32) as f64;
+        let blocks = &self.recent_hops;
+        let sum = fadd(fadd(blocks[0], blocks[1]), fadd(blocks[2], blocks[3]));
+        let energy = fdiv(sum, window_frames);
+        if energy > ABSOLUTE_GATE_ENERGY {
+            self.energies.push(energy);
+            self.above_absolute_total = fadd(self.above_absolute_total, energy);
+        }
+    }
+
+    fn finish(self) -> Loudness {
+        let mut report = Loudness { integrated_lufs: None, complete_blocks: self.hops.saturating_sub(3),
+                                    absolute_blocks: self.energies.len(), gated_blocks: 0 };
+        if self.energies.is_empty() { return report; }
+        let count = (self.energies.len() as u32) as f64;
+        let cutoff = fmul(fdiv(self.above_absolute_total, count), RELATIVE_GATE_ENERGY_RATIO);
+        let mut gated_total = 0.0;
+        for energy in &self.energies {
+            if *energy > cutoff {
+                gated_total = fadd(gated_total, *energy);
+                report.gated_blocks += 1;
+            }
+        }
+        if report.gated_blocks != 0 {
+            let mean = fdiv(gated_total, (report.gated_blocks as u32) as f64);
+            report.integrated_lufs = Some(fadd(FILTER_REFERENCE_LUFS, energy_db(mean)));
+        }
+        report
+    }
+}
+
 pub(crate) fn integrated_loudness(source: &impl SampleSource) -> Result<Loudness, &'static str> {
     let frames = audio::pcm_frames(source)?;
-    let (shelf, high_pass) = k_weighting(source.rate())?;
-    let channel_count = source.channels() as usize;
-    let hop_size = (source.rate() / 10) as usize;
-    let raw_pcm16 = source.pcm16();
-    let hops = frames / hop_size;
-    let mut report = Loudness {
-        integrated_lufs: None,
-        complete_blocks: 0,
-        absolute_blocks: 0,
-        gated_blocks: 0,
-    };
-    if hops < 4 { return Ok(report); }
+    let channels = source.channels() as usize;
+    let mut state = LoudnessState::new(source.rate(), channels)?;
+    let complete = frames / state.hop_size * state.hop_size;
+    for frame in 0..complete {
+        let mut row = [0; 2];
+        for c in 0..channels { row[c] = source.sample_q20(frame * channels + c); }
+        state.push(&row);
+    }
+    Ok(state.finish())
+}
 
-    let window_frames = ((hop_size * 4) as u32) as f64;
-    let mut shelf_state = [ZERO_STATE; 2];
-    let mut high_pass_state = [ZERO_STATE; 2];
-    let mut recent_hops = [0.0; 4];
-    let mut energies: Vec<f64> = Vec::new();
-    let mut above_absolute_total = 0.0;
-    for hop in 0..hops {
-        let mut hop_square_sum = 0.0;
-        for frame in hop * hop_size..(hop + 1) * hop_size {
-            let base = frame * channel_count;
-            for channel in 0..channel_count {
-                let index = base + channel;
-                let normalized = match raw_pcm16 {
-                    Some(samples) => fmul((samples[index] as i32) as f64, PCM_FULL_SCALE_RECIPROCAL),
-                    None => normalized_q20(source.sample_q20(index)),
-                };
-                let prefiltered = filter(normalized, &shelf, &mut shelf_state[channel]);
-                let weighted = filter(prefiltered, &high_pass, &mut high_pass_state[channel]);
-                hop_square_sum = fadd(hop_square_sum, fmul(weighted, weighted));
-            }
-        }
-        recent_hops[hop % 4] = hop_square_sum;
-        if hop >= 3 {
-            let block_square_sum = fadd(fadd(recent_hops[0], recent_hops[1]), fadd(recent_hops[2], recent_hops[3]));
-            let mean_energy = fdiv(block_square_sum, window_frames);
-            if mean_energy > ABSOLUTE_GATE_ENERGY {
-                energies.push(mean_energy);
-                above_absolute_total = fadd(above_absolute_total, mean_energy);
-            }
-        }
-    }
-    report.complete_blocks = hops - 3;
-    report.absolute_blocks = energies.len();
-    if energies.is_empty() { return Ok(report); }
+pub(crate) struct ProgrammeReport {
+    pub peak: Result<TruePeak, &'static str>,
+    pub loudness: Result<Loudness, &'static str>,
+}
 
-    let gated_cutoff = fmul(fdiv(above_absolute_total, (energies.len() as u32) as f64), RELATIVE_GATE_ENERGY_RATIO);
-    let mut gated_total = 0.0;
-    for energy in &energies {
-        if *energy > gated_cutoff {
-            gated_total = fadd(gated_total, *energy);
-            report.gated_blocks += 1;
+#[derive(Drop)]
+pub(crate) struct Programme {
+    channels: usize,
+    peak: Option<PeakState>,
+    loudness: Option<LoudnessState>,
+    maximum: u64,
+    defer_peak: bool,
+}
+
+impl Programme {
+    pub(crate) fn new(rate: u32, channels: usize, pcm16: bool) -> Self {
+        let peak = if !peak_rate(rate) { None }
+            else { Some(PeakState::new(channels, if pcm16 { 20 } else { 0 })) };
+        Self { channels, peak, loudness: LoudnessState::new(rate, channels).ok(),
+               maximum: 0, defer_peak: false }
+    }
+
+    pub(crate) fn push(&mut self, row: &[i64; 2]) {
+        if let Some(loudness) = &mut self.loudness { loudness.push(row); }
+        if let Some(peak) = &mut self.peak {
+            // Native PCM16/24 never need this replay. Exceptional float
+            // artifacts do, because one global shift is part of the FIR.
+            for c in 0..self.channels { self.maximum = self.maximum.max(row[c].unsigned_abs()); }
+            if self.maximum >> peak.shift > 1 << 45 { self.defer_peak = true; }
+            if !self.defer_peak { peak.push(row); }
         }
     }
-    if report.gated_blocks > 0 {
-        let gated_mean = fdiv(gated_total, (report.gated_blocks as u32) as f64);
-        report.integrated_lufs = Some(fadd(FILTER_REFERENCE_LUFS, energy_db(gated_mean)));
+
+    pub(crate) fn needs_peak_replay(&self) -> bool { self.defer_peak }
+
+    pub(crate) fn begin_peak_replay(&mut self) {
+        self.peak = Some(PeakState::new(self.channels, peak_shift(self.maximum)));
+        self.defer_peak = false;
     }
-    Ok(report)
+
+    pub(crate) fn push_peak_replay(&mut self, row: &[i64; 2]) -> Result<(), &'static str> {
+        let peak = self.peak.as_mut().ok_or("missing true peak replay state")?;
+        // A modified input must not overrun the fixed-point FIR headroom,
+        // even if the host's rendition happened to reuse archive metadata.
+        for c in 0..self.channels {
+            if row[c].unsigned_abs() > self.maximum { return Err("source changed during true peak replay"); }
+        }
+        peak.push(row);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> ProgrammeReport {
+        let peak = if self.defer_peak { Err("true peak replay not complete") } else {
+            self.peak.map(|value| value.finish()).ok_or("true peak requires 48000 or 96000 Hz")
+        };
+        let loudness = self.loudness.map(|value| value.finish())
+            .ok_or("integrated loudness requires 44100, 48000, or 96000 Hz");
+        ProgrammeReport { peak, loudness }
+    }
 }
 
 fn test_matches(measurement: Option<f64>, expected: f64, tolerance: f64) -> bool {

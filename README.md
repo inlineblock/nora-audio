@@ -1,14 +1,25 @@
 # Nora
 
-An agent-first, headless audio modeling and engineering studio authored in Rattle. The supported preview executable is an optimized Rust projection of that source.
-Inspired by Bob's source-to-artifact workflow, not a GUI-based DAW.
+An agent-first, headless audio studio for building, editing and rendering
+repeatable sound and music projects. Nora is authored in Rattle; the supported
+preview is an optimized Rust projection. Direct Rattle compiler performance
+is not verified.
 
-**Development preview.** The tested Linux x86-64 executable is compiled to machine code with rustc from a bounded source projection. Direct Rattle compilation and performance are not verified. [Install or build the supported preview](docs/install.md).
+## Start here
 
-[Open Nora Studio](https://nora-studio.inlineblock.chatgpt.site/) · [Listen to After the Ferry](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry) · [Download v0.1.0](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0)
-
-Studio is a separate read-only browser preview. Its newer indexed project
-examples are not a promise of `.norie` support in the v0.1.0 command-line release.
+- **Build current source:** [Linux x86-64 or Apple Silicon source build](docs/install.md).
+  [Create and reopen Clock Study](docs/clock-study-quickstart.md), an original
+  example with a playable master.
+- **Author with MCP:** [Start a session from scratch](docs/agent-quickstart.md).
+  Preflight and render a saved recipe by name, materialize a rendered WAV by
+  handle, and build a portable project with an inline manifest.
+- **Open a project:** [Self-host the MIT read-only viewer](studio/README.md), or
+  [try the hosted demo](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry).
+  The standalone viewer opens local files without uploading them. It plays an
+  embedded master when present, not a browser recreation of the native mix.
+- **Try the older downloadable binary:** [v0.1.0 for Linux x86-64](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0).
+  That snapshot predates the indexed project format, library MCP/CLI and
+  newer source features below.
 
 ## What current source can do
 
@@ -16,22 +27,24 @@ examples are not a promise of `.norie` support in the v0.1.0 command-line releas
   instruments with held sustains and pitch bends. [Run the generated pack lesson](docs/library.md).
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
-- Render a full mix through bounded streamed MCP eval, including 16- and 24-bit
-  FLAC within documented limits. Batch, sweep and CLI retain their own documented
-  budgets. [Run and cancel a render](docs/stream-eval.md).
+- Render a full mix through bounded streamed MCP eval. Nora reads PCM16,
+  PCM24 and float32 WAV plus native mono/stereo 16-/24-bit FLAC. Full renders,
+  stems and audition outputs are WAV; Nora does not export FLAC, MP3 or AAC.
+  [Input formats](docs/ingest.md) · [Run and cancel a render](docs/stream-eval.md).
 - Export [selected stem WAVs](docs/stem-export.md) from one unchanged song graph,
   including post-effect buses and live sidechains.
 - Build guitar and room effects from the same rack used for render, audition and
   parameter sweeps. [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md).
 
-For a Linux source build, see the [portable build instructions](docs/install.md).
-From Apple Silicon with an existing Rust toolchain and the Apple command-line
-linker, `sh tools/portable/build_macos.sh ./nora` builds the same source projection.
-Neither build script downloads or installs software. The older v0.1.0 release
-above remains the historical Linux preview; it does not include newer source
-features shown here. The benchmark chart below measures that older release.
+The source build scripts do not download or install toolchains. Apple Silicon
+instructions produce a local executable, not a notarized Mac download.
 
 ## Performance and agent cost
+
+[Compare Linux agent workflows](docs/linux-workflow-benchmark.md) for measured
+JSONL traffic, latency and peak resident memory on pinned source cuts. Those
+results are workload-specific; they do not imply every current operation is
+faster than v0.1.0 or measure hosted service performance.
 
 The released x86-64 Linux binary rendered 128 distinct takes with the same PCM
 per take across 1, 4, 16 and 64 parallel clients. With one client, typed sweeps
@@ -104,7 +117,7 @@ These were offline production tasks using actual recordings, not final runtime p
 
 ## Run a synthetic demo
 
-Unpack the verified Linux x86-64 standalone executable as `./nora` next to this checkout. Then run:
+Build current source or unpack the historical Linux x86-64 binary beside its matching v0.1.0 checkout. Then run this plain-recipe smoke test:
 
     ./nora selftest
     ./nora spec
@@ -134,8 +147,7 @@ Outputs must be new files, so iteration cannot accidentally erase source recordi
 - Recorded Foley, crowd, ambience and voices; procedural techniques augment reality,
   not replace it with synthetic noises.
 - High-resolution mono and stereo mastering (PCM16/PCM24/Float32), signed layer
-  gain, and measured reverb/delay/spatial processing through recipe buses;
-  next is compressed interchange.
+  gain, and measured reverb, delay and spatial processing through recipe buses.
 - Benchmark same inputs, processing quality and exported format against a real
   audio pipeline, separately measuring cold start and steady-state work.
 

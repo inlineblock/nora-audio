@@ -25,7 +25,7 @@ const MAX_ASSET_SCAN: usize = 16_384;
 const MAX_OUTPUT_SCAN: usize = 16_384;
 const MAX_PREVIEW_PCM: usize = 192_000;
 const MAX_ARTIFACT_SECONDS: usize = 4;
-const MAX_METER_FRAMES: usize = 480_000;
+const ANALYSIS_BLOCK_FRAMES: usize = 8192;
 const HANDLE_PREFIX: &str = "nora-output:";
 const RENDER_PREFIX: &str = "nora-render-";
 const PROTOCOL: &str = "2025-11-25";
@@ -1428,15 +1428,13 @@ fn integer_option(args: &Json, name: &str, default: usize, maximum: usize) -> Re
     Ok(number)
 }
 
-fn meter_report(clip: &impl SampleSource, frames: usize) -> String {
-    if frames > MAX_METER_FRAMES {
-        return "{\"error\":\"meter window exceeds 480000 frames; select a shorter range\"}".to_string();
-    }
-    let peak = match analysis::true_peak(clip) {
+fn meter_report(measured: Option<analysis::ProgrammeReport>) -> String {
+    let Some(measured) = measured else { return "null".to_string(); };
+    let peak = match measured.peak {
         Ok(peak) => format!("{{\"dbtp\":{}}}", finite_number(peak.max_dbtp)),
         Err(reason) => format!("{{\"dbtp\":null,\"unavailable\":{}}}", quoted(reason)),
     };
-    let loudness = match analysis::integrated_loudness(clip) {
+    let loudness = match measured.loudness {
         Ok(loudness) => format!("{{\"lufs\":{},\"complete_blocks\":{},\"gated_blocks\":{}}}",
             finite_number(loudness.integrated_lufs), loudness.complete_blocks, loudness.gated_blocks),
         Err(reason) => format!("{{\"lufs\":null,\"unavailable\":{}}}", quoted(reason)),
@@ -1453,9 +1451,8 @@ fn rail_list(locations: &[analysis::RailLocation], start: usize) -> String {
     rails
 }
 
-fn analyze_wide(clip: &master::SourceAudio, start: usize, bins: usize, rail_limit: usize, meters: bool) -> Result<String, &'static str> {
-    let sample_format = clip.format_name();
-    let measured = analysis::summarize_q20(clip, bins, rail_limit, sample_format == "pcm24")?;
+fn report_wide(measured: analysis::WideSummary, rate: u32, sample_format: &str,
+               start: usize, meters: String) -> Result<String, &'static str> {
     let mut channels = String::new();
     for (i, channel) in measured.channels.iter().enumerate() {
         if i > 0 { channels.push(','); }
@@ -1470,14 +1467,84 @@ fn analyze_wide(clip: &master::SourceAudio, start: usize, bins: usize, rail_limi
             start + bin.end_frame, quoted(&bin.min_q20_pcm.to_string()), quoted(&bin.max_q20_pcm.to_string())));
     }
     let rails = rail_list(&measured.rail_locations, start);
-    let meters = if meters { meter_report(clip, measured.frames) } else { "null".to_string() };
     Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"See structuredContent for waveform and measurements.\"}}],\"structuredContent\":{{\"rate\":{},\"sample_format\":{},\"start_frame\":{},\"frames\":{},\"channels\":[{}],\"waveform\":[{}],\"waveform_units\":\"q20_pcm16\",\"rail_locations\":[{}],\"omitted_rail_locations\":{},\"meters\":{}}},\"isError\":false}}",
-        clip.rate(), quoted(sample_format), start, measured.frames, channels, waveform,
+        rate, quoted(sample_format), start, measured.frames, channels, waveform,
         rails, measured.omitted_rail_locations, meters))
 }
 
+fn report_pcm16(report: analysis::Summary, start: usize, meters: String) -> Result<String, &'static str> {
+    let mut channels = String::new();
+    for (i, channel) in report.channels.iter().enumerate() {
+        if i > 0 { channels.push(','); }
+        let energy = channel.sum_squares_pcm.to_string();
+        channels.push_str(&format!("{{\"peak_pcm\":{},\"sum_pcm\":{},\"sum_squares_pcm\":{},\"rms\":{},\"dc\":{},\"crest_db\":{},\"rail_samples\":{}}}",
+            channel.peak_pcm, channel.sum_pcm, quoted(&energy), finite_number(Some(channel.rms)),
+            finite_number(Some(channel.dc)), finite_number(channel.crest_db), channel.rail_samples));
+    }
+    let mut waveform = String::new();
+    for (i, bin) in report.waveform.iter().enumerate() {
+        if i > 0 { waveform.push(','); }
+        waveform.push_str(&format!("[{},{},{},{},{}]", bin.channel, start + bin.first_frame,
+            start + bin.end_frame, bin.min_pcm, bin.max_pcm));
+    }
+    let rails = rail_list(&report.rail_locations, start);
+    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"See structuredContent for waveform and measurements.\"}}],\"structuredContent\":{{\"rate\":{},\"sample_format\":\"pcm16\",\"start_frame\":{},\"frames\":{},\"channels\":[{}],\"waveform\":[{}],\"rail_locations\":[{}],\"omitted_rail_locations\":{},\"meters\":{}}},\"isError\":false}}",
+        report.sample_rate, start, report.frames, channels, waveform, rails, report.omitted_rail_locations, meters))
+}
+
 #[unconfined]
-fn analyze(dir: RefPath<'_>, name: &str, args: &Json, artifact: bool) -> Result<String, &'static str> {
+fn scan_analyze(rate: u32, channels: u16, format: &'static str, start: usize, count: usize,
+                bins: usize, rails: usize, meters: bool, ticket: &Ticket,
+                mut read: impl FnMut(usize, usize) -> Result<master::SourceAudio, &'static str>) -> Result<String, &'static str> {
+    let channels = channels as usize;
+    let mut scan = analysis::Scan::new(rate, count, channels, bins, rails, format == "pcm16", format == "pcm24")?;
+    let mut programme = if meters { Some(analysis::Programme::new(rate, channels, format == "pcm16")) } else { None };
+    let mut at = 0;
+    while at < count {
+        ticket.check()?;
+        let span = (count - at).min(ANALYSIS_BLOCK_FRAMES);
+        let pcm = read(start + at, span)?;
+        if pcm.sample_count() != span * channels || pcm.channels() as usize != channels ||
+           pcm.rate() != rate || pcm.format_name() != format { return Err("analysis source format changed"); }
+        for i in 0..span {
+            let mut row = [0; 2];
+            for c in 0..channels { row[c] = pcm.sample_q20(i * channels + c); }
+            scan.push(&row);
+            if let Some(p) = &mut programme { p.push(&row); }
+        }
+        at += span;
+    }
+    if let Some(p) = &mut programme {
+        if p.needs_peak_replay() {
+            // Exceptionally hot Float32 artifacts need the former exact
+            // global shift. Revisit only true peak, not summary or K weighting.
+            p.begin_peak_replay();
+            let mut at = 0;
+            while at < count {
+                ticket.check()?;
+                let span = (count - at).min(ANALYSIS_BLOCK_FRAMES);
+                let pcm = read(start + at, span)?;
+                if pcm.sample_count() != span * channels || pcm.channels() as usize != channels ||
+                   pcm.rate() != rate || pcm.format_name() != format { return Err("analysis source format changed"); }
+                for i in 0..span {
+                    let mut row = [0; 2];
+                    for c in 0..channels { row[c] = pcm.sample_q20(i * channels + c); }
+                    p.push_peak_replay(&row)?;
+                }
+                at += span;
+            }
+        }
+    }
+    ticket.check()?;
+    let response = meter_report(programme.map(|p| p.finish()));
+    match scan.finish()? {
+        analysis::Scanned::Pcm16(summary) => report_pcm16(summary, start, response),
+        analysis::Scanned::Wide(summary) => report_wide(summary, rate, format, start, response),
+    }
+}
+
+#[unconfined]
+fn analyze(dir: RefPath<'_>, name: &str, args: &Json, ticket: &Ticket) -> Result<String, &'static str> {
     let bins = integer_option(args, "bins", 32, 64)?;
     let rail_limit = integer_option(args, "rail_limit", 8, 32)?;
     let meters = match args.get("meters") {
@@ -1494,42 +1561,56 @@ fn analyze(dir: RefPath<'_>, name: &str, args: &Json, artifact: bool) -> Result<
         }
         _ => return Err("provide both start_frame and frame_count, or neither"),
     };
-    let mut budget = if artifact { MAX_FRAMES * 8 + 64 * 1024 } else { MAX_INPUT };
-    let mut flac_work = flac::MAX_DECODE_WORK;
-    let (source, _) = read_source(dir, name, range, &mut budget, MAX_RESIDENT_DECODED, &mut flac_work, true, None)?;
-    let start = range.map_or(0, |(start, _)| start);
-    let clip = match &source {
-        master::SourceAudio::Pcm16(clip) => clip,
-        _ => return analyze_wide(&source, start, bins, rail_limit, meters),
-    };
-    let report = analysis::summarize(clip, bins, rail_limit)?;
-    let mut channels = String::new();
-    for (i, channel) in report.channels.iter().enumerate() {
-        if i > 0 { channels.push(','); }
-        let energy = channel.sum_squares_pcm.to_string();
-        channels.push_str(&format!("{{\"peak_pcm\":{},\"sum_pcm\":{},\"sum_squares_pcm\":{},\"rms\":{},\"dc\":{},\"crest_db\":{},\"rail_samples\":{}}}",
-            channel.peak_pcm, channel.sum_pcm, quoted(&energy), finite_number(Some(channel.rms)),
-            finite_number(Some(channel.dc)), finite_number(channel.crest_db), channel.rail_samples));
+
+    ticket.check()?;
+    let (mut file, length) = open_source(dir, name)?;
+    let version = crate::stream::version(&file)?;
+    if flac_name(name) {
+        let layout = read_flac_layout(&mut file, length)?;
+        let (start, count) = source_window(range, layout.frames, layout.rate, layout.channels, None)?;
+        if start > layout.frames || count > layout.frames - start { return Err("window outside FLAC frame range"); }
+        let mut budget = crate::stream::READ_BYTES;
+        let mut work = flac::STREAM_WORK;
+        let read_at = |budget: &mut usize, file: &mut std::fs::File, offset: usize, bytes: &mut [u8]| {
+            if bytes.len() > *budget { return Err("analysis exceeds compressed audio read budget"); }
+            *budget -= bytes.len();
+            read_flac_at(file, offset, bytes)
+        };
+        let check = || ticket.check();
+        let index = flac::Index::build(&layout, length, &mut work, &check,
+            |offset, bytes| read_at(&mut budget, &mut file, offset, bytes))?;
+        let mut cache = flac::Cache::new();
+        let format = master::format_name(&layout.format());
+        let result = scan_analyze(layout.rate, layout.channels, format, start, count, bins, rail_limit, meters, ticket, |first, span| {
+            if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
+            index.window(&layout, length, 0, first, span, &mut cache, &mut work, &check,
+                |offset, bytes| read_at(&mut budget, &mut file, offset, bytes))
+        })?;
+        if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
+        return Ok(result);
     }
-    let mut waveform = String::new();
-    for (i, bin) in report.waveform.iter().enumerate() {
-        if i > 0 { waveform.push(','); }
-        waveform.push_str(&format!("[{},{},{},{},{}]", bin.channel, start + bin.first_frame,
-            start + bin.end_frame, bin.min_pcm, bin.max_pcm));
-    }
-    let rails = rail_list(&report.rail_locations, start);
-    let meters = if meters { meter_report(clip, report.frames) } else { "null".to_string() };
-    Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"See structuredContent for waveform and measurements.\"}}],\"structuredContent\":{{\"rate\":{},\"sample_format\":\"pcm16\",\"start_frame\":{},\"frames\":{},\"channels\":[{}],\"waveform\":[{}],\"rail_locations\":[{}],\"omitted_rail_locations\":{},\"meters\":{}}},\"isError\":false}}",
-        report.sample_rate, start, report.frames, channels, waveform, rails, report.omitted_rail_locations, meters))
+    // Account for physical input bytes and a possible exact replay of the
+    // selected Float32 programme. The open check owns the container limit.
+    let mut io = length.checked_mul(2).and_then(|n| n.checked_add(MAX_REQUEST)).ok_or("analysis input byte size overflow")?;
+    let layout = read_layout(&mut file, length, &mut io)?;
+    let (start, count) = source_window(range, layout.frames(), layout.rate, layout.channels, None)?;
+    if start > layout.frames() || count > layout.frames() - start { return Err("window outside WAV frame range"); }
+    let format = master::format_name(&layout.format);
+    let result = scan_analyze(layout.rate, layout.channels, format, start, count, bins, rail_limit, meters, ticket, |first, span| {
+        if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
+        read_clip(&mut file, &layout, first, span, &mut io, ANALYSIS_BLOCK_FRAMES * 16, true)
+    })?;
+    if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
+    Ok(result)
 }
 
 #[unconfined]
-fn analyze_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
+fn analyze_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json, ticket: &Ticket) -> Result<String, &'static str> {
     match (args.get("asset"), args.get("artifact")) {
-        (Some(a), None) => analyze(assets, a.string().ok_or("expected an asset name")?, args, false),
+        (Some(a), None) => analyze(assets, a.string().ok_or("expected an asset name")?, args, ticket),
         (None, Some(a)) => {
             let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
-            analyze(outputs, &name, args, true)
+            analyze(outputs, &name, args, ticket)
         }
         _ => Err("provide exactly one of asset or artifact"),
     }
@@ -1671,7 +1752,7 @@ fn classify(req: &Json) -> Class {
         Some("nora_preflight" | "nora_spec" | "nora_assets") => Class::Metadata,
         Some("nora_inspect") if params.get("arguments").and_then(|a| a.get("artifact")).is_none() => Class::Metadata,
         Some("nora_eval") if params.get("arguments").and_then(|a| a.get("output")).is_some() => Class::Named,
-        Some("nora_eval" | "nora_batch" | "nora_sweep") => Class::Render,
+        Some("nora_eval" | "nora_batch" | "nora_sweep" | "nora_analyze") => Class::Render,
         _ => Class::Barrier,
     }
 }
@@ -1777,7 +1858,7 @@ fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_
         },
         Some("nora_sweep") if args.only(&["recipe", "vary", "variants", "format", "channels"]) => sweep(assets, outputs, args, ticket),
         Some("nora_analyze") if args.only(&["asset", "artifact", "start_frame", "frame_count", "bins", "rail_limit", "meters"]) => {
-            analyze_selection(assets, outputs, args)
+            analyze_selection(assets, outputs, args, ticket)
         },
         _ => return error(&id, -32602, "Unknown tool or invalid arguments"),
     };
