@@ -26,8 +26,9 @@ is not verified.
 ## What current source can do
 
 - Compose with reusable note patterns, tempo maps, procedural voices and sample
-  instruments with held sustains and pitch bends. [Shape a single note](docs/note-amplitude.md)
-  without changing other notes on the same bus. [Run the generated pack lesson](docs/library.md).
+  instruments with held sustains and pitch bends. [Build a held additive voice](docs/held-harmonic.md)
+  or [shape a single note](docs/note-amplitude.md) without changing the other notes on its bus.
+  [Check the root of a recorded sample](docs/sample-root.md) before mapping its notes.
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
 - [Bring selected resources and their dependencies into an existing project](docs/indexed-archives.md#reuse-selected-resources-in-an-open-project).

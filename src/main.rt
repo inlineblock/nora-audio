@@ -3,6 +3,8 @@
 
 mod audio;
 mod analysis;
+mod sample_root;
+mod sample_root_view;
 mod acoustics;
 mod moddelay;
 mod effects;
@@ -17,6 +19,7 @@ mod master;
 mod recipe;
 mod instrument;
 mod voice;
+mod held_profile;
 mod preset;
 mod preflight;
 mod timeline;

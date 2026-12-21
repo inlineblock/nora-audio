@@ -11,7 +11,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ARG = {"test_agent_quickstart": "--nora", "test_fidelity": "--nora",
-       "test_masters": "--nora", "test_native_voices": "", "test_synth_bend": ""}
+       "test_masters": "--nora", "test_native_voices": "", "test_synth_bend": "",
+       "test_sample_root": "--nora"}
 CODEC = {"test_flac", "test_mcp_flac"}
 
 def main():
@@ -47,7 +48,7 @@ def main():
             cmd.append(str(binary))
         if name == "test_agent_quickstart":
             cmd.append("--require-named-recipe")
-        if name == "test_masters" and ffmpeg:
+        if name in ("test_masters", "test_sample_root") and ffmpeg:
             cmd += ["--ffmpeg", ffmpeg]
         start = time.monotonic()
         run = subprocess.run(cmd, cwd=ROOT, env={**env, **extra}, timeout=180,

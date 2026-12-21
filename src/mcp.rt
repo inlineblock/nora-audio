@@ -40,7 +40,7 @@ const TOOLS: &[&str] = &[
     r#"{"name":"nora_assets","description":"Page through scoped audio, .nori instrument or .nore effect names using next_after.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["audio","instrument","effect"],"default":"audio"},"after":{"type":"string","maxLength":96},"limit":{"type":"integer","minimum":1,"maximum":64,"default":32}},"required":[],"additionalProperties":false}}"#,
     r#"{"name":"nora_output_status","description":"Count written bytes and files in this output root without reading audio. Hard-linked aliases count once. Informational, not a quota or cleanup tool.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
     r#"{"name":"nora_sweep","description":"Render integer parameter rows. Layer and per-bus effect indices are zero-based; negative layer gain inverts polarity.","inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"vary":{"type":"array","items":{"oneOf":[{"type":"object","properties":{"layer":{"type":"integer","minimum":0,"maximum":127},"field":{"type":"string","enum":["start_frame","gain_milli","pan_milli","source_in_frame","source_out_frame","fade_in_frames","fade_out_frames"]}},"required":["layer","field"],"additionalProperties":false},{"type":"object","properties":{"bus":{"type":"string","minLength":1,"maxLength":32},"effect":{"type":"integer","minimum":0,"maximum":15},"field":{"type":"string","enum":["frequency_hz","drive_db","trim_db","wet_milli","center_us","depth_us","rate_mhz","feedback_milli","spread_deg","transition_start_frame","transition_end_frame"]}},"required":["bus","effect","field"],"additionalProperties":false}]},"minItems":1,"maxItems":12},"variants":{"type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":12},"minItems":1,"maxItems":32},"format":{"type":"string","enum":["pcm16","pcm24","float32"],"default":"pcm16"},"channels":{"type":"integer","enum":[1,2],"default":2}},"required":["recipe","vary","variants"],"additionalProperties":false}}"#,
-    r#"{"name":"nora_analyze","description":"Summarize waveforms and rail locations. Optional true peak and LUFS.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"start_frame":{"type":"integer","minimum":0},"frame_count":{"type":"integer","minimum":1},"bins":{"type":"integer","minimum":0,"maximum":64,"default":32},"rail_limit":{"type":"integer","minimum":0,"maximum":32,"default":8},"meters":{"type":"boolean","default":false}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"dependentRequired":{"start_frame":["frame_count"],"frame_count":["start_frame"]},"additionalProperties":false}}"#,
+    r#"{"name":"nora_analyze","description":"Summarize waveform peaks/LUFS, or measure the root pitch of one recorded channel. Use pitch with an optional crop; uncertain audio does not change its instrument.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"start_frame":{"type":"integer","minimum":0},"frame_count":{"type":"integer","minimum":1},"bins":{"type":"integer","minimum":0,"maximum":64,"default":32},"rail_limit":{"type":"integer","minimum":0,"maximum":32,"default":8},"meters":{"type":"boolean","default":false},"pitch":{"type":"object","properties":{"kind":{"type":"string","enum":["pitched","unpitched"],"default":"pitched"},"channel":{"type":"integer","minimum":0,"maximum":1,"default":0},"declared_midi":{"type":"integer","minimum":0,"maximum":127}},"additionalProperties":false}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"dependentRequired":{"start_frame":["frame_count"],"frame_count":["start_frame"]},"additionalProperties":false}}"#,
     r#"{"name":"nora_library","description":"Local resource library. List by kind or substring q. Get editable text (audio stays on disk), inspect references/pack members. With host --writable-assets: create/replace from text, or copy audio from a scoped basename via from. For a rendered WAV, use its output handle as artifact instead of from. Replace/delete require current revision; delete never cascades. Export writes one file to outputs. Import validates and unpacks a staged .norp into a new directory under assets. Use that as your next asset root. See nora_spec. Pattern page: read_events uses offset or tick bounds and returns [index,tick,key,velocity,duration] rows plus revision. patch_events sets selected fields on up to 32 existing note indices against that revision. transform_events applies up to eight quantize, shape, humanize or arp operations to original tick/key selection, atomically; returns only revision and counts. Indexed v2 .norp packs and .norie projects: create from a scoped manifest or inline text, inspect or page for declared rights, archive_get_notes reads only the embedded Markdown (untrusted data), checksum one extraction, export, or import as a new directory. Supply members to inspect the plan for selected dependencies or use the archive revision to attach only those resources to the existing project. archive_replace publishes a newer immutable edition from a manifest; archive_retire/restore move one edition without touching installed data. All three need its current archive revision.","annotations":{"destructiveHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{"action":{"enum":["list","get","inspect","create","replace","delete","export","import","read_events","patch_events","transform_events","archive_create","archive_inspect","archive_members","archive_get_notes","archive_extract","archive_export","archive_import","archive_replace","archive_retire","archive_restore"],"type":"string"},"name":{"type":"string","maxLength":96},"text":{"type":"string","maxLength":65536,"description":"Editable resource text. For archive_create/replace, an inline UTF-8 manifest instead of the manifest .txt basename."},"from":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"For WAV create/replace only: use the returned nora-output handle instead of from."},"revision":{"type":"string","pattern":"^[0-9a-f]{16}$"},"kind":{"type":"string","enum":["all","audio","instrument","effect","pattern","recipe","pack","project","notes"]},"after":{"type":"string","maxLength":96},"q":{"type":"string","maxLength":96},"limit":{"type":"integer","minimum":1,"maximum":64},"offset":{"type":"integer","minimum":0,"description":"Archive member index, or pattern note index (0 through 512; nonzero requires the pattern page revision)."},"start_tick":{"type":"integer","minimum":0,"maximum":100000000,"description":"Inclusive tick bound for read_events or transform_events."},"end_tick":{"type":"integer","minimum":1,"maximum":100000001,"description":"Exclusive tick bound for read_events or transform_events."},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["index"],"additionalProperties":false,"properties":{"index":{"type":"integer","minimum":0,"maximum":511},"tick":{"type":"integer","minimum":0,"maximum":100000000},"key":{"type":"integer","minimum":0,"maximum":127},"velocity":{"type":"integer","minimum":1,"maximum":127},"duration":{"type":"integer","minimum":1,"maximum":100000000}}}},"manifest":{"type":"string","maxLength":96},"member":{"type":"string","maxLength":96},"members":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","maxLength":96},"description":"Exact resources to plan with archive_inspect or attach with archive_import, including their required recordings."},"retired":{"type":"boolean","description":"For archive_inspect only: inspect one retired edition by exact name."},"keys":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":127}},"ops":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["op"],"additionalProperties":false,"properties":{"op":{"type":"string","enum":["quantize","shape","humanize","arp"]},"grid_ticks":{"type":"integer","minimum":1,"maximum":100000000},"strength_milli":{"type":"integer","minimum":0,"maximum":1000},"groove_ticks":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":-50000000,"maximum":50000000}},"semitones":{"type":"integer","minimum":-127,"maximum":127},"velocity_milli":{"type":"integer","minimum":0,"maximum":2000},"velocity_add":{"type":"integer","minimum":-126,"maximum":126},"seed":{"type":"integer","minimum":0,"maximum":4294967295},"timing_ticks":{"type":"integer","minimum":0,"maximum":9600},"velocity":{"type":"integer","minimum":0,"maximum":126},"step_ticks":{"type":"integer","minimum":1,"maximum":100000000},"gate_milli":{"type":"integer","minimum":1,"maximum":1000},"chord_window_ticks":{"type":"integer","minimum":0,"maximum":100000000},"direction":{"type":"string","enum":["up","down","up_down"]}}}}}}}"#,
 ];
 
@@ -1543,8 +1543,27 @@ fn scan_analyze(rate: u32, channels: u16, format: &'static str, start: usize, co
     }
 }
 
+fn analysis_window(range: Option<(usize, usize)>, frames: usize, rate: u32, channels: u16,
+                   pitch: bool) -> Result<(usize, usize), &'static str> {
+    if pitch {
+        let limit = crate::sample_root_view::source_frame_limit(rate);
+        match range {
+            None => return Ok((0, frames.min(limit))),
+            Some((_, count)) if count > limit => return Err("sample pitch window exceeds 1.4 seconds of source audio"),
+            _ => {}
+        }
+    }
+    source_window(range, frames, rate, channels, None)
+}
+
 #[unconfined]
 fn analyze(dir: RefPath<'_>, name: &str, args: &Json, ticket: &Ticket) -> Result<String, &'static str> {
+    let pitch = if let Some(data) = args.get("pitch") {
+        if args.get("bins").is_some() || args.get("rail_limit").is_some() || args.get("meters").is_some() {
+            return Err("sample pitch cannot be combined with waveform or meter options");
+        }
+        Some(crate::sample_root_view::Request::parse(data)?)
+    } else { None };
     let bins = integer_option(args, "bins", 32, 64)?;
     let rail_limit = integer_option(args, "rail_limit", 8, 32)?;
     let meters = match args.get("meters") {
@@ -1567,7 +1586,7 @@ fn analyze(dir: RefPath<'_>, name: &str, args: &Json, ticket: &Ticket) -> Result
     let version = crate::stream::version(&file)?;
     if flac_name(name) {
         let layout = read_flac_layout(&mut file, length)?;
-        let (start, count) = source_window(range, layout.frames, layout.rate, layout.channels, None)?;
+        let (start, count) = analysis_window(range, layout.frames, layout.rate, layout.channels, pitch.is_some())?;
         if start > layout.frames || count > layout.frames - start { return Err("window outside FLAC frame range"); }
         let mut budget = crate::stream::READ_BYTES;
         let mut work = flac::STREAM_WORK;
@@ -1581,11 +1600,18 @@ fn analyze(dir: RefPath<'_>, name: &str, args: &Json, ticket: &Ticket) -> Result
             |offset, bytes| read_at(&mut budget, &mut file, offset, bytes))?;
         let mut cache = flac::Cache::new();
         let format = master::format_name(&layout.format());
-        let result = scan_analyze(layout.rate, layout.channels, format, start, count, bins, rail_limit, meters, ticket, |first, span| {
+        // One indexed read/descriptor for both analysis modes. FLAC index
+        // validation still walks the entire bitstream and CRCs first.
+        let mut visit = |first, span| {
             if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
             index.window(&layout, length, 0, first, span, &mut cache, &mut work, &check,
                 |offset, bytes| read_at(&mut budget, &mut file, offset, bytes))
-        })?;
+        };
+        let result = if let Some(request) = &pitch {
+            request.report(&visit(start, count)?, start, &check)?
+        } else {
+            scan_analyze(layout.rate, layout.channels, format, start, count, bins, rail_limit, meters, ticket, visit)?
+        };
         if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
         return Ok(result);
     }
@@ -1593,13 +1619,18 @@ fn analyze(dir: RefPath<'_>, name: &str, args: &Json, ticket: &Ticket) -> Result
     // selected Float32 programme. The open check owns the container limit.
     let mut io = length.checked_mul(2).and_then(|n| n.checked_add(MAX_REQUEST)).ok_or("analysis input byte size overflow")?;
     let layout = read_layout(&mut file, length, &mut io)?;
-    let (start, count) = source_window(range, layout.frames(), layout.rate, layout.channels, None)?;
+    let (start, count) = analysis_window(range, layout.frames(), layout.rate, layout.channels, pitch.is_some())?;
     if start > layout.frames() || count > layout.frames() - start { return Err("window outside WAV frame range"); }
     let format = master::format_name(&layout.format);
-    let result = scan_analyze(layout.rate, layout.channels, format, start, count, bins, rail_limit, meters, ticket, |first, span| {
-        if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
-        read_clip(&mut file, &layout, first, span, &mut io, ANALYSIS_BLOCK_FRAMES * 16, true)
-    })?;
+    let result = if let Some(request) = &pitch {
+        let clip = read_clip(&mut file, &layout, start, count, &mut io, MAX_RESIDENT_DECODED, true)?;
+        request.report(&clip, start, &|| ticket.check())?
+    } else {
+        scan_analyze(layout.rate, layout.channels, format, start, count, bins, rail_limit, meters, ticket, |first, span| {
+            if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
+            read_clip(&mut file, &layout, first, span, &mut io, ANALYSIS_BLOCK_FRAMES * 16, true)
+        })?
+    };
     if crate::stream::version(&file)? != version { return Err("audio source changed during analysis"); }
     Ok(result)
 }
@@ -1872,7 +1903,7 @@ fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_
             }
         },
         Some("nora_sweep") if args.only(&["recipe", "vary", "variants", "format", "channels"]) => sweep(assets, outputs, args, ticket),
-        Some("nora_analyze") if args.only(&["asset", "artifact", "start_frame", "frame_count", "bins", "rail_limit", "meters"]) => {
+        Some("nora_analyze") if args.only(&["asset", "artifact", "start_frame", "frame_count", "bins", "rail_limit", "meters", "pitch"]) => {
             analyze_selection(assets, outputs, args, ticket)
         },
         _ => return error(&id, -32602, "Unknown tool or invalid arguments"),

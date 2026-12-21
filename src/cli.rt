@@ -1,7 +1,7 @@
 use crate::{audio, flac, graph, master, recipe, resample, wave};
 use crate::audio::{OutputChannels, SampleSource};
 
-pub(crate) const SPEC: &str = "nora 0.1.0-dev\nLibrary transform_events: .norn + current revision, ordered quantize/shape/humanize/arp ops, optional tick bounds and keys. See docs/library.md.\nnora spec | version | inspect INPUT | eval RECIPE --out FILE.wav [--format pcm16|pcm24|float32] [--channels 1|2] | mcp --assets DIR --outputs DIR [--writable-assets] | library --assets DIR --outputs DIR [--writable-assets] JSON | selftest\nRecipe: mix RATE FRAMES; cue NAME FRAME; layer PATH START|@NAME GAIN_MILLI PAN_MILLI FADE|FADE_IN:FADE_OUT [in=N] [out=N] [plays=N] [seam=N] [xfade=N] [bus=NAME] [resample] (one per line).\nInstruments: instrument NAME FILE.nori; note NAME START|@NAME MIDI VELOCITY [gain=N] [pan=N] [duration=N] [bus=NAME]. Instrument file: instrument 1 [dynamics=linear|recorded]; zone KEY_MIN KEY_MAX ROOT VELOCITY_MIN VELOCITY_MAX FILE [gain=N] [release=N] [choke=N]. Repeat a zone to alternate takes. For a sustained take, add loop=START:END[:CROSSFADE] using source frames (END exclusive); duration is the hold, then release=N fades for N mix frames. Recorded and synthesized notes accept bend=0:0,50:200,100:0 (percent of held duration:cents), including reusable pattern notes. Use scoped basenames together in one directory.\nSound generators: instrument 1; voice pluck|sub [low=MIDI] [high=MIDI] [attack_ms=N] [decay_ms=N] [release_ms=N] [brightness=0..1000] [variation=0..1000] [seed=N]. No recordings needed.\nPatterns: pattern INSTRUMENT FILE.norn START|@NAME BPM [bus=NAME]. File: pattern 1 TICKS_PER_BEAT; note TICK MIDI VELOCITY DURATION_TICKS. Song clock: clock TICKS_PER_QUARTER; tempo TICK BPM|Nus (first tick 0, sorted before placement); pattern INSTRUMENT FILE.norn tick=N [bus=NAME]; cue NAME tick=N.\nLibrary: list, inspect, get; opt in to create, replace, delete, export, import. Pack: pack 1 NAME X.Y.Z; one KIND FILE per line, plus LICENSE ORIGIN for each recording.\nRouting: bus NAME OUTPUT_BUS; default layer output is master.\nEffect presets: effect BUS preset FILE.nore [NAME=VALUE ...]. File: effect 1; macro NAME DEFAULT MIN MAX; 1..16 stages without effect BUS prefix, e.g. eq 1200 1 $boost. Numeric macros only.\nEffects: effect BUS lowpass HZ Q; highpass HZ Q; eq HZ Q DB; drive BOOST_DB(0..48) TRIM_DB(-48..0) WET_MILLI(0..1000); gain FRAME:MILLI ...; compressor DBFS RATIO ATTACK_FRAMES RELEASE_FRAMES MAKEUP_DB [key=BUS]; limiter DBFS RELEASE_FRAMES; reverb ASSET DRY WET [out=IR_FRAMES]; delay LEFT_FRAMES RIGHT_FRAMES; moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME]; spatial PAN DISTANCE_M [propagation].\nHalf-open in/out ranges use source frames; other times use mix frames unless explicitly in ticks. Layer gain is -4000..4000; negative gain inverts polarity.\nCLI sources: PCM16/PCM24/Float32 WAV or native 16/24-bit FLAC, mono/stereo; opt-in conversion; exports default to stereo PCM16; mono folds the exact L/R midpoint at export. MCP accepts scoped WAV/FLAC inputs with bounded reads; audition derivatives are PCM16. Paths relative to working directory, no whitespace.\n";
+pub(crate) const SPEC: &str = "nora 0.1.0-dev\nLibrary transform_events: .norn + current revision, ordered quantize/shape/humanize/arp ops, optional tick bounds and keys. See docs/library.md.\nnora spec | version | inspect INPUT | eval RECIPE --out FILE.wav [--format pcm16|pcm24|float32] [--channels 1|2] | mcp --assets DIR --outputs DIR [--writable-assets] | library --assets DIR --outputs DIR [--writable-assets] JSON | selftest\nRecipe: mix RATE FRAMES; cue NAME FRAME; layer PATH START|@NAME GAIN_MILLI PAN_MILLI FADE|FADE_IN:FADE_OUT [in=N] [out=N] [plays=N] [seam=N] [xfade=N] [bus=NAME] [resample] (one per line).\nInstruments: instrument NAME FILE.nori; note NAME START|@NAME MIDI VELOCITY [gain=N] [pan=N] [duration=N] [bus=NAME]. Instrument file: instrument 1 [dynamics=linear|recorded]; zone KEY_MIN KEY_MAX ROOT VELOCITY_MIN VELOCITY_MAX FILE [gain=N] [release=N] [choke=N]. Repeat a zone to alternate takes. For a sustained take, add loop=START:END[:CROSSFADE] using source frames (END exclusive); duration is the hold, then release=N fades for N mix frames. Recorded and synthesized notes accept bend=0:0,50:200,100:0 (percent of held duration:cents), including reusable pattern notes. Use scoped basenames together in one directory.\nSound generators: instrument 1; voice pluck|sub [low=MIDI] [high=MIDI] [attack_ms=N] [decay_ms=N] [release_ms=N] [brightness=0..1000] [variation=0..1000] [seed=N]. Held additive: voice harmonic partials=1:1000,2:260,3:120 [sustain_milli=N] plus envelope/seed/key options. A held note releases after duration. No recordings needed.\nPatterns: pattern INSTRUMENT FILE.norn START|@NAME BPM [bus=NAME]. File: pattern 1 TICKS_PER_BEAT; note TICK MIDI VELOCITY DURATION_TICKS. Song clock: clock TICKS_PER_QUARTER; tempo TICK BPM|Nus (first tick 0, sorted before placement); pattern INSTRUMENT FILE.norn tick=N [bus=NAME]; cue NAME tick=N.\nLibrary: list, inspect, get; opt in to create, replace, delete, export, import. Pack: pack 1 NAME X.Y.Z; one KIND FILE per line, plus LICENSE ORIGIN for each recording.\nRouting: bus NAME OUTPUT_BUS; default layer output is master.\nEffect presets: effect BUS preset FILE.nore [NAME=VALUE ...]. File: effect 1; macro NAME DEFAULT MIN MAX; 1..16 stages without effect BUS prefix, e.g. eq 1200 1 $boost. Numeric macros only.\nEffects: effect BUS lowpass HZ Q; highpass HZ Q; eq HZ Q DB; drive BOOST_DB(0..48) TRIM_DB(-48..0) WET_MILLI(0..1000); gain FRAME:MILLI ...; compressor DBFS RATIO ATTACK_FRAMES RELEASE_FRAMES MAKEUP_DB [key=BUS]; limiter DBFS RELEASE_FRAMES; reverb ASSET DRY WET [out=IR_FRAMES]; delay LEFT_FRAMES RIGHT_FRAMES; moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME]; spatial PAN DISTANCE_M [propagation].\nHalf-open in/out ranges use source frames; other times use mix frames unless explicitly in ticks. Layer gain is -4000..4000; negative gain inverts polarity.\nCLI sources: PCM16/PCM24/Float32 WAV or native 16/24-bit FLAC, mono/stereo; opt-in conversion; exports default to stereo PCM16; mono folds the exact L/R midpoint at export. MCP accepts scoped WAV/FLAC inputs with bounded reads; audition derivatives are PCM16. Paths relative to working directory, no whitespace.\n";
 
 #[unconfined]
 fn say(text: &str) {
@@ -153,7 +153,7 @@ impl<L: FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>> RenderS
                 let plan = crate::timeline::plan_shape(script, voice.frames(script.rate), script.rate, layer)?;
                 let frames = plan.play_frames;
                 if frames > self.frames_left { return Err("session mix frame limit exceeded"); }
-                let work = voice.work(frames,plan.synth_bend.as_ref());
+                let work = voice.work(script.rate,frames,plan.synth_bend.as_ref())?;
                 if work > self.synth_work_left { return Err("session voice work limit exceeded"); }
                 self.frames_left -= frames;
                 self.synth_work_left -= work;
@@ -192,7 +192,7 @@ impl<L: FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>> RenderS
                     conversions.render_layer(mix, *index, source, layer, plan, reusable, &check)?;
                 } else {
                     let voice = layer.note.as_ref().and_then(|note| note.synth.as_ref()).ok_or("missing prepared voice")?;
-                    let source = voice.render(script.rate, plan.play_frames, plan.synth_bend.as_ref(), &check)?;
+                    let source = voice.render(script.rate, plan.play_frames, plan.synth_bend.as_ref(), plan.synth_envelope.as_ref(), &check)?;
                     crate::timeline::render_layer_checked(mix, &source, layer, plan, &check)?;
                 }
             }
@@ -227,10 +227,10 @@ fn render_file_mix(script: &recipe::Recipe) -> Result<audio::Mix, &'static str> 
     for (position, layer) in script.layers.iter().enumerate() {
         if let Some(voice) = layer.note.as_ref().and_then(|note| note.synth.as_ref()) {
             let plan = crate::timeline::plan_shape(script, voice.frames(script.rate), script.rate, layer)?;
-            let work = voice.work(plan.play_frames,plan.synth_bend.as_ref());
+            let work = voice.work(script.rate,plan.play_frames,plan.synth_bend.as_ref())?;
             if work > crate::voice::MAX_WORK - synth_work { return Err("session voice work limit exceeded"); }
             synth_work += work;
-            let source = voice.render(script.rate, plan.play_frames, plan.synth_bend.as_ref(), &|| Ok(()))?;
+            let source = voice.render(script.rate, plan.play_frames, plan.synth_bend.as_ref(), plan.synth_envelope.as_ref(), &|| Ok(()))?;
             crate::timeline::render_layer(graph.bus(layer.bus)?, &source, layer, &plan)?;
             continue;
         }
@@ -330,6 +330,8 @@ fn eval_args(recipe: &str, args: &[String]) -> Result<(), &'static str> {
 fn selftest() -> Result<(), &'static str> {
     resample::selftest()?;
     crate::analysis::selftest()?;
+    crate::sample_root::selftest()?;
+    crate::sample_root_view::selftest()?;
     crate::effects::selftest()?;
     crate::acoustics::selftest()?;
     crate::moddelay::selftest()?;
