@@ -35,6 +35,95 @@ impl Format {
 }
 
 
+// Byte geometry is independent of any planner, resident buffer or I/O limit.
+// The normal renderer and host admission use the same checked RIFF fields.
+pub(crate) struct OutputGeometry {
+    frames: u32,
+    channels: u16,
+    format: Format,
+    block: u16,
+    pcm_bytes: u32,
+    padding: u32,
+    header_bytes: u32,
+    riff_size: u32,
+}
+
+impl OutputGeometry {
+    pub(crate) fn new(frames:u64,format:Format,channels:u16)->Result<Self,&'static str>{
+        if frames==0 || !matches!(channels,1|2){return Err("invalid WAV geometry");}
+        let frames=u32::try_from(frames).map_err(|_|"WAV exceeds RIFF size")?;
+        let block=format.bytes()*channels;
+        let pcm_bytes=frames.checked_mul(u32::from(block)).ok_or("WAV exceeds RIFF size")?;
+        let padding=pcm_bytes%2;
+        let header_bytes=if matches!(format,Format::Float32){58}else{44};
+        let riff_size=pcm_bytes.checked_add(padding+header_bytes-8).ok_or("WAV exceeds RIFF size")?;
+        Ok(Self{frames,channels,format,block,pcm_bytes,padding,header_bytes,riff_size})
+    }
+
+    pub(crate) fn frame_bytes(&self)->usize{usize::from(self.block)}
+    pub(crate) fn padded(&self)->bool{self.padding!=0}
+    pub(crate) fn wav_bytes(&self)->u64{u64::from(self.riff_size)+8}
+    pub(crate) fn float(&self)->bool{matches!(self.format,Format::Float32)}
+
+    pub(crate) fn write_header(&self,rate:u32,out:&mut Vec<u8>)->Result<(),&'static str>{
+        let bytes_per_second=rate.checked_mul(u32::from(self.block)).ok_or("WAV byte rate overflow")?;
+        let initial=out.len();
+        add(out,b"RIFF");
+        add(out,&self.riff_size.to_le_bytes());
+        add(out,b"WAVEfmt ");
+        add(out,&(if self.float(){18u32}else{16u32}).to_le_bytes());
+        add(out,&(if self.float(){3u16}else{1u16}).to_le_bytes());
+        add(out,&self.channels.to_le_bytes());
+        add(out,&rate.to_le_bytes());
+        add(out,&bytes_per_second.to_le_bytes());
+        add(out,&self.block.to_le_bytes());
+        add(out,&(self.format.bytes()*8).to_le_bytes());
+        if self.float(){
+            add(out,&0u16.to_le_bytes());
+            add(out,b"fact");
+            add(out,&4u32.to_le_bytes());
+            add(out,&self.frames.to_le_bytes());
+        }
+        add(out,b"data");
+        add(out,&self.pcm_bytes.to_le_bytes());
+        debug_assert_eq!(out.len()-initial,self.header_bytes as usize);
+        Ok(())
+    }
+}
+
+// Pure header and integer accounting tests. Hour-sized values never allocate
+// PCM or open a file; actual render/parser/decoder/sink limits stay independent.
+pub(crate) fn selftest_output_geometry()->Result<(),&'static str>{
+    let pcm=OutputGeometry::new(3,Format::Pcm24,1)?;
+    let mut header=Vec::new();
+    pcm.write_header(48_000,&mut header)?;
+    if header.len()!=44 || pcm.wav_bytes()!=54 || !pcm.padded() ||
+        le32(&header,4)!=46 || le32(&header,40)!=9 || le32(&header,28)!=144_000 ||
+        le16(&header,32)!=3 || le16(&header,34)!=24{
+        return Err("odd PCM24 WAV geometry selftest failed");
+    }
+    let float=OutputGeometry::new(7,Format::Float32,2)?;
+    header.clear();
+    float.write_header(96_000,&mut header)?;
+    if header.len()!=58 || float.wav_bytes()!=114 || float.padded() ||
+        !tag(&header,38,b"fact") || le32(&header,46)!=7 || !tag(&header,50,b"data") ||
+        le32(&header,54)!=56 || le32(&header,4)!=106{
+        return Err("float WAV geometry selftest failed");
+    }
+    let one=OutputGeometry::new(172_800_000,Format::Pcm24,2)?;
+    let two=OutputGeometry::new(345_600_000,Format::Pcm24,2)?;
+    // First complete even-byte stereo 32f geometry above the RIFF size fence.
+    let last_float=(u64::from(u32::MAX)-50)/8;
+    if one.wav_bytes()!=1_036_800_044 || two.wav_bytes()!=2_073_600_044 ||
+        one.frame_bytes()!=6 || OutputGeometry::new(last_float,Format::Float32,2).is_err() ||
+        OutputGeometry::new(last_float+1,Format::Float32,2).is_ok() ||
+        OutputGeometry::new(u64::MAX,Format::Pcm24,2).is_ok(){
+        return Err("wide WAV geometry selftest failed");
+    }
+    Ok(())
+}
+
+
 pub(crate) struct Layout {
     pub rate: u32,
     pub channels: u16,

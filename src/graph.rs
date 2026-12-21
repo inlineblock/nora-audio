@@ -2,7 +2,6 @@
 use crate::{audio, effects, recipe, room, routing, send};
 
 pub(crate) const MAX_BUS_WORK: usize = 64_000_000;
-pub(crate) const MAX_STREAM_BUS_WORK: usize = crate::stream::WORK_UNITS;
 pub(crate) const MAX_STREAM_EFFECT_STATE: usize = 64 * 1024 * 1024;
 const MAX_GRAPH_STORAGE_FRAMES: usize = 8_388_608; // 128 MiB of stereo Q20 pairs
 
@@ -34,14 +33,14 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn plan(script: &recipe::Recipe) -> Result<Plan, &'static str> {
-    plan_with_limits(script, false, MAX_BUS_WORK)
+    plan_with_limits(script,false,MAX_BUS_WORK,&||Ok(()))
 }
 
-pub(crate) fn stream_plan(script: &recipe::Recipe) -> Result<Plan, &'static str> {
-    plan_with_limits(script, true, MAX_STREAM_BUS_WORK)
+pub(crate) fn stream_plan(script:&recipe::Recipe,job_limit:usize,check:&impl Fn()->Result<(),&'static str>) -> Result<Plan, &'static str> {
+    plan_with_limits(script,true,job_limit,check)
 }
 
-fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize) -> Result<Plan, &'static str> {
+fn plan_with_limits(script:&recipe::Recipe,streaming:bool,work_limit:usize,check:&impl Fn()->Result<(),&'static str>) -> Result<Plan,&'static str> {
     let count = script.buses.len();
     if count == 0 || count > routing::MAX_BUSES { return Err("invalid number of buses"); }
     if !streaming && count > 1 && script.frames > MAX_GRAPH_STORAGE_FRAMES / count {
@@ -53,6 +52,7 @@ fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize)
     let mut send_state_bytes = 0;
     let mut key_readers = [0; routing::MAX_BUSES];
     for (index, bus) in script.buses.iter().enumerate() {
+        check()?;
         let output = match &bus.output_name {
             Some(name) => Some(routing::find(&script.buses, name.as_str()).ok_or("bus routes to an unknown output bus")?),
             None => None,
@@ -104,6 +104,7 @@ fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize)
     let mut order = Vec::with_capacity(count);
     let mut ready = [false; routing::MAX_BUSES];
     while order.len() < count {
+        check()?;
         let mut next = None;
         for candidate in 0..count {
             if ready[candidate] { continue; }

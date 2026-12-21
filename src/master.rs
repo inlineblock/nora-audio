@@ -229,41 +229,16 @@ pub(crate) fn inspect(source: &SourceAudio) -> Meter {
 }
 
 pub(crate) fn encode_master(mix: &Mix, format: &wave::Format, channels: OutputChannels) -> Result<(Vec<u8>, Meter), &'static str> {
-    let float = match format {
-        wave::Format::Pcm16 => return Err("PCM16 uses the interchange encoder"),
-        wave::Format::Pcm24 => false,
-        wave::Format::Float32 => true,
-    };
-    let frames = audio::mix_frames(mix);
-    let width = format.bytes();
-    let block = width * channels.count();
-    let size = frames.len() as u32 * block as u32;
-    let padding = size % 2;
-    // Float WAV carries an 18-byte format header and a fact sample-count chunk.
-    let header_size: u32 = if float { 58 } else { 44 };
-    let mut out = Vec::with_capacity((size + padding + header_size) as usize);
-    wave::add(&mut out, b"RIFF");
-    wave::add(&mut out, &(size + padding + header_size - 8).to_le_bytes());
-    wave::add(&mut out, b"WAVEfmt ");
-    wave::add(&mut out, &(if float { 18u32 } else { 16u32 }).to_le_bytes());
-    wave::add(&mut out, &(if float { 3u16 } else { 1u16 }).to_le_bytes());
-    wave::add(&mut out, &channels.count().to_le_bytes());
-    wave::add(&mut out, &mix.sample_rate.to_le_bytes());
-    wave::add(&mut out, &(mix.sample_rate * block as u32).to_le_bytes());
-    wave::add(&mut out, &block.to_le_bytes());
-    wave::add(&mut out, &(width * 8).to_le_bytes());
-    if float {
-        wave::add(&mut out, &0u16.to_le_bytes());
-        wave::add(&mut out, b"fact");
-        wave::add(&mut out, &4u32.to_le_bytes());
-        wave::add(&mut out, &(frames.len() as u32).to_le_bytes());
-    }
-    wave::add(&mut out, b"data");
-    wave::add(&mut out, &size.to_le_bytes());
+    if matches!(format,wave::Format::Pcm16){return Err("PCM16 uses the interchange encoder");}
+    let frames=audio::mix_frames(mix);
+    let geometry=wave::OutputGeometry::new(frames.len() as u64,*format,channels.count())?;
+    let total=usize::try_from(geometry.wav_bytes()).map_err(|_|"WAV exceeds in-memory size")?;
+    let mut out=Vec::with_capacity(total);
+    geometry.write_header(mix.sample_rate,&mut out)?;
     let mut meter = Meter::new();
-    audio::export_samples(mix, channels, |sample, shift| {
+    audio::export_samples(frames,channels,|sample,shift|{
         meter.add(sample, shift);
-        if float {
+        if geometry.float() {
             wave::add(&mut out, &q20_to_float32(sample, shift).to_le_bytes());
         } else {
             let rounded = audio::rounded_ratio(sample, PCM24_STEP_Q20 << shift);
@@ -277,8 +252,8 @@ pub(crate) fn encode_master(mix: &Mix, format: &wave::Format, channels: OutputCh
             let bytes = (limited as i32).to_le_bytes();
             wave::add(&mut out, &bytes[..3]);
         }
-    });
-    if padding != 0 { out.push(0); }
+    })?;
+    if geometry.padded() { out.push(0); }
     Ok((out, meter))
 }
 
@@ -303,34 +278,12 @@ impl StreamEncoder {
         if frames == 0 || frames > audio::MAX_FRAMES || !(8000..=96000).contains(&rate) {
             return Err("invalid stream WAV duration or sample rate");
         }
-        let block = format.bytes() * channels.count();
-        let size = (frames as u32).checked_mul(block as u32).ok_or("WAV exceeds RIFF size")?;
-        let padding = size % 2;
-        let float = matches!(format, wave::Format::Float32);
-        let header_size = if float { 58u32 } else { 44u32 };
-        let riff = size.checked_add(padding + header_size - 8).ok_or("WAV exceeds RIFF size")?;
-        let mut header = Vec::with_capacity(header_size as usize);
-        wave::add(&mut header, b"RIFF");
-        wave::add(&mut header, &riff.to_le_bytes());
-        wave::add(&mut header, b"WAVEfmt ");
-        wave::add(&mut header, &(if float { 18u32 } else { 16u32 }).to_le_bytes());
-        wave::add(&mut header, &(if float { 3u16 } else { 1u16 }).to_le_bytes());
-        wave::add(&mut header, &channels.count().to_le_bytes());
-        wave::add(&mut header, &rate.to_le_bytes());
-        wave::add(&mut header, &(rate * block as u32).to_le_bytes());
-        wave::add(&mut header, &block.to_le_bytes());
-        wave::add(&mut header, &(format.bytes() * 8).to_le_bytes());
-        if float {
-            wave::add(&mut header, &0u16.to_le_bytes());
-            wave::add(&mut header, b"fact");
-            wave::add(&mut header, &4u32.to_le_bytes());
-            wave::add(&mut header, &(frames as u32).to_le_bytes());
-        }
-        wave::add(&mut header, b"data");
-        wave::add(&mut header, &size.to_le_bytes());
+        let geometry=wave::OutputGeometry::new(frames as u64,format,channels.count())?;
+        let mut header=Vec::with_capacity(58);
+        geometry.write_header(rate,&mut header)?;
         emit(&header)?;
-        Ok(Self { format, channels, frames, written: 0, padded: padding != 0,
-            buffer: Vec::with_capacity(crate::effects::MAX_BLOCK_FRAMES * block as usize),
+        Ok(Self { format, channels, frames, written: 0, padded: geometry.padded(),
+            buffer: Vec::with_capacity(crate::effects::MAX_BLOCK_FRAMES * geometry.frame_bytes()),
             pcm: audio::Stats { frames, peak: 0, clipped_samples: 0, sum_squares: 0 }, wide: Meter::new() })
     }
 
@@ -364,12 +317,7 @@ impl StreamEncoder {
             return Err("stream encoder received too many frames");
         }
         self.buffer.clear();
-        for pair in frames {
-            match self.channels {
-                OutputChannels::Stereo => { self.add(pair.0, 0); self.add(pair.1, 0); },
-                OutputChannels::Mono => self.add(pair.0 + pair.1, 1),
-            }
-        }
+        audio::export_samples(frames,self.channels,|sample,shift|self.add(sample,shift))?;
         emit(&self.buffer)?;
         self.written += frames.len();
         Ok(())

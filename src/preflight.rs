@@ -23,6 +23,7 @@ pub(crate) struct Work {
     pub synth_units: usize,
     pub voice_bytes_peak: usize,
     pub bus_units: usize,
+    pub weighted_units: usize,
     pub bus_bytes_upper: usize,
     pub room_effects: usize,
 }
@@ -103,9 +104,11 @@ pub(crate) struct Plan {
 // One admission plan for header-only inspection and actual rendering.
 pub(crate) fn prepare(
     script: &recipe::Recipe, limits: &Limits,wavetables:crate::wavetable_source::Bank,
+    job_limit:usize, check:&impl Fn()->Result<(),&'static str>,
     mut read: impl FnMut(&str, &mut usize, usize) -> Result<AssetLayout, &'static str>,
 ) -> Result<Plan, Diagnostic> {
-    let graph = graph::stream_plan(script).map_err(|reason| Diagnostic::new(0, "graph", reason))?;
+    check().map_err(|reason| Diagnostic::new(0,"work",reason))?;
+    let graph = graph::stream_plan(script,job_limit,check).map_err(|reason| Diagnostic::new(0, "graph", reason))?;
     let cost=wavetables.cost;
     let mut headers = Headers { indices: std::collections::BTreeMap::new(), sources: Vec::new(),
         input_bytes:cost.input,decoded_bytes:cost.resident,table_slots:cost.files };
@@ -118,6 +121,7 @@ pub(crate) fn prepare(
     let mut extra_setup = 0usize;
     // Match render admission order: reverb inputs reserve space before clip inputs.
     for bus in &script.buses {
+        check().map_err(|reason|Diagnostic::new(0,"reverb",reason))?;
         for effect in &bus.effects {
             if let routing::EffectSpec::Room(spec) = effect {
                 room_effects += 1;
@@ -142,6 +146,7 @@ pub(crate) fn prepare(
     let mut amp_units = 0;
     let mut voice_bytes_peak = 0;
     for layer in &script.layers {
+        check().map_err(|reason| Diagnostic::layer(layer.line,reason))?;
         if let Some(voice) = layer.note.as_ref().and_then(|note| note.synth.as_ref()) {
             let plan = timeline::voice_shape(script,layer,voice,&wavetables,None)
                 .map_err(|reason| Diagnostic::layer(layer.line, reason))?;
@@ -210,7 +215,12 @@ pub(crate) fn prepare(
     }
     // If a bank might fall out of cache, reserve reconstruction per window.
     if rates.len() > stream::MAX_RATE_BANKS { filter_units += extra_setup; }
-    if graph.frame_work + frame_visits * 4 + filter_units + synth_units * 4 + amp_units > stream::WORK_UNITS {
+    let over=||Diagnostic::new(0, "work", "render exceeds weighted processing budget");
+    let weighted_units=graph.frame_work.checked_add(frame_visits.checked_mul(4).ok_or_else(over)?)
+        .and_then(|n|n.checked_add(filter_units))
+        .and_then(|n|synth_units.checked_mul(4).and_then(|s|n.checked_add(s)))
+        .and_then(|n|n.checked_add(amp_units)).ok_or_else(over)?;
+    if weighted_units > job_limit {
         return Err(Diagnostic::new(0, "work", "render exceeds weighted processing budget"));
     }
     if window_bytes > stream::READ_BYTES || window_peak > stream::WINDOW_BYTES {
@@ -230,14 +240,15 @@ pub(crate) fn prepare(
         return Err(Diagnostic::new(0, "input", "stream exceeds FLAC index or processing budget"));
     }
     let flac_fixed = if flac_index_bytes > 0 { flac::CACHE_BYTES + flac::SCRATCH_BYTES } else { 0 };
-    let plays = stream::schedule(script, &prepared).map_err(|reason| Diagnostic::new(0, "schedule", reason))?;
+    let plays = stream::schedule(script,&prepared,check).map_err(|reason| Diagnostic::new(0, "schedule", reason))?;
     let work = Work {
         assets: headers.sources.len()+cost.files, input_bytes: headers.input_bytes + window_bytes,
         decoded_bytes: headers.decoded_bytes + window_peak + flac_fixed,
         flac_index_bytes, flac_initial_work_upper,
-        frame_visits, filter_units, synth_units, voice_bytes_peak, bus_units: graph.frame_work,
+        frame_visits, filter_units, synth_units, voice_bytes_peak, bus_units: graph.frame_work, weighted_units,
         bus_bytes_upper: block * script.buses.len() * 16, room_effects,
     };
+    check().map_err(|reason|Diagnostic::new(0,"work",reason))?;
     let names = headers.sources.into_iter().map(|(name, _)| name).collect();
     Ok(Plan { work, graph, names, prepared, plays,wavetables })
 }

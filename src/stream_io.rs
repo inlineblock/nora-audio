@@ -28,9 +28,10 @@ pub(crate) fn plan(
     let mut sources = Vec::new();
     // Typed synthesis dependencies always keep scoped admission, even
     // when trusted CLI PCM sources have a larger descriptor budget.
+    let job_limit=crate::render_budget::job_limit().map_err(|reason|recipe::Diagnostic::new(0,"work",reason))?;
     let tables=crate::wavetable_source::Bank::collect(script,assets,mcp::MAX_INPUT,mcp::MAX_JOB_INPUT,
-        limits.decoded_bytes,stream::WORK_UNITS/4,None,check)?;
-    let plan = preflight::prepare(script,limits,tables,|name,left,resident|{
+        limits.decoded_bytes,job_limit/4,None,check)?;
+    let plan = preflight::prepare(script,limits,tables,job_limit,check,|name,left,resident|{
         check()?;
         let Opened { mut file,length,flac } = open(name)?;
         let version = stream::version(&file)?;

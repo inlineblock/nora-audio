@@ -115,8 +115,15 @@ pub(crate) fn check_range(source: &impl SampleSource, first: usize, count: usize
 
 // Nearest integer with ties away from zero. All denominators are positive.
 pub(crate) fn rounded_ratio(value: i64, divisor: i64) -> i64 {
-    if value >= 0 { (value + divisor / 2) / divisor }
-    else { (value - divisor / 2) / divisor }
+    let half=divisor/2;
+    let biased=if value>=0{value.checked_add(half)}else{value.checked_sub(half)};
+    if let Some(biased)=biased{return biased/divisor;}
+    // Same signed nearest result without stretching the signed numerator.
+    // Overflow here implies divisor >= 2, so the quotient +/- 1 still fits.
+    let whole=value/divisor;
+    let rem=value%divisor;
+    let threshold=divisor-half;
+    if rem>=threshold{whole+1}else if rem<=-threshold{whole-1}else{whole}
 }
 
 fn gain_sample(sample: i64, gain: i64) -> i64 {
@@ -268,25 +275,28 @@ pub fn inspect(audio: &Audio) -> Stats {
 // A mono midpoint can fall between Q20 codes; rounding it here as well as
 // at export would change ties. Mixing/effects always stay stereo.
 #[inline(always)]
-pub(crate) fn export_samples(mix: &Mix, channels: OutputChannels, mut sample: impl FnMut(i64, u32)) {
+pub(crate) fn export_samples(
+    frames:&[(i64,i64)],channels:OutputChannels,mut sample:impl FnMut(i64,u32),
+)->Result<(),&'static str>{
     match channels {
-        OutputChannels::Stereo => {
-            for frame in &mix.frames {
-                sample(frame.0, 0);
-                sample(frame.1, 0);
+        OutputChannels::Stereo=>{
+            for &(left,right) in frames{sample(left,0);sample(right,0);}
+        }
+        OutputChannels::Mono=>{
+            // Routed taps guarantee representability per channel, not for their sum.
+            for &(left,right) in frames{
+                let numerator=left.checked_add(right).ok_or("mono export exceeded mixer headroom")?;
+                sample(numerator,1);
             }
         }
-        OutputChannels::Mono => {
-            // Even two maximum graph samples (2^58 each) sum safely in i64.
-            for frame in &mix.frames { sample(frame.0 + frame.1, 1); }
-        }
     }
+    Ok(())
 }
 
-pub(crate) fn finish_channels(mix: &Mix, channels: OutputChannels) -> (Audio, Stats) {
+pub(crate) fn finish_channels(mix:&Mix,channels:OutputChannels)->Result<(Audio,Stats),&'static str>{
     let mut output: Vec<i16> = Vec::with_capacity(mix.frames.len() * channels.count() as usize);
     let mut stats = Stats { frames: mix.frames.len(), peak: 0, clipped_samples: 0, sum_squares: 0 };
-    export_samples(mix, channels, |value, shift| {
+    export_samples(&mix.frames,channels,|value,shift|{
         let sample = rounded_ratio(value, PCM_UNIT << shift);
         // Report the rounded pre-clamp peak in integer PCM units; count
         // only samples whose quantized value required PCM16 saturation.
@@ -302,20 +312,38 @@ pub(crate) fn finish_channels(mix: &Mix, channels: OutputChannels) -> (Audio, St
         let absolute = limited.unsigned_abs();
         stats.sum_squares += absolute * absolute;
         output.push(limited as i16);
-    });
-    (Audio { sample_rate: mix.sample_rate, channels: channels.count(), samples: output }, stats)
+    })?;
+    Ok((Audio { sample_rate: mix.sample_rate, channels: channels.count(), samples: output }, stats))
 }
 
-pub fn finish(mix: &Mix) -> (Audio, Stats) {
+pub fn finish(mix:&Mix)->Result<(Audio,Stats),&'static str>{
     finish_channels(mix, OutputChannels::Stereo)
 }
 
 pub(crate) fn selftest_fidelity() -> Result<(), &'static str> {
+    // Pure arithmetic, no recipe or output. Wide reference is independent of
+    // the fast-path bias and handles the signed endpoints exactly.
+    for divisor in [1i64,2,3,4,7,127,4096,8192,PCM_UNIT,i64::MAX] {
+        let bias=i128::from(divisor/2);
+        for value in [i64::MIN,i64::MIN+1,-8,-7,-4,-3,-2,-1,0,1,2,3,4,7,8,i64::MAX-1,i64::MAX] {
+            let signed=i128::from(value);
+            let exact=(if value<0{signed-bias}else{signed+bias})/i128::from(divisor);
+            assert_eq!(i128::from(rounded_ratio(value,divisor)),exact);
+        }
+    }
+    let mut observed=Vec::new();
+    export_samples(&[(i64::MAX,-i64::MAX),(2,1),(-2,-1)],OutputChannels::Mono,
+        |sample,shift|observed.push((sample,shift)))?;
+    assert_eq!(observed,[(0,1),(3,1),(-3,1)]);
+    for frame in [(i64::MAX,1),(i64::MIN,-1)] {
+        assert_eq!(export_samples(&[frame],OutputChannels::Mono,|_,_|unreachable!()),
+            Err("mono export exceeded mixer headroom"));
+    }
     let low = Audio { sample_rate: 48000, channels: 1, samples: vec![1, -1] };
     let mut mix = mixer(48000, 2)?;
     layer(&mut mix, &low, 0, 500, 0, 0)?;
     layer(&mut mix, &low, 0, 500, 0, 0)?;
-    let (result, stats) = finish(&mix);
+    let (result, stats) = finish(&mix)?;
     assert!(result.samples[0] == 1 && result.samples[1] == 1);
     assert!(result.samples[2] == -1 && result.samples[3] == -1);
     assert!(stats.peak == 1 && stats.clipped_samples == 0 && stats.sum_squares == 4);
@@ -324,11 +352,11 @@ pub(crate) fn selftest_fidelity() -> Result<(), &'static str> {
     let rail = Audio { sample_rate: 48000, channels: 1, samples: vec![-32768, 32767, 1, -1] };
     let mut inverted = mixer(48000, 4)?;
     layer(&mut inverted, &rail, 0, -1000, 0, 0)?;
-    let (result, stats) = finish(&inverted);
+    let (result, stats) = finish(&inverted)?;
     assert!(result.samples[0] == 32767 && result.samples[2] == -32767);
     assert!(stats.peak == 32768 && stats.clipped_samples == 2);
     layer(&mut inverted, &rail, 0, 1000, 0, 0)?;
-    let (_, stats) = finish(&inverted);
+    let (_, stats) = finish(&inverted)?;
     assert!(stats.peak == 0 && stats.clipped_samples == 0);
     assert!(layer(&mut inverted, &rail, 0, -4001, 0, 0).is_err());
 
@@ -343,19 +371,19 @@ pub(crate) fn selftest_fidelity() -> Result<(), &'static str> {
         let signed = if i < MAX_EVENTS / 2 { maximum } else { -maximum };
         layer_from(&mut cancelled, 1, &placement, |_| (signed, -signed))?;
     }
-    let (peaks, clipped) = finish(&overloaded);
+    let (peaks, clipped) = finish(&overloaded)?;
     assert!(peaks.samples[0] == 32767 && peaks.samples[1] == -32768);
     assert!(clipped.peak == 4_294_967_296 && clipped.clipped_samples == 2);
-    let (mono, mono_stats) = finish_channels(&overloaded, OutputChannels::Mono);
+    let (mono, mono_stats) = finish_channels(&overloaded, OutputChannels::Mono)?;
     assert!(mono.channels == 1 && mono.samples[0] == 0 && mono_stats.clipped_samples == 0);
     let mut half = mixer(48000, 1)?;
     mix_frames_mut(&mut half)[0] = (PCM_UNIT - 1, 0);
-    let (mono, _) = finish_channels(&half, OutputChannels::Mono);
+    let (mono, _) = finish_channels(&half, OutputChannels::Mono)?;
     assert!(mono.samples[0] == 0);
     mix_frames_mut(&mut half)[0] = (PCM_UNIT, 0);
-    let (mono, _) = finish_channels(&half, OutputChannels::Mono);
+    let (mono, _) = finish_channels(&half, OutputChannels::Mono)?;
     assert!(mono.samples[0] == 1);
-    let (zero, silent) = finish(&cancelled);
+    let (zero, silent) = finish(&cancelled)?;
     assert!(zero.samples[0] == 0 && zero.samples[1] == 0);
     assert!(silent.peak == 0 && silent.clipped_samples == 0);
     assert!(layer_from(&mut cancelled, 1, &placement, |_| (0, 0)).is_err());

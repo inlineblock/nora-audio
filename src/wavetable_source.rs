@@ -244,7 +244,8 @@ impl Bank {
           per_file:usize,input:usize,memory:usize,work:usize,prior:Option<&Prepared>,
           check:&impl Fn()->Result<(),&'static str>)->Result<Self,crate::recipe::Diagnostic> {
         let mut bank=Self::empty();
-        for layer in &script.layers {
+        for (index,layer) in script.layers.iter().enumerate() {
+            if index%64==0{check().map_err(|reason|crate::recipe::Diagnostic::layer(layer.line,reason))?;}
             let Some(spec)=layer.note.as_ref().and_then(|note|note.synth.as_ref()).and_then(|voice|voice.prepared_source()) else {continue;};
             if lookup(&bank.keys,spec).is_some() || prior.map_or(false,|p|lookup(&p.keys,spec).is_some()){continue;}
             let field=spec.label();

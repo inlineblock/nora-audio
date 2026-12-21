@@ -702,13 +702,16 @@ fn evaluate(assets: &Path, outputs: &Path, src: &str, alias: Option<&str>, optio
         file_open::check_non_mint_output(name)?;
     }
     if src.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
+    let deadline=crate::render_budget::Deadline::start()?;
+    let check=||ticket.check().and_then(|_|deadline.check());
+    check()?;
     let script = recipe::parse_stream(src, assets).map_err(|error| error.reason)?;
     let reel_json = match reel {
         Some(spec) => format!(",\"reel\":{}", reel_manifest(spec, &script)?),
         None => String::new(),
     };
-    let (staged, info) = render_stream_stage(assets, outputs, &script, options, ticket)?;
-    let name = commit_stage(outputs, &staged, alias, ticket)?;
+    let (staged, info, _lease) = render_stream_stage(assets, outputs, &script, options, &check)?;
+    let name = commit_stage(outputs,&staged,alias,ticket,&check)?;
     let job = &staged.job;
     let handle = format!("{}{}", HANDLE_PREFIX, job);
     let data = format!("{{\"artifact\":{},\"handle\":{},\"job_id\":{},\"sample_format\":{},\"channels\":{},\"statistics\":{}{}}}",
@@ -732,11 +735,11 @@ fn plan_stems(script: &recipe::Recipe, value: &Json, options: &cli::ExportOption
         if selected.contains(&slot) { return Err("duplicate stem bus"); }
         selected.push(slot);
     }
-    let frame_bytes = options.format.bytes() as usize * options.channels.count() as usize;
-    let pcm = script.frames.checked_mul(frame_bytes).ok_or("stem output size overflow")?;
-    let header = if matches!(options.format, wave::Format::Float32) { 58 } else { 44 };
-    let wav = pcm.checked_add(header + pcm % 2).ok_or("stem output size overflow")?;
-    let output_bytes = wav.checked_mul(selected.len()).ok_or("stem output size overflow")?;
+    let geometry=wave::OutputGeometry::new(script.frames as u64,options.format,options.channels.count())
+        .map_err(|_|"stem output size overflow")?;
+    let frame_bytes=geometry.frame_bytes();
+    let wav=usize::try_from(geometry.wav_bytes()).map_err(|_|"stem output size overflow")?;
+    let output_bytes=wav.checked_mul(selected.len()).ok_or("stem output size overflow")?;
     if output_bytes > MAX_STEM_OUTPUT { return Err("stems exceed the 2 GiB aggregate WAV output budget"); }
     let encoder_bytes_upper = crate::effects::MAX_BLOCK_FRAMES * frame_bytes * selected.len();
     Ok(StemPlan { selected, output_bytes, encoder_bytes_upper })
@@ -752,14 +755,16 @@ struct StemFile {
 
 fn stage_stems(
     assets: &Path, outputs: &Path, script: &recipe::Recipe, selected: &[usize],
-    options: &cli::ExportOptions, ticket: &Ticket,
-) -> Result<Vec<Stage>, &'static str> {
-    ticket.check()?;
-    let (plan, mut sources) = plan_stream(assets, script, Some(ticket)).map_err(|e| e.reason)?;
+    options: &cli::ExportOptions, check:&impl Fn()->Result<(),&'static str>,
+) -> Result<(Vec<Stage>,crate::render_budget::Lease<'static>), &'static str> {
+    check()?;
+    let (plan, mut sources) = plan_stream(assets, script, true, check).map_err(|e| e.reason)?;
+    let lease=crate::render_budget::reserve(plan.work.weighted_units)?;
+    check()?;
     let mut sinks = Vec::with_capacity(selected.len());
     let result = (|| -> Result<(), &'static str> {
         for _ in selected {
-            ticket.check()?;
+            check()?;
             let (staged, mut file) = open_stage(outputs)?;
             let encoder = match master::StreamEncoder::new(script.rate, script.frames, options.format, options.channels,
                 |bytes| file.write_all(bytes).map_err(|_| "cannot write stem WAV header")) {
@@ -769,18 +774,18 @@ fn stage_stems(
             sinks.push(StemFile { staged, file, encoder });
         }
         crate::stream::render_selected(script, plan, &mut sources, crate::effects::MAX_BLOCK_FRAMES, selected,
-            || ticket.check(), |position, frames| {
+            || check(), |position, frames| {
                 let sink = &mut sinks[position];
                 let file = &mut sink.file;
                 sink.encoder.push(frames, |bytes| file.write_all(bytes).map_err(|_| "cannot write stem block"))
             })?;
         for sink in &mut sinks {
-            ticket.check()?;
+            check()?;
             let file = &mut sink.file;
             sink.encoder.finish(|bytes| file.write_all(bytes).map_err(|_| "cannot finish stem WAV"))?;
             file.sync_data().map_err(|_| "cannot persist stem WAV; check output space")?;
         }
-        ticket.check()
+        check()
     })();
     let mut stages = Vec::with_capacity(sinks.len());
     for sink in sinks {
@@ -791,7 +796,7 @@ fn stage_stems(
         for stage in &stages { erase_stage(outputs, stage); }
         return Err(reason);
     }
-    Ok(stages)
+    Ok((stages,lease))
 }
 
 
@@ -818,11 +823,17 @@ fn evaluate_stems(
     assets: &Path, outputs: &Path, source: &str, value: &Json,
     options: &cli::ExportOptions, ticket: &Ticket,
 ) -> Result<String, &'static str> {
-    ticket.check()?;
+    let deadline=crate::render_budget::Deadline::start()?;
+    let check=||ticket.check().and_then(|_|deadline.check());
+    check()?;
     if source.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
     let script = recipe::parse_stream(source, assets).map_err(|error| error.reason)?;
     let plan = plan_stems(&script, value, options)?;
-    let stages = stage_stems(assets, outputs, &script, &plan.selected, options, ticket)?;
+    let (stages,_lease) = stage_stems(assets, outputs, &script, &plan.selected, options, &check)?;
+    if let Err(reason)=check(){
+        for stage in &stages{erase_stage(outputs,stage);}
+        return Err(reason);
+    }
     let names = commit_stems(outputs, &stages, ticket)?;
     let mut rows = String::new();
     for (i, bus) in plan.selected.iter().enumerate() {
@@ -840,20 +851,94 @@ fn evaluate_stems(
 }
 
 
-fn commit_stage(outputs: &Path, stage: &Stage, alias: Option<&str>, ticket: &Ticket) -> Result<String, &'static str> {
-    if let Err(reason) = ticket.commit() { erase_stage(outputs, stage); return Err(reason); }
-    link_stage(outputs, stage, alias)
+fn commit_stage(outputs:&Path,stage:&Stage,alias:Option<&str>,ticket:&Ticket,
+    check:&impl Fn()->Result<(),&'static str>)->Result<String,&'static str>{
+    if let Err(reason)=check().and_then(|_|ticket.commit()){
+        erase_stage(outputs,stage);
+        return Err(reason);
+    }
+    link_stage(outputs,stage,alias)
+}
+
+// Normal tiny original PCM, owner-controlled expiry and cancellation at the
+// real complete/staged boundary. Not invoked from any RPC/tool request.
+pub(crate) fn selftest_stream_publication()->Result<(),&'static str>{
+    use std::os::unix::fs::DirBuilderExt;
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned{
+        fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}
+    }
+    let root=std::env::temp_dir().join(format!("nora-budget-selftest-{}",job_id()?));
+    std::fs::DirBuilder::new().mode(0o700).create(&root).map_err(|_|"cannot create budget selftest root")?;
+    let own=Owned(root);
+    let assets=own.0.join("assets");
+    let outputs=own.0.join("outputs");
+    std::fs::create_dir(&assets).map_err(|_|"cannot create budget selftest assets")?;
+    std::fs::create_dir(&outputs).map_err(|_|"cannot create budget selftest outputs")?;
+    let tone=audio::Audio{sample_rate:48_000,channels:1,samples:(0..128).map(|i|(((i*7)%23) as i16-11)*700).collect()};
+    std::fs::write(assets.join("Tone.wav"),wave::encode(&tone)).map_err(|_|"cannot write budget selftest tone")?;
+    let text="mix 48000 512\nlayer Tone.wav 16 1000 0 0\n";
+    std::fs::write(assets.join("Score.nora"),text).map_err(|_|"cannot write budget selftest score")?;
+    let lookup=Json::Object(vec![("action".into(),Json::String("get".into())),("name".into(),Json::String("Score.nora".into()))]);
+    let before=crate::library::run(&assets,&outputs,false,&lookup,None,None)?;
+    let script=recipe::parse_stream(text,&assets).map_err(|error|error.reason)?;
+    let options=cli::ExportOptions{format:wave::Format::Pcm16,channels:audio::OutputChannels::Stereo};
+    let mut completed=None;
+    for expiry in [false,true]{
+        let queue=Queue::new();
+        if !matches!(queue.submit("1",b"{}",Class::Render),Submit::Accepted){return Err("cannot admit budget selftest ticket");}
+        let job=queue.take(false).ok_or("cannot take budget selftest ticket")?;
+        let (stage,_,lease)=render_stream_stage(&assets,&outputs,&script,&options,&||job.ticket.check())?;
+        let tmp=outputs.join(format!(".nora-{}.tmp",stage.job));
+        let raw=std::fs::read(tmp).map_err(|_|"budget selftest needs a completed private stage")?;
+        if raw.len()!=44+512*4 || !wave::decode(&raw)?.samples.iter().any(|&sample|sample!=0){
+            return Err("budget selftest needs a nonzero staged WAV");
+        }
+        let expected=if expiry{"stream render reached configured elapsed deadline"}else{mcp_queue::CANCELLED};
+        let own_deadline=crate::render_budget::selftest_expired_deadline();
+        if !expiry{queue.cancel(&job.id);}
+        let final_check=||job.ticket.check().and_then(|_|if expiry{own_deadline.check()}else{Ok(())});
+        if !matches!(commit_stage(&outputs,&stage,Some("Test.wav"),&job.ticket,&final_check),Err(reason) if reason==expected){
+            return Err("budget selftest failed to stop before publication");
+        }
+        queue.finish(&job);
+        drop(lease);
+        if std::fs::read_dir(&outputs).map_err(|_|"cannot check budget selftest output")?.next().is_some()
+          || crate::library::run(&assets,&outputs,false,&lookup,None,None)?!=before {
+            return Err("budget selftest left an output or changed the authored revision");
+        }
+        if completed.as_ref().map_or(false,|p|p!=&raw){return Err("budget selftest changed the staged PCM");}
+        completed=Some(raw);
+    }
+    let ticket=Ticket::new();
+    let check=||ticket.check();
+    let (next,_,_lease)=render_stream_stage(&assets,&outputs,&script,&options,&check)?;
+    let committed=commit_stage(&outputs,&next,Some("Test.wav"),&ticket,&check)?;
+    let canonical=outputs.join(render_basename(&next.job));
+    let bytes=std::fs::read(outputs.join(&committed)).map_err(|_|"budget selftest could not read later success")?;
+    let meta=std::fs::symlink_metadata(&canonical).map_err(|_|"budget selftest could not locate canonical later success")?;
+    let alias=std::fs::symlink_metadata(outputs.join(&committed)).map_err(|_|"budget selftest could not locate later alias")?;
+    if completed.as_ref()!=Some(&bytes) || !meta.is_file() || !alias.is_file() || meta.nlink()!=2 ||
+       (meta.dev(),meta.ino())!=(alias.dev(),alias.ino()) ||
+        crate::library::run(&assets,&outputs,false,&lookup,None,None)?!=before ||
+        std::fs::read_dir(&outputs).map_err(|_|"cannot check budget selftest output")?.count()!=2{
+        return Err("budget selftest did not preserve later playback and authored revision");
+    }
+    Ok(())
 }
 
 // Eval streams one private WAV. No block files and no early publication.
 
 fn render_stream_stage(
     assets: &Path, outputs: &Path, script: &recipe::Recipe,
-    options: &cli::ExportOptions, ticket: &Ticket,
-) -> Result<(Stage, String), &'static str> {
-    ticket.check()?;
-    let (plan,sources) = plan_stream(assets,script,Some(ticket)).map_err(|e|e.reason)?;
-    stage_with(outputs, |file| crate::stream_io::write(file,script,plan,sources,options,&||ticket.check()))
+    options: &cli::ExportOptions, check:&impl Fn()->Result<(),&'static str>,
+) -> Result<(Stage,String,crate::render_budget::Lease<'static>), &'static str> {
+    check()?;
+    let (plan,sources) = plan_stream(assets,script,true,check).map_err(|e| e.reason)?;
+    let lease=crate::render_budget::reserve(plan.work.weighted_units)?;
+    check()?;
+    let (stage,info)=stage_with(outputs, |file|crate::stream_io::write(file,script,plan,sources,options,check))?;
+    Ok((stage,info,lease))
 }
 
 
@@ -931,26 +1016,28 @@ fn preflight_error(error: &recipe::Diagnostic) -> String {
 }
 
 
-fn estimate(assets: &Path, script: &recipe::Recipe) -> Result<crate::preflight::Work, recipe::Diagnostic> {
-    plan_stream(assets, script, None).map(|(plan, _)| plan.work)
+fn estimate(assets:&Path,script:&recipe::Recipe,check:&impl Fn()->Result<(),&'static str>)
+    ->Result<crate::preflight::Work,recipe::Diagnostic>{
+    plan_stream(assets,script,false,check).map(|(plan,_)|plan.work)
 }
 
-
-fn plan_stream(assets: &Path, script: &recipe::Recipe, ticket: Option<&Ticket>)
-    -> Result<(crate::preflight::Plan, Vec<crate::stream::Source>), recipe::Diagnostic> {
+fn plan_stream(assets:&Path,script:&recipe::Recipe,keep:bool,check:&impl Fn()->Result<(),&'static str>)
+    ->Result<(crate::preflight::Plan,Vec<crate::stream::Source>),recipe::Diagnostic>{
     let limits = crate::preflight::Limits { asset_bytes: MAX_INPUT, job_bytes: MAX_JOB_INPUT,
                                            decoded_bytes: MAX_RESIDENT_DECODED };
-    crate::stream_io::plan(script,assets,&limits,ticket.is_some(),|name|{
+    crate::stream_io::plan(script,assets,&limits,keep,|name|{
         let (file,length) = open_source(assets,name)?;
         Ok(crate::stream_io::Opened { file,length,flac:flac_name(name) })
-    },&||ticket.map_or(Ok(()),|job|job.check()))
+    },check)
 }
 
-
 pub(crate) fn validate_recipe(assets: &Path, text: &str) -> Result<(), &'static str> {
+    let deadline=crate::render_budget::Deadline::start()?;
+    let check=||deadline.check();
+    check()?;
     let script = recipe::parse_stream(text, assets).map_err(|error| error.reason)?;
-    estimate(assets, &script).map_err(|e| e.reason)?;
-    Ok(())
+    estimate(assets,&script,&check).map_err(|e|e.reason)?;
+    check()
 }
 
 // Read exactly one complete source version using the same bounded local
@@ -974,7 +1061,10 @@ fn with_recipe_source(
 }
 
 
-fn preflight(assets: &Path, args: &Json, source: &str) -> Result<String, &'static str> {
+fn preflight(assets:&Path,args:&Json,source:&str,ticket:&Ticket)->Result<String,&'static str>{
+    let deadline=crate::render_budget::Deadline::start()?;
+    let check=||ticket.check().and_then(|_|deadline.check());
+    check()?;
     if source.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
     let options = render_options(args)?;
     let script = match recipe::parse_stream(source, assets) {
@@ -989,12 +1079,14 @@ fn preflight(assets: &Path, args: &Json, source: &str) -> Result<String, &'stati
         format!(r#","stem_count":{},"output_wav_bytes":{},"stem_encoder_bytes_upper":{}"#,
             plan.selected.len(), plan.output_bytes, plan.encoder_bytes_upper)
     } else { String::new() };
-    let work = match estimate(assets, &script) {
+    let work = match estimate(assets,&script,&check) {
         Ok(work) => work,
         Err(error) => return Ok(preflight_error(&error)),
     };
     let channels = options.channels.count() as usize;
     let output = script.frames * channels * options.format.bytes() as usize;
+    check()?;
+    let policy_fields=crate::render_budget::report(work.weighted_units)?;
     let summary = "Recipe and audio headers passed. No audio frames were read or rendered.";
     Ok(format!(concat!(
         "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{",
@@ -1002,13 +1094,13 @@ fn preflight(assets: &Path, args: &Json, source: &str) -> Result<String, &'stati
         "\"output_pcm_bytes\":{},\"assets\":{},\"input_read_bytes_est\":{},\"decoded_audio_bytes_est\":{},",
         "\"flac_index_bytes_upper\":{},\"flac_initial_work_units_upper\":{},",
         "\"frame_visits\":{},\"resampler_work_units\":{},\"voice_work_units\":{},\"voice_bytes_peak_est\":{},\"bus_work_units\":{},",
-        "\"q20_bus_bytes_upper\":{},\"room_effects\":{},\"room_budget_checked\":{},\"pcm_checked\":false{}",
+        "\"q20_bus_bytes_upper\":{},\"room_effects\":{},\"room_budget_checked\":{},\"pcm_checked\":false{}{}",
         "}},\"isError\":false}}"),
         quoted(summary), script.rate, script.frames, channels, quoted(master::format_name(&options.format)),
         output, work.assets, work.input_bytes, work.decoded_bytes, work.flac_index_bytes, work.flac_initial_work_upper,
         work.frame_visits, work.filter_units,
         work.synth_units, work.voice_bytes_peak, work.bus_units, work.bus_bytes_upper, work.room_effects, work.room_effects == 0,
-        stem_fields))
+        stem_fields,policy_fields))
 }
 
 
@@ -1995,7 +2087,7 @@ fn execute(assets: &Path, outputs: &Path, writable: bool, job: &mcp_queue::Job) 
             if args.get("recipe_file").is_none() && args.field("recipe").is_none() {
                 Err("expected a preflight recipe")
             } else {
-                with_recipe_source(assets, args, |source| preflight(assets, args, source))
+                with_recipe_source(assets,args,|source|preflight(assets,args,source,ticket))
             }
         },
         Some("nora_sweep") if args.only(&["recipe", "vary", "variants", "format", "channels"]) => sweep(assets, outputs, args, ticket),
@@ -2034,6 +2126,7 @@ fn local_media(assets: &Path, outputs: &Path, operation: LocalOperation, args: &
 
 
 pub fn run(assets: &str, outputs: &str, writable: bool, command: Option<(LocalOperation, &str)>) -> Result<(), &'static str> {
+    let _=crate::render_budget::job_limit()?;
     // Roots are selected by the host, not by MCP callers. Deploy them as
     // trusted directories, not shared writable directories for other users.
     let assets = std::fs::canonicalize(assets).map_err(|_| "invalid asset root")?;

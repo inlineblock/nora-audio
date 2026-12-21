@@ -52,25 +52,31 @@ impl RateCache {
     }
 }
 
-pub(crate) fn schedule(script: &recipe::Recipe, prepared: &[Prepared]) -> Result<Vec<Play>, &'static str> {
+pub(crate) fn schedule(script:&recipe::Recipe,prepared:&[Prepared],check:&impl Fn()->Result<(),&'static str>) -> Result<Vec<Play>,&'static str> {
     if prepared.len() != script.layers.len() { return Err("invalid stream plan"); }
     let mut play_order = Vec::new();
     for (index, (layer, ready)) in script.layers.iter().zip(prepared.iter()).enumerate() {
+        check()?;
         if layer.plays > SCHEDULE_CAPACITY - play_order.len() {
             return Err("stream contains too many scheduled play events");
         }
         for play in 0..layer.plays {
+            if play%128==0{check()?;}
             let start = ready.plan.render_start + play * ready.plan.stride;
             play_order.push(Play { layer: index, index: play, start, end: start + ready.plan.play_frames });
         }
     }
     // Count simultaneous contributions rather than events that merely touch
     // a block. End times are exclusive; a new note may reuse a freed voice.
+    check()?;
     play_order.sort_by_key(|p| p.start);
+    check()?;
     let mut ends: Vec<usize> = play_order.iter().map(|p| p.end).collect();
     ends.sort_unstable();
+    check()?;
     let mut expired = 0;
     for (i, play) in play_order.iter().enumerate() {
+        if i%128==0{check()?;}
         while expired < ends.len() && ends[expired] <= play.start { expired += 1; }
         if i + 1 - expired > audio::MAX_EVENTS {
             return Err("too many simultaneous voices for Q20 mixer headroom");
@@ -316,7 +322,7 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
     let prepare = || -> Result<(preflight::Plan, Vec<Source>), &'static str> {
         let mut sources = Vec::new();
         let limits = preflight::Limits { asset_bytes: 65536, job_bytes: 131072, decoded_bytes: 131072 };
-        let plan = preflight::prepare(&script, &limits,crate::wavetable_source::Bank::empty(), |name, _, _| {
+        let plan = preflight::prepare(&script, &limits,crate::wavetable_source::Bank::empty(), WORK_UNITS, &||Ok(()), |name, _, _| {
             let pcm = sample(name, 0)?;
             let info = preflight::AssetLayout { rate: pcm.rate(), channels: pcm.channels(), frames: audio::pcm_frames(&pcm)?,
                 next_input_bytes: pcm.resident_bytes(), decoded_bytes: pcm.resident_bytes(), window_width: 0, flac_index_bytes: 0 };

@@ -363,7 +363,7 @@ pub fn selftest() -> Result<(), &'static str> {
     assert!(output_frames(&stereo, 48000)? == 160);
     let mut mix = audio::mixer(48000, 160)?;
     layer(&mut mix, &stereo, 0, 1000, 0, 0)?;
-    let (changed, stats) = audio::finish(&mix);
+    let (changed, stats) = audio::finish(&mix)?;
     assert!(changed.samples.len() == 320 && changed.channels == 2 && changed.sample_rate == 48000);
     assert!(stats.peak == 23456 && stats.clipped_samples == 0);
     for (i, s) in changed.samples.iter().enumerate() {
@@ -374,13 +374,13 @@ pub fn selftest() -> Result<(), &'static str> {
     let mut mix = audio::mixer(8000, 1)?;
     assert!(output_frames(&empty, 8000)? == 0);
     layer(&mut mix, &empty, 0, 1000, 0, 0)?;
-    let (silence, _) = audio::finish(&mix);
+    let (silence, _) = audio::finish(&mix)?;
     assert!(silence.samples[0] == 0 && silence.samples[1] == 0);
 
     let exact = Audio { sample_rate: 48000, channels: 1, samples: vec![-32768, 0, 32767] };
     let mut mix = audio::mixer(48000, 3)?;
     layer(&mut mix, &exact, 0, 1000, 0, 0)?;
-    let (unchanged, stats) = audio::finish(&mix);
+    let (unchanged, stats) = audio::finish(&mix)?;
     assert!(unchanged.samples.len() == 6 && unchanged.samples[0] == -32768 && unchanged.samples[4] == 32767);
     assert!(stats.clipped_samples == 0);
 
@@ -390,12 +390,12 @@ pub fn selftest() -> Result<(), &'static str> {
     let source = Audio { sample_rate: 24000, channels: 1, samples: step };
     let mut hot = audio::mixer(48000, 160)?;
     layer(&mut hot, &source, 0, 1000, 0, 0)?;
-    let (_, hot_stats) = audio::finish(&hot);
+    let (_, hot_stats) = audio::finish(&hot)?;
     assert!(hot_stats.peak > 36000 && hot_stats.clipped_samples > 0);
 
     let mut attenuated = audio::mixer(48000, 160)?;
     layer(&mut attenuated, &source, 0, 500, 0, 0)?;
-    let (_, quiet_stats) = audio::finish(&attenuated);
+    let (_, quiet_stats) = audio::finish(&attenuated)?;
     assert!(quiet_stats.peak > 18000 && quiet_stats.clipped_samples == 0);
     let scaled_peak = 2 * quiet_stats.peak;
     assert!(scaled_peak + 1 >= hot_stats.peak && scaled_peak <= hot_stats.peak + 1);
@@ -406,7 +406,7 @@ pub fn selftest() -> Result<(), &'static str> {
     // opposing samples from outside the requested source range.
     assert!(range_output_frames(&source, 40, 4, 48000)? == 8);
     layer_range(&mut range, &source, 40, 4, &placement)?;
-    let (cropped, _) = audio::finish(&range);
+    let (cropped, _) = audio::finish(&range)?;
     assert!(cropped.samples[0] == 0 && cropped.samples[18] == 0);
     for sample in &cropped.samples[2..18] { assert!(*sample == 32767); }
     Ok(())

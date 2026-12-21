@@ -44,6 +44,7 @@ mod pattern_transform;
 mod score;
 mod stream;
 mod stream_io;
+mod render_budget;
 mod sustain;
 mod pitch;
 mod note_amp;

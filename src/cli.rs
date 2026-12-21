@@ -263,7 +263,7 @@ pub(crate) fn encode_result(
 ) -> Result<(Vec<u8>, String, u64, usize), &'static str> {
     let format = &options.format;
     if matches!(format, wave::Format::Pcm16) {
-        let (result, stats) = audio::finish_channels(mix, options.channels);
+        let (result, stats) = audio::finish_channels(mix, options.channels)?;
         Ok((wave::encode(&result), stats_json(&result, &stats, true), stats.peak, stats.clipped_samples))
     } else {
         let (bytes, meter) = master::encode_master(mix, format, options.channels)?;
@@ -298,6 +298,9 @@ fn read_local_recipe(path: &str) -> Result<String, &'static str> {
 fn evaluate(path: &str, output: &str, options: &ExportOptions) -> Result<(), &'static str> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    let deadline=crate::render_budget::Deadline::start()?;
+    let check=||deadline.check();
+    check()?;
     let source = read_local_recipe(path)?;
     let root = std::path::PathBuf::from(".");
     let script = recipe::parse_stream(&source,root.as_path()).map_err(|e|e.reason)?;
@@ -309,9 +312,11 @@ fn evaluate(path: &str, output: &str, options: &ExportOptions) -> Result<(), &'s
     for layer in &script.layers {
         if layer.note.is_some() && !layer.path.is_empty() { scoped.insert(layer.path.as_str()); }
     }
-    let check = || Ok(());
     let (plan,sources) = crate::stream_io::plan(&script,root.as_path(),&limits,true,
         |name| open_local(name, !scoped.contains(name)), &check).map_err(|e|e.reason)?;
+
+    let _lease=crate::render_budget::reserve(plan.work.weighted_units)?;
+    check()?;
 
     // Stage alongside the explicitly named destination. A finished WAV is
     // linked in exactly once, without ever opening an existing target to write.
@@ -368,6 +373,9 @@ fn eval_args(recipe: &str, args: &[String]) -> Result<(), &'static str> {
 
 fn selftest() -> Result<(), &'static str> {
     crate::mcp::selftest_output_namespace()?;
+    crate::render_budget::selftest()?;
+    crate::mcp::selftest_stream_publication()?;
+    wave::selftest_output_geometry()?;
     resample::selftest()?;
     crate::analysis::selftest()?;
     crate::sample_root::selftest()?;
@@ -388,7 +396,7 @@ fn selftest() -> Result<(), &'static str> {
     let mut mix = audio::mixer(48000, 4)?;
     audio::layer(&mut mix, &restored, 1, 1000, -1000, 0)?;
     audio::layer(&mut mix, &restored, 1, 1000, 0, 0)?;
-    let (output, stats) = audio::finish(&mix);
+    let (output, stats) = audio::finish(&mix)?;
     assert!(output.samples[0] == 0 && output.samples[2] == 32767 && output.samples[3] == 20000);
     assert!(output.samples[4] == -32768 && output.samples[5] == -20000);
     assert!(stats.peak == 40000 && stats.clipped_samples == 2);
