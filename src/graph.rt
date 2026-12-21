@@ -305,7 +305,7 @@ impl StreamGraph {
     pub(crate) fn advance(
         &mut self, frames: usize, check: &impl Fn() -> Result<(), &'static str>,
         fill: impl FnOnce(&mut [Option<audio::Mix>]) -> Result<(), &'static str>,
-        emit: impl FnOnce(&[(i64, i64)]) -> Result<(), &'static str>,
+        emit: impl FnOnce(&[Option<audio::Mix>], usize) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         check()?;
         if frames == 0 || frames > self.capacity || frames > self.plan.frames - self.next {
@@ -339,8 +339,10 @@ impl StreamGraph {
             }
         }
         check()?;
-        let master = self.buffers[0].as_ref().ok_or("missing stream master")?;
-        emit(&audio::mix_frames(master)[..frames])?;
+        // All buffers now contain their actual authored, post-effect output.
+        // Sending a bus into its parent adds to the parent, not to the child.
+        // A sink can observe selected taps without changing any signal routes.
+        emit(&self.buffers, frames)?;
         self.next += frames;
         Ok(())
     }

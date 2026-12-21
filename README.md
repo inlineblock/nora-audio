@@ -19,6 +19,8 @@ examples are not a promise of `.norie` support in the v0.1.0 command-line releas
 - Render a full mix through bounded streamed MCP eval, including 16- and 24-bit
   FLAC within documented limits. Batch, sweep and CLI retain their own documented
   budgets. [Run and cancel a render](docs/stream-eval.md).
+- Export [selected stem WAVs](docs/stem-export.md) from one unchanged song graph,
+  including post-effect buses and live sidechains.
 - Build guitar and room effects from the same rack used for render, audition and
   parameter sweeps. [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md).
 

@@ -137,11 +137,21 @@ impl Source {
 
 #[unconfined]
 pub(crate) fn render(
-    script: &recipe::Recipe, mut ready: preflight::Plan, sources: &mut [Source],
+    script: &recipe::Recipe, ready: preflight::Plan, sources: &mut [Source],
     block: usize, check: impl Fn() -> Result<(), &'static str>,
     mut emit: impl FnMut(&[(i64, i64)]) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    if block == 0 || block > effects::MAX_BLOCK_FRAMES || sources.len() != ready.names.len() {
+    render_selected(script, ready, sources, block, &[0], check, |_, pcm| emit(pcm))
+}
+
+#[unconfined]
+pub(crate) fn render_selected(
+    script: &recipe::Recipe, mut ready: preflight::Plan, sources: &mut [Source],
+    block: usize, selected: &[usize], check: impl Fn() -> Result<(), &'static str>,
+    mut emit: impl FnMut(usize, &[(i64, i64)]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if block == 0 || block > effects::MAX_BLOCK_FRAMES || sources.len() != ready.names.len() ||
+        selected.is_empty() || selected.iter().any(|i| *i >= script.buses.len()) {
         return Err("invalid stream plan");
     }
     let mut reads = Reads { budget: READ_BYTES, flac_work: flac::STREAM_WORK, cache: flac::Cache::new() };
@@ -244,7 +254,14 @@ pub(crate) fn render(
                 }
             }
             Ok(())
-        }, |output| emit(output))?;
+        }, |buses, frames| {
+            for (sink, bus) in selected.iter().enumerate() {
+                check()?;
+                let mix = buses[*bus].as_ref().ok_or("missing stream tap")?;
+                emit(sink, &audio::mix_frames(mix)[..frames])?;
+            }
+            Ok(())
+        })?;
         position = end;
     }
     for source in sources {
