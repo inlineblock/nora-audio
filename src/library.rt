@@ -4,7 +4,8 @@
 use crate::{file_open, flac, instrument, master, preset};
 use crate::mcp::{Json, quoted};
 use crate::pattern_transform::{self, Op, Direction, Selection};
-use std::io::{Read, Write};
+use crate::mcp_queue::Ticket;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::RefPath;
 
@@ -18,11 +19,15 @@ type Check<T> = Result<T, &'static str>;
 
 // Noncryptographic content revision. No claim of authenticity or trust:
 // validate codec, declarations and all dependencies regardless of checksum.
-fn digest(data: &[u8]) -> u64 {
-    let mut hash = 14695981039346656037u64;
+const CONTENT_INIT: u64 = 14695981039346656037u64;
+
+fn digest_more(mut hash: u64, data: &[u8]) -> u64 {
     for b in data { hash = (hash ^ *b as u64).wrapping_mul(1099511628211); }
     hash
 }
+fn digest(data: &[u8]) -> u64 { digest_more(CONTENT_INIT,data) }
+
+fn audio_cap(name: &str) -> usize { crate::mcp::audio_container_limit(name) }
 
 pub(crate) fn kind(name: &str) -> Check<&'static str> {
     if file_open::instrument_name(name) { Ok("instrument") }
@@ -48,14 +53,21 @@ pub(crate) fn source(data: &[u8]) -> Check<&str> {
 #[unconfined]
 pub(crate) fn read(root: RefPath<'_>, name: &str, budget: usize) -> Check<Vec<u8>> {
     let cap = limit(kind(name)?).min(budget);
+    let (file,bytes)=open_resource(root,name,cap,false)?;
+    read_opened(file,bytes,cap)
+}
+
+#[unconfined]
+fn open_resource(root: RefPath<'_>, name: &str, cap: usize, artifact: bool) -> Check<(std::fs::File,u64)> {
     let path = root.join(name);
     let meta = std::fs::symlink_metadata(path.as_path()).map_err(|_| "missing library resource")?;
-    if !meta.file_type().is_file() || meta.nlink() != 1 { return Err("expected a private regular file, not a link"); }
+    let identity=audio_stamp(&meta,artifact)?;
     let file = std::fs::OpenOptions::new().read(true).custom_flags(file_open::read_flags(false)?)
         .open(path.as_path()).map_err(|_| "cannot open library resource")?;
     let info = file.metadata().map_err(|_| "cannot read library metadata")?;
-    if !info.file_type().is_file() || info.nlink() != 1 { return Err("expected a private regular file, not a link"); }
-    read_opened(file,info.len(),cap)
+    if audio_stamp(&info,artifact)?!=identity { return Err("resource changed before processing"); }
+    if info.len()==0 || info.len()>cap as u64 { return Err("empty, linked or oversized library resource"); }
+    Ok((file,info.len()))
 }
 
 #[unconfined]
@@ -76,9 +88,14 @@ pub(crate) fn legacy_pack(name: &str, file: std::fs::File, size: u64, get: bool,
 }
 
 #[unconfined]
+fn resource_file(root: RefPath<'_>, name: &str, readable: bool) -> Check<std::fs::File> {
+    std::fs::OpenOptions::new().read(readable).write(true).create_new(true).mode(0o600)
+        .open(root.join(name).as_path()).map_err(|_| "cannot stage resource")
+}
+
+#[unconfined]
 fn write(root: RefPath<'_>, name: &str, bytes: &[u8], durable: bool) -> Check<()> {
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-        .open(root.join(name).as_path()).map_err(|_| "cannot stage resource")?;
+    let mut file=resource_file(root,name,false)?;
     file.write_all(bytes).map_err(|_| "cannot write complete resource")?;
     // Disposable validation files never become live. Only sync published data.
     if durable { file.sync_all().map_err(|_| "cannot sync resource")?; }
@@ -110,7 +127,8 @@ fn list(root: RefPath<'_>, args: &Json) -> Check<String> {
         // Archive discovery only uses directory metadata. Indexed bundles
         // may greatly exceed the original whole-buffer pack size.
         if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() == 0
-            || (!matches!(tag,"pack"|"project") && meta.len() > limit(tag) as u64) { continue; }
+            || (!matches!(tag,"pack"|"project") &&
+                meta.len()>(if tag=="audio" { audio_cap(name) } else { limit(tag) }) as u64) { continue; }
         page.insert(pos, name.to_string());
         if page.len() > n+1 { let _ = page.pop(); }
     }
@@ -255,13 +273,19 @@ fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>
     let text = source(data)?;
     let deps = references(tag, text)?;
     let mut budget = PACK;
+    let mut audio_budget=crate::stream::READ_BYTES;
     for dep in deps {
         if let Some(names) = members {
             if !names.contains(&dep.as_str()) { return Err("undeclared pack dependency"); }
+        } else if file_open::source_name(&dep) {
+            let mut clip=open_audio(root,&dep,false)?;
+            if clip.bytes>audio_budget { return Err("audio dependencies exceed stream read budget"); }
+            audio_budget-=clip.bytes;
+            validate_recording(&mut clip.file,&dep,clip.bytes,None)?;
+            audio_unchanged(root,&dep,&clip)?;
         } else {
             let bytes = read(root, &dep, budget)?;
             budget -= bytes.len();
-            if file_open::source_name(&dep) { audio(&dep, &bytes)?; }
         }
     }
     if tag == "recipe" { crate::mcp::validate_recipe(root, text)?; }
@@ -298,9 +322,12 @@ fn protect(root: RefPath<'_>, target: &str) -> Check<()> {
     Ok(())
 }
 
-fn receipt(name: &str, bytes: &[u8], extra: &str) -> Check<String> {
+fn receipt_digest(name: &str, bytes: usize, hash: u64, extra: &str) -> Check<String> {
     Ok(format!("{{\"name\":{},\"kind\":{},\"bytes\":{},\"revision\":\"{:016x}\"{}}}",
-        quoted(name), quoted(kind(name)?), bytes.len(), digest(bytes), extra))
+        quoted(name), quoted(kind(name)?), bytes, hash, extra))
+}
+fn receipt(name: &str, bytes: &[u8], extra: &str) -> Check<String> {
+    receipt_digest(name,bytes.len(),digest(bytes),extra)
 }
 
 fn describe(name: &str, bytes: &[u8], get: bool) -> Check<String> {
@@ -318,8 +345,6 @@ fn describe(name: &str, bytes: &[u8], get: bool) -> Check<String> {
             }
             info.push_str(&format!(",\"members\":[{}]", entries.join(",")));
         }
-    } else if tag == "audio" {
-        audio(name, bytes)?;
     } else {
         let text = source(bytes)?;
         if get { info = format!(",\"text\":{}", quoted(text)); }
@@ -332,7 +357,10 @@ fn describe(name: &str, bytes: &[u8], get: bool) -> Check<String> {
 }
 
 fn checked_revision(args: &Json, bytes: &[u8]) -> Check<()> {
-    let revision = format!("{:016x}", digest(bytes));
+    checked_digest(args,digest(bytes))
+}
+fn checked_digest(args: &Json, hash: u64) -> Check<()> {
+    let revision = format!("{:016x}", hash);
     if args.field("revision") != Some(revision.as_str()) { return Err("missing or stale revision; read the resource again"); }
     Ok(())
 }
@@ -572,6 +600,219 @@ fn transform_events(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &
     receipt(name, next.as_bytes(), &fields(changed))
 }
 
+// Loose recordings share codec admission with the reader. The full content
+// digest stays compatible with old receipts, but no clip-sized allocation
+// is needed for a revision, transfer, or validation.
+type AudioStamp = [u64;8];
+#[derive(Drop)]
+struct LooseAudio { file: std::fs::File, bytes: usize, version: AudioStamp, artifact: bool }
+
+#[unconfined]
+fn audio_stamp(meta: &std::fs::Metadata, artifact: bool) -> Check<AudioStamp> {
+    // Nora may publish a named render alias linked to its opaque output.
+    // Assets and all other library sources still require exactly one name.
+    if !meta.file_type().is_file() || (meta.nlink()!=1 && !(artifact && meta.nlink()==2)) {
+        return Err("expected a private regular file, not a link");
+    }
+    Ok([meta.dev(),meta.ino(),meta.len(),meta.mtime() as u64,meta.mtime_nsec() as u64,
+        meta.ctime() as u64,meta.ctime_nsec() as u64,meta.nlink()])
+}
+
+#[unconfined]
+fn open_audio(root: RefPath<'_>, name: &str, artifact: bool) -> Check<LooseAudio> {
+    if !file_open::source_name(name) { return Err("WAV or FLAC asset must be a portable basename"); }
+    let (file,bytes)=open_resource(root,name,audio_cap(name),artifact)?;
+    let version=audio_stamp(&file.metadata().map_err(|_|"cannot stat opened recording")?,artifact)?;
+    if version[2]!=bytes { return Err("recording changed before processing"); }
+    Ok(LooseAudio { file,bytes:bytes as usize,version,artifact })
+}
+
+#[unconfined]
+fn audio_unchanged(root: RefPath<'_>, name: &str, clip: &LooseAudio) -> Check<()> {
+    let opened=clip.file.metadata().map_err(|_|"cannot recheck opened recording")?;
+    let path=std::fs::symlink_metadata(root.join(name).as_path()).map_err(|_|"recording changed during processing")?;
+    if audio_stamp(&opened,clip.artifact)?!=clip.version || audio_stamp(&path,clip.artifact)?!=clip.version {
+        return Err("recording changed during processing");
+    }
+    Ok(())
+}
+
+fn audio_check_ticket(ticket: Option<&Ticket>) -> Check<()> {
+    if let Some(t)=ticket { t.check()?; }
+    Ok(())
+}
+
+fn audio_commit(ticket: Option<&Ticket>) -> Check<()> {
+    if let Some(t)=ticket { t.commit()?; }
+    Ok(())
+}
+
+#[derive(Drop)]
+enum RecordingLayout { Wave(crate::wave::Layout), Flac(flac::Layout) }
+
+#[unconfined]
+fn recording_layout(file: &mut std::fs::File, name: &str, bytes: usize, ticket: Option<&Ticket>) -> Check<RecordingLayout> {
+    audio_check_ticket(ticket)?;
+    if file_open::flac_name(name) {
+        crate::mcp::read_flac_layout(file,bytes).map(RecordingLayout::Flac)
+    } else {
+        let mut budget=bytes;
+        crate::mcp::read_layout(file,bytes,&mut budget).map(RecordingLayout::Wave)
+    }
+}
+
+#[unconfined]
+fn validate_recording(file: &mut std::fs::File, name: &str, bytes: usize, ticket: Option<&Ticket>) -> Check<()> {
+    match recording_layout(file,name,bytes,ticket)? {
+        RecordingLayout::Flac(layout) => {
+            let mut work=flac::MAX_DECODE_WORK;
+            // An empty requested PCM window still checks every FLAC frame CRC
+            // and verifies the exact tail. Nothing proportional to duration survives.
+            let _=flac::decode_source_window(bytes,&layout,0,0,&mut work,&||audio_check_ticket(ticket),
+                |offset,buf|crate::mcp::read_flac_at(file,offset,buf))?;
+        },
+        RecordingLayout::Wave(layout) => {
+            // PCM16/24 admit every bit pattern; floats need the existing
+            // finite/headroom parser on each bounded frame-aligned window.
+            if matches!(&layout.format,crate::wave::Format::Float32) {
+                let mut start=0;
+                let mut budget=layout.sample_bytes;
+                let width=layout.frame_bytes();
+                while start<layout.frames() {
+                    audio_check_ticket(ticket)?;
+                    let frames=(layout.frames()-start).min(flac::IO_BYTES/width);
+                    let _=crate::mcp::read_clip(file,&layout,start,frames,&mut budget,crate::stream::WINDOW_BYTES,false)?;
+                    start+=frames;
+                }
+            }
+        },
+    }
+    audio_check_ticket(ticket)
+}
+
+#[unconfined]
+fn scan_recording(clip: &mut LooseAudio, mut target: Option<&mut std::fs::File>, ticket: Option<&Ticket>) -> Check<u64> {
+    audio_check_ticket(ticket)?;
+    clip.file.seek(SeekFrom::Start(0)).map_err(|_|"cannot seek recording")?;
+    let mut page=vec![0u8;flac::IO_BYTES.min(clip.bytes)];
+    let mut remaining=clip.bytes;
+    let mut hash=CONTENT_INIT;
+    while remaining!=0 {
+        audio_check_ticket(ticket)?;
+        let n=remaining.min(page.len());
+        let buffer=&mut page[..n];
+        clip.file.read_exact(buffer).map_err(|_|"recording changed or was truncated")?;
+        hash=digest_more(hash,buffer);
+        if let Some(output)=target.as_mut() {
+            output.write_all(buffer).map_err(|_|"cannot copy complete recording; check disk space")?;
+        }
+        remaining-=n;
+    }
+    audio_check_ticket(ticket)?;
+    Ok(hash)
+}
+
+pub(crate) fn cancellable_audio(args: &Json) -> bool {
+    matches!(args.field("action"),Some("get"|"inspect"|"create"|"replace"|"delete"|"export")) &&
+        args.field("name").map_or(false,file_open::source_name)
+}
+
+#[unconfined]
+fn loose_audio_read(root: RefPath<'_>, name: &str, args: &Json, ticket: Option<&Ticket>) -> Check<String> {
+    if !args.only(&["action","name"]) { return Err("unexpected read option"); }
+    let mut clip=open_audio(root,name,false)?;
+    validate_recording(&mut clip.file,name,clip.bytes,ticket)?;
+    let hash=scan_recording(&mut clip,None,ticket)?;
+    audio_unchanged(root,name,&clip)?;
+    receipt_digest(name,clip.bytes,hash,"")
+}
+
+#[unconfined]
+fn loose_audio_copy(root: RefPath<'_>, staging_root: RefPath<'_>, temp: &str, name: &str,
+    source_root: RefPath<'_>, from: &str, artifact: bool, previous: Option<&LooseAudio>,
+    action: &str, ticket: Option<&Ticket>) -> Check<String> {
+    let mut input=open_audio(source_root,from,artifact)?;
+    let dest=if action=="export" { staging_root.join(name) } else { root.join(name) };
+    let exists=if action=="export" { "cannot export; output must not exist" } else { "cannot create; resource must not exist" };
+    if action!="replace" {
+        match std::fs::symlink_metadata(dest.as_path()) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
+            _=>return Err(exists),
+        }
+    }
+    let _=recording_layout(&mut input.file,from,input.bytes,ticket)?;
+    let pending=staging_root.join(temp);
+    audio_check_ticket(ticket)?;
+    let mut stage=resource_file(staging_root,temp,true)?;
+    let prepared=(|| -> Check<u64> {
+        let hash=scan_recording(&mut input,Some(&mut stage),ticket)?;
+        audio_unchanged(source_root,from,&input)?;
+        // Decode only the frames needed to prove format integrity, from
+        // the private recording that will actually be published.
+        validate_recording(&mut stage,name,input.bytes,ticket)?;
+        stage.sync_all().map_err(|_|"cannot sync recording file")?;
+        audio_unchanged(source_root,from,&input)?;
+        if let Some(p)=previous { audio_unchanged(root,name,p)?; }
+        audio_commit(ticket)?;
+        Ok(hash)
+    })();
+    drop(stage);
+    let result=prepared.and_then(|hash| {
+        if action=="replace" {
+            std::fs::rename(pending.as_path(),dest.as_path()).map_err(|_|"cannot replace resource")?;
+        } else {
+            std::fs::hard_link(pending.as_path(),dest.as_path()).map_err(|_|exists)?;
+        }
+        receipt_digest(name,input.bytes,hash,if action=="export" { ",\"exported\":true" } else { "" })
+    });
+    let _=std::fs::remove_file(pending.as_path());
+    result
+}
+
+#[unconfined]
+fn change_audio(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &Json,
+    action: &str, name: &str, ticket: Option<&Ticket>) -> Check<String> {
+    audio_check_ticket(ticket)?;
+    if action=="export" {
+        if !args.only(&["action","name"]) { return Err("unexpected transfer option"); }
+        let temp=format!(".nora-{}.part",crate::mcp::job_id()?);
+        return loose_audio_copy(root,outputs,&temp,name,root,name,false,None,action,ticket);
+    }
+    let prior=if action=="create" { None } else {
+        let mut prior=open_audio(root,name,false)?;
+        let hash=scan_recording(&mut prior,None,ticket)?;
+        checked_digest(args,hash)?;
+        audio_unchanged(root,name,&prior)?;
+        Some(prior)
+    };
+    if action=="delete" {
+        if !args.only(&["action","name","revision"]) { return Err("unexpected delete option"); }
+        protect(root,name)?;
+        audio_unchanged(root,name,prior.as_ref().ok_or("missing recording revision")?)?;
+        audio_commit(ticket)?;
+        std::fs::remove_file(root.join(name).as_path()).map_err(|_|"cannot delete resource")?;
+        return Ok(format!("{{\"deleted\":{}}}",quoted(name)));
+    }
+    if action=="create" {
+        if !args.only(&["action","name","text","from","artifact"]) { return Err("unexpected create option"); }
+    } else if !args.only(&["action","name","text","from","artifact","revision"]) { return Err("unexpected replace option"); }
+    if args.get("text").is_some() { return Err("audio requires from or artifact, not text"); }
+    match (args.field("from"),args.field("artifact")) {
+        (Some(from),None) => {
+            if !file_open::source_name(from) || file_open::wav_name(from)!=file_open::wav_name(name) {
+                return Err("use an existing recording with the same container");
+            }
+            loose_audio_copy(root,scratch,"pending",name,root,from,false,prior.as_ref(),action,ticket)
+        },
+        (None,Some(handle)) => {
+            if !file_open::wav_name(name) { return Err("output artifact requires a WAV destination"); }
+            let from=crate::mcp::artifact_name(handle)?;
+            loose_audio_copy(root,scratch,"pending",name,outputs,&from,true,prior.as_ref(),action,ticket)
+        },
+        _ => Err("audio requires exactly one of from or artifact"),
+    }
+}
+
 const GLOBAL_LOCK: &str = ".nora-library-lock";
 const PATTERN_LOCK_PREFIX: &str = ".nora-pattern-lock-";
 
@@ -657,26 +898,17 @@ fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &
             return receipt(name, &current, ",\"exported\":true");
         }
     }
-    let bytes = if tag == "audio" {
-        if args.get("text").is_some() { return Err("audio requires from, not text"); }
-        let from = args.field("from").ok_or("audio requires from")?;
-        if !file_open::source_name(from) || file_open::wav_name(from) != file_open::wav_name(name) {
-            return Err("use an existing recording with the same container");
-        }
-        read(root, from, AUDIO)?
-    } else {
-        if args.get("from").is_some() { return Err("use text, not from"); }
-        let text = args.field("text").ok_or("expected source text")?;
-        if text.is_empty() || text.len() > limit(tag).min(2 * TEXT) { return Err("empty or oversized source"); }
-        if tag == "pack" {
-            let bytes = bundle(root, text)?;
-            let pack = unpack(&bytes)?;
-            if name != format!("{}.norp", pack.spec.name) { return Err("pack filename must match pack name"); }
-            if previous.map_or(false, |version| version >= pack.spec.numbers) { return Err("increase the pack version"); }
-            stage(staging.as_path(), &pack, false)?;
-            bytes
-        } else { text.as_bytes().to_vec() }
-    };
+    if args.get("from").is_some() { return Err("use text, not from"); }
+    let text = args.field("text").ok_or("expected source text")?;
+    if text.is_empty() || text.len() > limit(tag).min(2 * TEXT) { return Err("empty or oversized source"); }
+    let bytes = if tag == "pack" {
+        let bytes = bundle(root, text)?;
+        let pack = unpack(&bytes)?;
+        if name != format!("{}.norp", pack.spec.name) { return Err("pack filename must match pack name"); }
+        if previous.map_or(false, |version| version >= pack.spec.numbers) { return Err("increase the pack version"); }
+        stage(staging.as_path(), &pack, false)?;
+        bytes
+    } else { text.as_bytes().to_vec() };
     if tag != "pack" { validate(root, name, &bytes, None)?; }
     write(scratch, "pending", &bytes, true)?;
     if action == "create" {
@@ -706,8 +938,8 @@ fn transaction(root: RefPath<'_>, pattern: Option<&str>, apply: impl FnOnce(RefP
 }
 
 #[unconfined]
-pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args: &Json) -> Check<String> {
-    for key in ["name", "kind", "text", "revision", "from", "after", "q"] {
+pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args: &Json, ticket: Option<&Ticket>) -> Check<String> {
+    for key in ["name", "kind", "text", "revision", "from", "artifact", "after", "q"] {
         if args.get(key).is_some() && args.field(key).is_none() { return Err("expected string option"); }
     }
     let action = args.field("action").ok_or("expected library action")?;
@@ -728,6 +960,13 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args:
         });
     }
     let tag = kind(name)?;
+    if cancellable_audio(args) {
+        if matches!(action,"get"|"inspect") { return loose_audio_read(root,name,args,ticket); }
+        if !writable { return Err("read-only library; host must set --writable-assets to enable writes"); }
+        audio_check_ticket(ticket)?;
+        return transaction(root,None,|scratch|change_audio(root,outputs,scratch,args,action,name,ticket));
+    }
+    if tag=="audio" && action=="import" { return Err("import requires a staged .norp pack; use create with from or artifact for loose audio"); }
     if action == "get" || action == "inspect" {
         if !args.only(&["action", "name"]) { return Err("unexpected read option"); }
         if matches!(tag,"pack"|"project") { return crate::archive::inspect_bundle(root,name,action == "get"); }

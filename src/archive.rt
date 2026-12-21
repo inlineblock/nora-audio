@@ -601,13 +601,10 @@ fn reserve_edition(root: RefPath<'_>, target: &str, title: &Header<'_>, lim: &Li
 }
 
 #[unconfined]
-fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, manifest: &str, lim: &Limits,
+fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, raw: &mut impl BufRead, lim: &Limits,
     replace: Option<(&str,[u32;3])>) -> Check<(File, u64, String)> {
-    if !file_open::scoped_name(manifest,".txt") { return Err("archive manifest must be a scoped .txt resource"); }
-    let (source,n) = open_file(root,manifest,lim.manifest)?;
-    let mut raw = BufReader::new(source.take(n));
     let mut text = Vec::new();
-    if !line(&mut raw,&mut text)? { return Err("empty archive manifest"); }
+    if !line(raw,&mut text)? { return Err("empty archive manifest"); }
     let title = header(library::source(&text)?)?;
     let extension = suffix(name)?;
     if (extension == ".norie") != title.entry.is_some() { return Err("archive filename does not match manifest"); }
@@ -638,7 +635,7 @@ fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, manifest: &
     let mut selected = PACK;
     let mut previous = String::new();
     let mut buf = vec![0u8;WIDTH];
-    while line(&mut raw,&mut text)? {
+    while line(raw,&mut text)? {
         let t = library::source(&text)?.trim();
         if t.is_empty() || t.starts_with("#") { continue; }
         let r = row(t)?;
@@ -682,9 +679,23 @@ fn stage_bundle(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, manifest: &
 }
 
 #[unconfined]
-fn archive_create(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, manifest: &str, lim: &Limits,
+fn archive_create(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &Json, lim: &Limits,
     replace: Option<(&str,[u32;3])>) -> Check<String> {
-    let (mut staged,size,target) = stage_bundle(root,scratch,name,manifest,lim,replace)?;
+    let (mut staged,size,target) = match (args.get("manifest"),args.get("text")) {
+        (Some(_),None) => {
+            let manifest = args.field("manifest").ok_or("expected manifest basename")?;
+            if !file_open::scoped_name(manifest,".txt") { return Err("archive manifest must be a scoped .txt resource"); }
+            let (source,n) = open_file(root,manifest,lim.manifest)?;
+            stage_bundle(root,scratch,name,&mut BufReader::new(source.take(n)),lim,replace)?
+        },
+        (None,Some(_)) => {
+            let src = args.field("text").ok_or("expected inline archive manifest text")?;
+            if src.is_empty() { return Err("empty archive manifest"); }
+            if src.len() as u64 > lim.manifest { return Err("archive manifest exceeds configured byte limit"); }
+            stage_bundle(root,scratch,name,&mut src.as_bytes(),lim,replace)?
+        },
+        _ => return Err("supply exactly one of manifest (.txt basename) or text (inline manifest)"),
+    };
     let index = read_index(&mut staged,size,lim)?;
     let info = check_metadata(&mut staged,&index,&target)?;
     staged.sync_all().map_err(|_| "cannot sync archive file")?;
@@ -788,9 +799,8 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, scratch: Option<RefPa
     let _ = suffix(name)?;
     let lim = limits()?;
     if action == "archive_create" {
-        if !args.only(&["action","name","manifest"]) { return Err("unexpected archive_create option"); }
-        let manifest = args.field("manifest").ok_or("expected manifest basename")?;
-        return archive_create(root,scratch.ok_or("archive create requires write access")?,name,manifest,&lim,None);
+        if !args.only(&["action","name","manifest","text"]) { return Err("unexpected archive_create option"); }
+        return archive_create(root,scratch.ok_or("archive create requires write access")?,name,args,&lim,None);
     }
     if matches!(action,"archive_retire"|"archive_restore") {
         let _=scratch.ok_or("archive move requires write access")?;
@@ -812,12 +822,11 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, scratch: Option<RefPa
     let (info,notes) = header_info(&mut file,&index,name,&mut head)?;
     match action {
         "archive_replace" => {
-            if !args.only(&["action","name","revision","manifest"]) { return Err("unexpected archive_replace option"); }
+            if !args.only(&["action","name","revision","manifest","text"]) { return Err("unexpected archive_replace option"); }
             let stage=scratch.ok_or("archive replace requires write access")?;
             guard_revision(&file,name,args)?;
             let prior=header(library::source(&head)?)?;
-            let manifest=args.field("manifest").ok_or("expected manifest basename")?;
-            archive_create(root,stage,name,manifest,&lim,Some((prior.name,version_numbers(prior.version)?)))
+            archive_create(root,stage,name,args,&lim,Some((prior.name,version_numbers(prior.version)?)))
         },
         "archive_inspect" => {
             if !args.only(&["action","name","member","retired"]) { return Err("unexpected archive_inspect option"); }

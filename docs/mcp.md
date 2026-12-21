@@ -1,21 +1,28 @@
 # Nora MCP
 
+New to Nora? Start with the [agent quickstart](agent-quickstart.md).
+
 Run nora mcp --assets /absolute/inputs --outputs /absolute/renders as a
 stdio MCP server. Use separate, existing directories controlled by the host.
 Do not give an untrusted local process write access to either directory or
 their parents. MCP callers cannot choose a filesystem root. Paths in tools
-and layer lines are flat WAV, FLAC or .nori basenames, with ASCII letters, digits,
+and layer lines use scoped Nora-resource or audio basenames with ASCII letters, digits,
 dots, underscores and hyphens. The first character must be alphanumeric.
 Assets must be regular files, not symlinks; output files are create-only.
 Successful renders return measured metadata and scoped handles. Preview requests return bounded, sample-exact WAV audio content separately from text metadata.
 
 - nora_spec(): running CLI recipe reference and MCP-specific limits.
-- nora_assets(kind?, after?, limit?): page through audio (default) or instrument basenames.
+- nora_assets(kind?, after?, limit?): page through audio (default), instrument or effect basenames.
+  Use nora_library with list for patterns, recipes, notes and indexed archives.
 - nora_inspect(asset | artifact): audio format, sample count and amplitude statistics,
   or the note and velocity ranges and take counts of an [instrument](instruments.md).
-- nora_eval(recipe, output?, format?, channels?): inline recipe with asset basenames;
-  one or two output channels (stereo by default). Returns a job ID,
-  reader handle and local filename.
+- nora_preflight(recipe | recipe_file, format?, channels?, stems?): same source
+  and graph checks as streaming eval without rendering or publishing.
+- nora_eval(recipe | recipe_file, output?, format?, channels?): one or two output
+  channels (stereo by default). Returns a job ID, reader handle and local filename.
+  Optional [stems](stem-export.md) or [reel](reels.md) use the same source.
+- nora_library(action, ...): scoped resources, revisioned pattern edits and
+  [indexed projects](indexed-archives.md). The host must allow asset writes.
 - nora_preview(asset | artifact, start_frame, frame_count): sample-exact WAV
   content and range metadata; up to 192,000 PCM bytes per response. At 48 kHz
   stereo, this is one second. The audio block is separate from text.
@@ -29,7 +36,16 @@ Successful renders return measured metadata and scoped handles. Preview requests
 
 Example eval arguments:
 
-    {"recipe":"mix 48000 48000\nlayer tackle.wav 0 850 0 240\n","channels":1}
+    {"recipe":"mix 48000 48000\nlayer take.wav 0 850 0 240\n","channels":1}
+
+For a saved recipe, use `{"recipe_file":"Session.nora"}` in either
+`nora_preflight` or `nora_eval`. Supply exactly one of `recipe` (inline
+text) or `recipe_file` (a portable, existing .nora basename within the
+asset root). The reader accepts a bounded regular file, not a link,
+archive member, output file, remote URL or arbitrary path. It reads
+again for each call; preflight does not pin the source or dependencies.
+Use a stable read-only snapshot if other processes are editing a project.
+Batch and sweep still take inline recipes.
 
 Pass the returned `handle` (starts with `nora-output:`) as the `artifact`
 argument to a reader such as `nora_preview`. The returned `artifact` **field**
@@ -40,23 +56,22 @@ data, not another audio copy. Mono preview retains one channel and the same
 frame range. A/B still requires matching channel layouts.
 
 Each line is UTF-8 JSON-RPC 2.0. The server negotiates MCP 2025-11-25 or
-2025-06-18 and advertises only implemented tools. It processes one request
-at a time, does not spawn processes, and rejects oversized input. Per
-request: 96 KiB protocol frame, 64 KiB recipe, 16 MiB of encoded reads per
-input asset for a render, 48 MiB total unique asset reads and 48 MiB decoded
-resident payload, and at most 2,880,000 output frames per recipe. Header
-scans and window reads use the same validated RIFF layout as CLI. WAV
-containers up to 512 MiB may be discovered and seek-previewed where their
-declared sample layout fits the frame limit. A whole-file analysis may require
-selecting a range; inspect falls back to format/duration metadata when an
-asset exceeds the full-metering budget. Format support and file delivery limits
-are described in [WAV masters](masters.md).
-The batch also enforces cumulative source, DSP and output frame limits. MCP roots stay fixed
-for the process lifetime. Processes can run concurrently in a trusted shared
-output directory: each render has a unique ID, is staged in that directory,
-and published without replacing an existing file. Optional aliases are hard
-links to the same complete render. Handles are only valid in their configured
-output scope. For heavier jobs use a trusted CLI invocation.
+2025-06-18 and advertises only implemented tools. A request line is
+limited to 96 KiB, and recipe source (inline or local) to 64 KiB.
+Ordinary streaming eval admits up to 28,800,000 output frames subject to
+work, source, output and memory budgets. CLI, batch and sweep have separate
+limits. MCP batch and sweep cap combined output at 2,880,000 frames.
+Scoped WAV containers up to 512 MiB may be discovered and seek-previewed
+where declared sample layout fits the frame limit. Whole-file analysis may
+need a selected range; inspect falls back to format and duration when an
+asset exceeds the full-metering budget. See [WAV masters](masters.md),
+[streamed evaluation](stream-eval.md) and [source limits](ingest.md).
+
+Processes can run concurrently in a trusted output directory. Each render
+has a unique ID, stages privately in that directory, and publishes without
+replacing a file. Optional aliases share the same complete render data.
+A handle is valid only in its configured output root. The host chooses CPU,
+memory and disk limits across processes.
 
 Run the contract test with NORA=/path/to/compiled/nora python3
 tools/test_mcp.py, and NORA=/path/to/compiled/nora python3
@@ -73,7 +88,7 @@ audio content blocks, not text or a JSON metadata field.
 
 `nora_preflight({"recipe":"...","channels":1,"format":"pcm24"})` uses the
 normal parser and shared layer/routing admission checks, opening scoped
-WAV headers only. It writes no output, reads no sample payload, and
+WAV/FLAC headers. It writes no output, reads no sample payload, and
 binds no room processors. Use it after composing a nontrivial recipe
 or before making several renders that share a timeline.
 
@@ -126,8 +141,9 @@ Send initialization before tools. Wait for a render handle before sending
 a request that uses it. Independent renders run in at most two slots per
 process. Asset inspection and recipe preflight have a separate slot.
 Named WAV writes keep their relative order. Output inventory, artifact
-reads and library operations wait for prior requests and form a barrier
-to later requests. The host must separately limit concurrent Nora processes;
+reads and most library operations form a barrier. Indexed archive metadata
+reads use the metadata lane. Adjacent disjoint pattern edits can overlap
+without letting renders or metadata cross that block. The host must separately limit concurrent Nora processes;
 the per-process queue is not a machine-wide limit.
 
 The server queues at most 32 render or exclusive requests and 16 metadata

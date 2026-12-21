@@ -27,8 +27,9 @@ cp "$T/out/Click-Study.norp" "$T/receiver/"
 For an agent, start `nora mcp --assets DIR --outputs OTHER_DIR` and call
 `nora_library` with exactly the same JSON. The host, not the agent, enables
 mutations with a trailing `--writable-assets`. Use an imported directory as
-the asset root of the next MCP session. Read a session with `get` and pass
-its text to `nora_preflight` then `nora_eval`. Audition clips with `nora_preview`.
+the asset root of the next MCP session. Use its existing `.nora` basename
+as `recipe_file` in `nora_preflight` and `nora_eval`. Audition clips with
+`nora_preview`. See the [agent quickstart](agent-quickstart.md).
 
 ## Resource operations
 
@@ -42,6 +43,16 @@ its text to `nora_preflight` then `nora_eval`. Audition clips with `nora_preview
 - `{"action":"create","name":"soft.nore","text":"effect 1\ngain 0:700\n"}`
   creates a resource. To copy audio, use `"from":"take.wav"` instead of text,
   with the same extension as the target. Stage new recordings inside the root.
+  For a WAV Nora has rendered into the separate outputs directory, pass its
+  returned handle using `"artifact":"nora-output:…"` instead of `from`.
+  Do not send the rendered filename, a path, or both options. The published
+  output and any named output alias stay unchanged; the new asset is an
+  independent byte-for-byte file. Use the same flow with the current
+  destination revision to replace an existing asset.
+  Loose WAV transfers use the existing WAV container and codec bounds, not
+  the older legacy pack's 16 MiB member limit. Native FLAC keeps its existing
+  encoded size limit. These operations validate and hash the bytes in bounded
+  blocks, return the same content revision, and don't return PCM over MCP.
 - To update, use `replace` with the complete new text or audio source and the
   current `revision` from get. To delete use only action, name and revision.
   Stale edits fail. Deletes refuse current source references and never cascade.

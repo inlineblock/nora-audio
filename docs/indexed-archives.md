@@ -89,16 +89,23 @@ ledger intact.
 
 | Action | Options (plus `name`) | Result |
 | --- | --- | --- |
-| `archive_create` | `manifest`, scoped UTF-8 .txt in the asset root | New file in the asset root, never replace |
+| `archive_create` | `manifest` (scoped UTF-8 .txt in assets) or inline `text` | New file in the asset root, never replace |
 | `archive_inspect` | optional `member` or `retired:true` | Title, count, local revision and index-selected metadata; no audio |
 | `archive_members` | `offset` default 0, `limit` default 32, max 64 | Data-free member page + `next_offset` |
 | `archive_get_notes` | none | `{name,bytes,text}` from the declared and checksummed Markdown only; no files written |
 | `archive_extract` | `member`, exact scoped name | Checksummed selected member written to outputs, no overwrite |
 | `archive_export` | none | Checksummed whole archive written to outputs, no overwrite |
 | `archive_import` | none | Validated new directory at `NAME-VERSION` under assets |
-| `archive_replace` | current `revision`, `manifest` | Validate and publish strictly newer `NAME-VERSION.norp/.norie`, no overwrite. Previous version stays. |
+| `archive_replace` | current `revision` and one of `manifest` or `text` | Validate and publish strictly newer `NAME-VERSION.norp/.norie`, no overwrite. Previous version stays. |
 | `archive_retire` | current `revision` | Move one edition into this root's private retirement folder. |
 | `archive_restore` | retired `revision` | Move that edition back, only if the active name is free. |
+
+For a short manifest, an agent can pass its UTF-8 contents directly in
+`text`. Send either `text` or the existing `manifest` basename, not both.
+Inline text must fit within the same MCP request framing and host manifest
+limits. For a larger manifest, use the scoped .txt file. Both inputs use the
+same parser, order, dependency and rights checks; a matching manifest writes
+the same archive bytes. Inline text is not saved as a separate resource.
 
 Use the revision from `inspect` or `archive_inspect` with the exact name.
 It is a local stale-write guard built from opened-file metadata, not a
