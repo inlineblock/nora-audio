@@ -667,7 +667,7 @@ fn recording_layout(file: &mut std::fs::File, name: &str, bytes: usize, ticket: 
 }
 
 #[unconfined]
-fn validate_recording(file: &mut std::fs::File, name: &str, bytes: usize, ticket: Option<&Ticket>) -> Check<()> {
+pub(crate) fn validate_recording(file: &mut std::fs::File, name: &str, bytes: usize, ticket: Option<&Ticket>) -> Check<()> {
     match recording_layout(file,name,bytes,ticket)? {
         RecordingLayout::Flac(layout) => {
             let mut work=flac::MAX_DECODE_WORK;
@@ -952,16 +952,16 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args:
     let name = args.field("name").ok_or("expected library name")?;
     if crate::archive::action(action) {
         if crate::archive::read_only(action) {
-            return crate::archive::run(root, outputs, None, args, action, name);
+            return crate::archive::run(root, outputs, None, args, action, name, ticket);
         }
         if !writable { return Err("read-only library; host must set --writable-assets to enable writes"); }
         // These read a stable immutable container and publish only under the
         // separate outputs root; disjoint exports need no asset writer lock.
         if matches!(action, "archive_extract" | "archive_export") {
-            return crate::archive::run(root, outputs, None, args, action, name);
+            return crate::archive::run(root, outputs, None, args, action, name, ticket);
         }
         return transaction(root, None, |scratch| {
-            crate::archive::run(root, outputs, Some(scratch), args, action, name)
+            crate::archive::run(root, outputs, Some(scratch), args, action, name, ticket)
         });
     }
     let tag = kind(name)?;

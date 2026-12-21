@@ -12,7 +12,9 @@ is not verified.
   example with a playable master.
 - **Author with MCP:** [Start a session from scratch](docs/agent-quickstart.md).
   Preflight and render a saved recipe by name, materialize a rendered WAV by
-  handle, and build a portable project with an inline manifest.
+  handle, and build a portable project. Use inline manifest text to avoid
+  staging a new file; prefer the basename when the exact manifest is already
+  saved, especially for a large archive.
 - **Open a project:** [Self-host the MIT read-only viewer](studio/README.md), or
   [try the hosted demo](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry).
   The standalone viewer opens local files without uploading them. It plays an
@@ -28,10 +30,14 @@ is not verified.
   without changing other notes on the same bus. [Run the generated pack lesson](docs/library.md).
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
+- [Bring selected resources and their dependencies into an existing project](docs/indexed-archives.md#reuse-selected-resources-in-an-open-project).
 - Render a full mix through bounded streamed MCP eval. Nora reads PCM16,
   PCM24 and float32 WAV plus native mono/stereo 16-/24-bit FLAC. Full renders,
   stems and audition outputs are WAV; Nora does not export FLAC, MP3 or AAC.
   [Input formats](docs/ingest.md) · [Run and cancel a render](docs/stream-eval.md).
+- Measure [whole programmes or selected ranges](docs/mcp.md) without
+  rendering them again. Integrated loudness is available at 44.1, 48 and
+  96 kHz; true peak is available at 48 and 96 kHz. Long analyses are cancellable.
 - Export [selected stem WAVs](docs/stem-export.md) from one unchanged song graph,
   including post-effect buses and live sidechains.
 - Build guitar and room effects from the same rack used for render, audition and
@@ -47,7 +53,15 @@ JSONL traffic, latency and peak resident memory on pinned source cuts. Those
 results are workload-specific; they do not imply every current operation is
 faster than v0.1.0 or measure hosted service performance.
 
-The released x86-64 Linux binary rendered 128 distinct takes with the same PCM
+For one six-second, 580-note generated fixture on Linux source
+[`5afe26a`](https://github.com/inlineblock/nora-audio/commit/5afe26ad4a7a2d940a2606a9522d3532674d54ea),
+preflight plus render sent **245 request bytes by saved recipe name** versus
+**54,915 bytes with the recipe inline**. Both returned 1,479 reply bytes and
+the same WAV byte for byte. This compares an existing saved recipe to
+resending its text; it excludes one-time discovery and is not a timing or
+model-token measurement.
+
+The historical v0.1.0 x86-64 Linux release rendered 128 distinct takes with the same PCM
 per take across 1, 4, 16 and 64 parallel clients. With one client, typed sweeps
 used **82% less MCP wire traffic** than separate calls (30,792 vs 174,904 UTF-8
 bytes). At 16 clients, recipe batches finished in **69.45 ms median** with

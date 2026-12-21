@@ -1,6 +1,7 @@
 // Shared indexed streaming container for reusable packs and editable projects.
 // No caller-supplied host paths, decompression, audio payloads in JSON, or mmap.
 use crate::{file_open, library, mcp::{self, Json, quoted}};
+use crate::mcp_queue::Ticket;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -792,9 +793,394 @@ fn archive_move(root: RefPath<'_>, name: &str, restore: bool, lim: &Limits, args
         quoted(name),!restore,quoted(&archive_revision(&file,name)?)))
 }
 
+// Select a bounded section from an immutable indexed pack for a flat asset
+// root. Never expose the unredacted canonical rows in an MCP reply.
+const SOURCE_RIGHTS: &str = ".nora-source-rights";
+
+#[derive(Drop)]
+struct Chosen {
+    member: Entry, tag: &'static str,
+    existing: Option<String>, known_rights: bool,
+}
+
+#[derive(Drop)]
+struct Selection { roots: Vec<String>, items: Vec<Chosen>, bytes: u64 }
+
+pub(crate) fn cancellable_selection(args: &Json) -> bool {
+    args.field("action")==Some("archive_import") && args.get("members").is_some()
+}
+
+fn selection_check(ticket: Option<&Ticket>) -> Check<()> {
+    if let Some(t)=ticket { t.check()?; }
+    Ok(())
+}
+
+#[unconfined]
+fn canonical_selected(file: &mut File, index: &Index, head: &[u8], e: &Entry) -> Check<String> {
+    let mut rows=manifest_rows(file,index,head,&e.name)?;
+    let mut buf=Vec::new();
+    let _=item(file,&mut rows,head,e,&mut buf)?;
+    library::source(&buf).map(str::to_string)
+}
+
+#[unconfined]
+fn selected_members(file: &mut File, index: &Index, head: &[u8], args: &Json, ticket: Option<&Ticket>) -> Check<Selection> {
+    let Some(Json::Array(values))=args.get("members") else { return Err("selection needs member basenames"); };
+    if values.is_empty() { return Err("selection needs at least one member"); }
+    let mut names=std::collections::BTreeMap::new();
+    let mut roots=Vec::with_capacity(values.len());
+    for value in values {
+        selection_check(ticket)?;
+        let Json::String(key)=value else { return Err("selection members must be basenames"); };
+        let key=key.as_str();
+        let tag=library::kind(key)?;
+        if !matches!(tag,"audio"|"instrument"|"effect"|"pattern") {
+            return Err("select an instrument, effect, pattern or recording; use whole import for projects");
+        }
+        let lower=key.to_ascii_lowercase();
+        if names.contains_key(&lower) { return Err("duplicate selection member"); }
+        let e=look(file,index,key)?;
+        roots.push(e.name.clone());
+        names.insert(lower,(e,tag));
+    }
+
+    // In this edition instruments and effect presets reference recordings;
+    // patterns and recordings have no imports. No project recipe or merge
+    // is silently rewritten. An unexpected dependency type fails closed.
+    let mut sources=std::collections::BTreeSet::new();
+    for key in &roots {
+        selection_check(ticket)?;
+        let (e,tag)=names.get(&key.to_ascii_lowercase()).ok_or("missing selected member")?;
+        let _=canonical_selected(file,index,head,e)?;
+        if *tag=="audio" {
+            if e.bytes>mcp::audio_container_limit(&e.name) as u64 { return Err("selected recording exceeds the existing loose codec bound"); }
+            signature(file,e)?;
+            continue;
+        }
+        if e.bytes>library::limit(tag) as u64 { return Err("selected text exceeds Nora resource bound"); }
+        seek(file,e.offset)?;
+        let mut body=vec![0u8;e.bytes as usize];
+        read(file,&mut body)?;
+        if sum(FNV_INIT,&body)!=e.hash { return Err("selected text checksum mismatch"); }
+        for dep in library::references(tag,library::source(&body)?)? {
+            if !file_open::source_name(&dep) { return Err("selection dependency must be a scoped recording"); }
+            sources.insert(dep);
+        }
+    }
+    for dep in sources {
+        selection_check(ticket)?;
+        let lower=dep.to_ascii_lowercase();
+        if let Some((e,_))=names.get(&lower) {
+            if e.name!=dep { return Err("selection names must match exact case"); }
+            continue;
+        }
+        let e=look(file,index,&dep)?;
+        if e.bytes>mcp::audio_container_limit(&e.name) as u64 { return Err("selected recording exceeds the existing loose codec bound"); }
+        let _=canonical_selected(file,index,head,&e)?;
+        signature(file,&e)?;
+        names.insert(lower,(e,"audio"));
+    }
+
+    let mut items:Vec<Chosen>=names.into_iter().map(|(_,(member,tag))|
+        Chosen { member,tag,existing:None,known_rights:false }).collect();
+    // Publish recordings before patterns and selected instruments/effects
+    // so the first playable reference can never point at an absent leaf.
+    items.sort_by_key(|item|item.tag!="audio");
+    Ok(Selection { roots, items,bytes:0 })
+}
+
+#[unconfined]
+fn verify_working_manifest(root: RefPath<'_>, filename: &str, lim: &Limits, file: &mut File,
+    index: &Index, head: &[u8], plan: &Selection, ticket: Option<&Ticket>) -> Check<()> {
+    if !occupied(root.join(filename).as_path())? { return Ok(()); }
+    let (ledger,len)=open_file(root,filename,lim.manifest)?;
+    let mut scan=BufReader::new(ledger.take(len));
+    let mut buf=Vec::new();
+    if !line(&mut scan,&mut buf)? { return Err("working ledger has no header"); }
+    let title=library::source(&buf)?;
+    if filename=="MANIFEST.txt" { let _=header(title)?; }
+    else if !title.starts_with("pack 1 ") { return Err("working legacy ledger has no valid header"); }
+    let chosen:std::collections::BTreeMap<String,&Entry>=plan.items.iter()
+        .map(|item|(item.member.name.to_ascii_lowercase(),&item.member)).collect();
+    let mut seen=std::collections::BTreeSet::new();
+    while line(&mut scan,&mut buf)? {
+        selection_check(ticket)?;
+        let body=library::source(&buf)?.trim();
+        if body.is_empty() || body.starts_with('#') { continue; }
+        let r=row(body)?;
+        let folded=r.name.to_ascii_lowercase();
+        if let Some(e)=chosen.get(&folded) {
+            if r.name!=e.name || !seen.insert(folded) || normalized(&r)!=canonical_selected(file,index,head,e)? {
+                return Err("selection conflicts with working source-rights metadata");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn rights_registry(folder: RefPath<'_>, create: bool) -> Check<bool> {
+    if create {
+        match std::fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(())=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(_)=>return Err("cannot create source-rights directory"),
+        }
+    }
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.file_type().is_dir() && (meta.mode()&0o077)==0=>Ok(true),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound && !create=>Ok(false),
+        _=>Err("source-rights directory must be a private real directory"),
+    }
+}
+
+fn authority(canonical: &str, entry: &Entry) -> String {
+    format!("{:016x} {}\n{}",entry.hash,entry.bytes,canonical)
+}
+
+#[unconfined]
+fn existing_source_rights(root: RefPath<'_>, basename: &str, want: &str) -> Check<bool> {
+    if !occupied(root.join(basename).as_path())? { return Ok(false); }
+    let (mut f,n)=open_file(root,basename,(TEXT_LINE+64) as u64)?;
+    if n!=want.len() as u64 { return Err("selection source-rights record disagrees"); }
+    let mut bytes=vec![0u8;want.len()];
+    read(&mut f,&mut bytes)?;
+    if bytes.as_slice()!=want.as_bytes() { return Err("selection source-rights record disagrees"); }
+    Ok(true)
+}
+
+#[unconfined]
+fn same_existing(root: RefPath<'_>, file: &mut File, e: &Entry, ticket: Option<&Ticket>) -> Check<String> {
+    let (mut src,len)=open_file(root,&e.name,e.bytes)?;
+    if len!=e.bytes { return Err("selection has different existing bytes"); }
+    let before=archive_revision(&src,&e.name)?;
+    seek(file,e.offset)?;
+    let mut left=e.bytes;
+    let mut input=vec![0u8;WIDTH];
+    let mut old=vec![0u8;WIDTH];
+    let mut checksum=FNV_INIT;
+    while left>0 {
+        selection_check(ticket)?;
+        let n=left.min(WIDTH as u64) as usize;
+        read(file,&mut input[..n])?;
+        read(&mut src,&mut old[..n])?;
+        if input[..n]!=old[..n] { return Err("selection has different existing bytes"); }
+        checksum=sum(checksum,&input[..n]);
+        left-=n as u64;
+    }
+    if checksum!=e.hash { return Err("archive payload checksum mismatch"); }
+    if archive_revision(&src,&e.name)?!=before { return Err("selection destination changed during verification"); }
+    Ok(before)
+}
+
+#[unconfined]
+fn prepare_selection(root: RefPath<'_>, file: &mut File, index: &Index, head: &[u8], args: &Json,
+    lim: &Limits, ticket: Option<&Ticket>) -> Check<Selection> {
+    let mut result=selected_members(file,index,head,args,ticket)?;
+    // Check folded names in one pass without a workspace entry-count cap.
+    let positions:std::collections::BTreeMap<String,usize>=result.items.iter().enumerate()
+        .map(|(i,item)|(item.member.name.to_ascii_lowercase(),i)).collect();
+    let mut exists=std::collections::BTreeSet::new();
+    for current in std::fs::read_dir(root).map_err(|_|"cannot inspect selection destination")? {
+        selection_check(ticket)?;
+        let entry=current.map_err(|_|"cannot read selection destination")?;
+        let raw=entry.file_name();
+        if let Some(name)=raw.to_str() {
+            if let Some(&i)=positions.get(&name.to_ascii_lowercase()) {
+                if result.items[i].member.name!=name { return Err("selection has a folded basename collision"); }
+                exists.insert(i);
+            }
+        }
+    }
+    verify_working_manifest(root,"MANIFEST.txt",lim,file,index,head,&result,ticket)?;
+    verify_working_manifest(root,"PACK.txt",lim,file,index,head,&result,ticket)?;
+    let custody=root.join(SOURCE_RIGHTS);
+    let claims=rights_registry(custody.as_path(),false)?;
+    for (i,item) in result.items.iter_mut().enumerate() {
+        selection_check(ticket)?;
+        if claims {
+            let row=canonical_selected(file,index,head,&item.member)?;
+            item.known_rights=existing_source_rights(custody.as_path(),&item.member.name.to_ascii_lowercase(),
+                &authority(&row,&item.member))?;
+        }
+        if exists.contains(&i) {
+            item.existing=Some(same_existing(root,file,&item.member,ticket)?);
+        } else {
+            result.bytes=grow(result.bytes,item.member.bytes,lim.bytes)?;
+        }
+    }
+    Ok(result)
+}
+
+fn plan_response(plan: &Selection, revision: &str, offset: usize, limit: usize) -> String {
+    let roots:Vec<String>=plan.roots.iter().map(|n|quoted(n)).collect();
+    let mut lines=Vec::new();
+    let mut index=offset.min(plan.items.len());
+    let end=plan.items.len().min(index.saturating_add(limit));
+    while index<end {
+        let entry=&plan.items[index];
+        lines.push(format!("{{\"name\":{},\"kind\":{},\"bytes\":{},\"checksum\":\"{:016x}\",\"state\":{}}}",
+            quoted(&entry.member.name),quoted(entry.tag),entry.member.bytes,entry.member.hash,
+            quoted(if entry.existing.is_some() { "reuse" } else { "copy" })));
+        index+=1;
+    }
+    let next=if index==plan.items.len() { "null".to_string() } else { index.to_string() };
+    format!("{{\"revision\":{},\"roots\":[{}],\"count\":{},\"copy_bytes\":{},\"items\":[{}],\"next_offset\":{}}}",
+        quoted(revision),roots.join(","),plan.items.len(),plan.bytes,lines.join(","),next)
+}
+
+#[unconfined]
+fn transfer_selection(file: &mut File, e:&Entry, out:&mut File, ticket: Option<&Ticket>) -> Check<()> {
+    seek(file,e.offset)?;
+    let mut left=e.bytes;
+    let mut bytes=vec![0u8;WIDTH];
+    let mut checksum=FNV_INIT;
+    while left>0 {
+        selection_check(ticket)?;
+        let n=left.min(WIDTH as u64) as usize;
+        read(file,&mut bytes[..n])?;
+        write(out,&bytes[..n])?;
+        checksum=sum(checksum,&bytes[..n]);
+        left-=n as u64;
+    }
+    if checksum!=e.hash { return Err("archive payload checksum mismatch"); }
+    if file_open::source_name(&e.name) {
+        library::validate_recording(out,&e.name,e.bytes as usize,ticket)?;
+    }
+    out.sync_all().map_err(|_|"cannot sync selected member")
+}
+
+#[derive(Drop)]
+struct Published { rights: bool, name: String, dev: u64, ino: u64 }
+
+#[unconfined]
+fn publish_selected(from: RefPath<'_>, to: RefPath<'_>, name: &str, rights: bool, ours: &mut Vec<Published>) -> Check<()> {
+    let src=from.join(name);
+    let dest=to.join(name);
+    let identity=std::fs::symlink_metadata(src.as_path()).map_err(|_|"cannot stat staged selection")?;
+    std::fs::hard_link(src.as_path(),dest.as_path()).map_err(|_|"cannot publish selection without overwrite")?;
+    ours.push(Published { rights,name:name.to_string(),dev:identity.dev(),ino:identity.ino() });
+    std::fs::remove_file(src.as_path()).map_err(|_|"cannot release private selection stage")
+}
+
+#[unconfined]
+fn rollback_selection(root: RefPath<'_>, rights: RefPath<'_>, ours: &[Published]) -> Check<()> {
+    let mut failed=false;
+    for receipt in ours.iter().rev() {
+        let place=if receipt.rights { rights } else { root };
+        let path=place.join(receipt.name.as_str());
+        match std::fs::symlink_metadata(path.as_path()) {
+            Ok(meta) if meta.dev()==receipt.dev && meta.ino()==receipt.ino => {
+                if std::fs::remove_file(path.as_path()).is_err() { failed=true; }
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            _=>failed=true,
+        }
+    }
+    if failed { Err("selection rollback requires host attention; an external writer changed the destination") } else { Ok(()) }
+}
+
+#[unconfined]
+fn select_install(root: RefPath<'_>, scratch: RefPath<'_>, file: &mut File, index: &Index, head:&[u8],
+    name: &str, args: &Json, lim: &Limits, ticket: Option<&Ticket>) -> Check<String> {
+    guard_revision(file,name,args)?;
+    let plan=prepare_selection(root,file,index,head,args,lim,ticket)?;
+    let data=scratch.join("members");
+    let staged_rights=scratch.join("rights");
+    let custody=root.join(SOURCE_RIGHTS);
+    for p in [data.as_path(),staged_rights.as_path()] {
+        std::fs::DirBuilder::new().mode(0o700).create(p).map_err(|_|"cannot create private selection stage")?;
+    }
+    for item in &plan.items {
+        selection_check(ticket)?;
+        if item.existing.is_none() {
+            let mut dest=create_file(data.as_path(),&item.member.name)?;
+            transfer_selection(file,&item.member,&mut dest,ticket)?;
+        }
+        if !item.known_rights {
+            let canonical=canonical_selected(file,index,head,&item.member)?;
+            let mut claim=create_file(staged_rights.as_path(),&item.member.name.to_ascii_lowercase())?;
+            write(&mut claim,authority(&canonical,&item.member).as_bytes())?;
+            claim.sync_all().map_err(|_|"cannot sync selection source-rights record")?;
+        }
+    }
+
+    // Recheck all existing leaves after staging. Nothing visible has been
+    // written yet, including the rights directory.
+    for item in &plan.items {
+        selection_check(ticket)?;
+        match &item.existing {
+            Some(expected) => {
+                let (mut live,_)=open_file(root,&item.member.name,item.member.bytes)?;
+                if archive_revision(&live,&item.member.name)?.as_str()!=expected.as_str() {
+                    return Err("selection destination changed before publication");
+                }
+                // Existing exact matches need the same codec validation, not
+                // another copy or an assumption about local provenance.
+                if item.tag=="audio" {
+                    library::validate_recording(&mut live,&item.member.name,item.member.bytes as usize,ticket)?;
+                    if archive_revision(&live,&item.member.name)?.as_str()!=expected.as_str() {
+                        return Err("selection destination changed before publication");
+                    }
+                }
+            },
+            None if occupied(root.join(item.member.name.as_str()).as_path())? => {
+                return Err("selection destination appeared before publication");
+            },
+            None => {},
+        }
+    }
+    let (source_live,_)=open_file(root,name,lim.bytes)?;
+    guard_revision(file,name,args)?;
+    guard_revision(&source_live,name,args)?;
+    verify_working_manifest(root,"MANIFEST.txt",lim,file,index,head,&plan,ticket)?;
+    verify_working_manifest(root,"PACK.txt",lim,file,index,head,&plan,ticket)?;
+    let previous=rights_registry(custody.as_path(),false)?;
+    for item in &plan.items {
+        selection_check(ticket)?;
+        if item.known_rights {
+            let canonical=canonical_selected(file,index,head,&item.member)?;
+            if !previous || !existing_source_rights(custody.as_path(),&item.member.name.to_ascii_lowercase(),
+                &authority(&canonical,&item.member))? {
+                return Err("selection source-rights record changed before publication");
+            }
+        }
+    }
+    guard_revision(file,name,args)?;
+    selection_check(ticket)?;
+    if let Some(t)=ticket { t.commit()?; }
+
+    let mut ours=Vec::new();
+    let result=(|| -> Check<()> {
+        if plan.items.iter().any(|item|!item.known_rights) {
+            rights_registry(custody.as_path(),true)?;
+        }
+        for item in &plan.items {
+            if !item.known_rights {
+                publish_selected(staged_rights.as_path(),custody.as_path(),&item.member.name.to_ascii_lowercase(),true,&mut ours)?;
+            }
+        }
+        for item in &plan.items {
+            if item.existing.is_none() {
+                publish_selected(data.as_path(),root,&item.member.name,false,&mut ours)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error)=result {
+        rollback_selection(root,custody.as_path(),&ours)?;
+        if !previous { let _=std::fs::remove_dir(custody.as_path()); }
+        return Err(error);
+    }
+    let added=plan.items.iter().filter(|item|item.existing.is_none()).count();
+    let roots:Vec<String>=plan.roots.iter().map(|n|quoted(n)).collect();
+    Ok(format!("{{\"archive\":{},\"roots\":[{}],\"copied\":{},\"reused\":{},\"bytes\":{},\"rights_preserved\":true}}",
+        quoted(name),roots.join(","),added,plan.items.len()-added,plan.bytes))
+}
+
 #[unconfined]
 pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, scratch: Option<RefPath<'_>>, args: &Json,
-    action: &str, name: &str,
+    action: &str, name: &str, ticket: Option<&Ticket>,
 ) -> Check<String> {
     let _ = suffix(name)?;
     let lim = limits()?;
@@ -829,6 +1215,19 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, scratch: Option<RefPa
             archive_create(root,stage,name,args,&lim,Some((prior.name,version_numbers(prior.version)?)))
         },
         "archive_inspect" => {
+            if args.get("members").is_some() {
+                if !args.only(&["action","name","members","revision","offset","limit"]) {
+                    return Err("unexpected selection plan option");
+                }
+                if args.get("revision").is_some() { guard_revision(&file,name,args)?; }
+                let offset=match args.get("offset") { None=>0, _=>args.frame("offset").ok_or("expected selection offset")? };
+                let limit=match args.get("limit") { None=>32, _=>args.frame("limit").ok_or("expected selection page limit")? };
+                if !(1..=64).contains(&limit) { return Err("selection page limit must be 1..64"); }
+                let before=archive_revision(&file,name)?;
+                let plan=prepare_selection(root,&mut file,&index,&head,args,&lim,ticket)?;
+                if archive_revision(&file,name)?!=before { return Err("archive changed during planning"); }
+                return Ok(plan_response(&plan,&before,offset,limit));
+            }
             if !args.only(&["action","name","member","retired"]) { return Err("unexpected archive_inspect option"); }
             let extra = if args.get("member").is_some() {
                 let key = args.field("member").ok_or("expected member basename")?;
@@ -911,8 +1310,13 @@ pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, scratch: Option<RefPa
             Ok(format!("{{{},\"bytes\":{},\"archive\":{}}}",info,size,quoted(name)))
         },
         "archive_import" => {
+            let stage=scratch.ok_or("archive import requires write access")?;
+            if args.get("members").is_some() {
+                if !args.only(&["action","name","members","revision"]) { return Err("unexpected selected import option"); }
+                return select_install(root,stage,&mut file,&index,&head,name,args,&lim,ticket);
+            }
             if !args.only(&["action","name"]) { return Err("unexpected archive_import option"); }
-            install(root,scratch.ok_or("archive import requires write access")?,&mut file,&index,name)
+            install(root,stage,&mut file,&index,name)
         },
         _ => Err("unknown archive action"),
     }

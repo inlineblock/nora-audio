@@ -90,12 +90,12 @@ ledger intact.
 | Action | Options (plus `name`) | Result |
 | --- | --- | --- |
 | `archive_create` | `manifest` (scoped UTF-8 .txt in assets) or inline `text` | New file in the asset root, never replace |
-| `archive_inspect` | optional `member` or `retired:true` | Title, count, local revision and index-selected metadata; no audio |
+| `archive_inspect` | optional `member`, `members`, or `retired:true` | Local revision and indexed metadata, or the selected reuse plan; no audio |
 | `archive_members` | `offset` default 0, `limit` default 32, max 64 | Data-free member page + `next_offset` |
 | `archive_get_notes` | none | `{name,bytes,text}` from the declared and checksummed Markdown only; no files written |
 | `archive_extract` | `member`, exact scoped name | Checksummed selected member written to outputs, no overwrite |
 | `archive_export` | none | Checksummed whole archive written to outputs, no overwrite |
-| `archive_import` | none | Validated new directory at `NAME-VERSION` under assets |
+| `archive_import` | none for full import; `members` with `revision` for selected reuse | Reopen in a new directory, or attach selected dependencies to the current root |
 | `archive_replace` | current `revision` and one of `manifest` or `text` | Validate and publish strictly newer `NAME-VERSION.norp/.norie`, no overwrite. Previous version stays. |
 | `archive_retire` | current `revision` | Move one edition into this root's private retirement folder. |
 | `archive_restore` | retired `revision` | Move that edition back, only if the active name is free. |
@@ -139,6 +139,34 @@ It probes the format on the same open file. Indexed archives return the
 `format:2` and `browse:"archive_members"`. `get` directs you to these
 indexed actions instead of reading a large bundle into memory. Version 1
 packs still use the original checked member list and manifest text.
+
+## Reuse selected resources in an open project
+
+Stage the immutable v2 pack or project in the current asset root. Use
+`archive_inspect` with `members` (a list of exact instrument, effect,
+pattern or audio basenames) to plan that selection and its recording
+dependencies. The same `offset`/`limit` page controls apply. Planning
+does not publish files; it reports revisions, scoped names and checksums, bytes
+to copy, and whether exact existing files can be reused. Inspect individual
+source records for redacted rights details. Selected recordings use the same
+format and size checks as other loose WAV/FLAC resources.
+
+Use `archive_import` with the same `members` and the plan's archive
+`revision` to attach those resources to the current root. It rechecks
+destination state rather than trusting the plan as permission. Matching existing
+bytes are reused, not copied. A conflicting basename, different bytes, known
+provenance disagreement, source change, or invalid dependency aborts before
+publication. User-authored manifest files and unrelated recordings are never
+overwritten. Exact claims from the source archive are retained in the root's
+private source-rights records; provenance data isn't a grant of rights.
+
+The importer stages privately, then publishes no-overwrite files one by one
+with recordings before their referring instrument or effect. Each filename is
+atomic, not the entire flat root. Cancellation before the commit leaves no
+new files. A publication failure rolls back files created by that request,
+not pre-existing resources. As for other Nora writers, use trusted roots and
+restart/inspect an orphaned writer lock after an abrupt process exit. Import
+without `members` still opens a full independent archive directory.
 
 Archive summaries include `notes` only when the archive declares notes.
 This is the scoped Markdown basename, never the content. Call
