@@ -85,14 +85,16 @@ def verify(server, assets):
     assert len(raw) == 44 + frames * 4
     assert raw[44:48] == raw[-4:] == struct.pack("<2h", 1565, -1565)
 
-    # Even identical inodes with different names must pass the loader and I/O checks.
+    # Streaming pays for each read without caching a whole 11.52 MB asset.
+    # Five aliases no longer need space for five decoded recordings.
     aliases = [f"alias{i}.wav" for i in range(5)]
     for name in aliases:
         os.link(source, assets / name)
-    server.render(recipe(aliases, frames), "byte limit")
-    server.render(recipe([source.name] * 22, frames), "mix frame limit")
-    server.render(recipe([source.name] * 12, frames // 2, rate=24000, options=" resample"),
-                  "resampling work limit")
+    assert server.render(recipe(aliases, frames))[0] == raw
+    assert server.render(recipe([source.name] * 22, frames))[1]["peak_pcm"] == 22 * 313
+    server.render(recipe([source.name] * 200, frames), "input window budget")
+    server.render(recipe([source.name] * 40, frames // 2, rate=24000, options=" resample"),
+                  "weighted processing budget")
 
     # The session ends after each request: no stale hits across edits or symlinks.
     short = recipe([source.name] * 3, 2, options=" in=20 out=22")
@@ -109,8 +111,8 @@ def verify(server, assets):
 
 
 def benchmark(server, assets):
-    # Same binary, bytes, inode, processing and transport. Distinct names force
-    # the authorized loader once per layer; one name allows 15 cache hits.
+    # Distinct names require independent descriptors; repeated references
+    # share one opened descriptor. PCM for this large asset stays windowed.
     frames = 10 * 48000
     names = [f"bench{i}.wav" for i in range(16)]
     write_asset(assets / names[0], frames, 281)

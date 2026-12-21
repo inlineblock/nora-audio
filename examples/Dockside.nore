@@ -1,0 +1,6 @@
+effect 1
+macro threshold -9 -24 -3
+macro ceiling -1.6 -6 -0.5
+highpass 22 .707
+compressor $threshold 1.7 400 2600 .35
+limiter $ceiling 2304

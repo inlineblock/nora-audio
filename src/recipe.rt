@@ -1,6 +1,8 @@
-// Recipe timing is in mix frames except the half-open source range [in, out).
-use crate::audio::{MAX_FRAMES, MAX_LAYERS};
-use crate::routing;
+// Recipe timing uses mix frames unless a score placement explicitly uses tick=N.
+// Half-open source ranges still use source frames.
+use crate::audio::{MAX_EVENTS, MAX_FRAMES, MAX_LAYERS};
+use crate::{instrument, routing};
+use std::path::RefPath;
 
 const MAX_CUES: usize = 256;
 
@@ -14,6 +16,7 @@ pub struct Cue {
 pub struct Layer {
     pub(crate) line: usize,
     pub path: String,
+    pub(crate) note: Option<instrument::Note>,
     pub(crate) bus: usize,
     pub start: usize,
     pub gain: i64,
@@ -37,23 +40,27 @@ pub struct Recipe {
     pub layers: Vec<Layer>,
     pub cues: Vec<Cue>,
     pub(crate) buses: Vec<routing::Bus>,
+    pub(crate) bend_points: usize,
 }
 
-fn define_cue(recipe: &mut Recipe, words: &[&str]) -> Result<(), &'static str> {
-    if words.len() != 3 { return Err("expected cue NAME FRAME"); }
+fn define_cue(recipe: &mut Recipe, words: &[&str], score: &mut crate::score::Score<'_>) -> Result<(), &'static str> {
+    if words.len() != 3 { return Err("expected cue NAME FRAME or tick=N"); }
     let name = words[1];
     if name.len() > 64 || !name.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
         return Err("cue names use 1..64 ASCII letters, digits, underscore or hyphen");
     }
     if recipe.cues.len() >= MAX_CUES { return Err("too many cues (maximum 256)"); }
     if recipe.cues.iter().any(|cue| cue.name.as_str() == name) { return Err("duplicate cue name"); }
-    let frame = words[2].parse::<usize>().map_err(|_| "invalid cue frame")?;
+    let frame = match words[2].strip_prefix("tick=") {
+        Some(at) => score.cue(at, recipe.rate, recipe.frames)?,
+        None => words[2].parse::<usize>().map_err(|_| "invalid cue frame")?,
+    };
     if frame >= recipe.frames { return Err("cue frame outside mix"); }
     recipe.cues.push(Cue { name: name.to_string(), frame });
     Ok(())
 }
 
-fn start_frame(recipe: &Recipe, word: &str) -> Result<usize, &'static str> {
+pub(crate) fn start_frame(recipe: &Recipe, word: &str) -> Result<usize, &'static str> {
     if word.starts_with("@") {
         let name = word.get(1..).ok_or("invalid cue reference")?;
         for cue in &recipe.cues {
@@ -83,6 +90,7 @@ fn join_previous(recipe: &mut Recipe, next: &mut Layer, overlap: usize) -> Resul
         return Err("xfade must overlap at least two frames within the mix");
     }
     let previous = recipe.layers.last_mut().ok_or("xfade needs a preceding layer")?;
+    if previous.note.is_some() { return Err("xfade requires a preceding audio layer, not a note"); }
     if next.bus != previous.bus { return Err("xfade requires both layers on the same bus"); }
     if next.start < previous.start { return Err("xfade starts before preceding layer"); }
     if previous.fade_out != 0 || next.fade_in != 0 {
@@ -95,7 +103,7 @@ fn join_previous(recipe: &mut Recipe, next: &mut Layer, overlap: usize) -> Resul
     Ok(())
 }
 
-fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize) -> Result<usize, &'static str> {
+fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, after_pending_note: bool, max_plays: usize) -> Result<usize, &'static str> {
     if words.len() < 6 { return Err("expected layer PATH START GAIN PAN FADE [options]"); }
     let start = start_frame(recipe, words[2])?;
     let gain = words[3].parse::<i64>().map_err(|_| "invalid gain")?;
@@ -143,13 +151,19 @@ fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize) -> R
     if source_out.map_or(false, |end| end <= source_in) { return Err("source out must be greater than in"); }
     let plays = plays.unwrap_or(1);
     let seam = seam.unwrap_or(0);
-    if plays == 0 || plays > MAX_LAYERS - used { return Err("expected 1..128 total layer plays"); }
+    if plays == 0 || plays > max_plays - used {
+        return Err(if max_plays == MAX_LAYERS { "expected 1..128 total layer plays" }
+                   else { "expected positive plays within schedule memory budget" });
+    }
     if seam == 1 || (seam != 0 && plays == 1) { return Err("seam needs repeated plays and at least two overlapping frames"); }
     let mut layer = Layer {
         line, path: words[1].to_string(), bus: bus.unwrap_or(0), start, gain, pan, resample, source_in, source_out,
-        fade_in, fade_out, plays, seam, from_previous: false, required_end: None,
+        fade_in, fade_out, plays, seam, from_previous: false, required_end: None, note: None,
     };
-    if let Some(overlap) = xfade { join_previous(recipe, &mut layer, overlap)?; }
+    if let Some(overlap) = xfade {
+        if after_pending_note { return Err("xfade requires a preceding audio layer, not a note"); }
+        join_previous(recipe, &mut layer, overlap)?;
+    }
     recipe.layers.push(layer);
     Ok(used + plays)
 }
@@ -178,7 +192,7 @@ impl Diagnostic {
             "sample-rate mismatch; add resample to the layer" | "resampled clip exceeds frame limit" => "resample",
             "xfade must equal the exact overlap with preceding layer"
                 | "xfade needs a preceding layer" | "xfade requires both layers on the same bus"
-                | "xfade starts before preceding layer" => "xfade",
+                | "xfade starts before preceding layer" | "xfade requires a preceding audio layer, not a note" => "xfade",
             "expected 1..128 total layer plays" | "layer plays do not fit mix duration"
                 | "layer plays exceed mixer budget" => "plays",
             "loop seams and fades cannot overlap within a play"
@@ -191,15 +205,28 @@ impl Diagnostic {
     }
 }
 
-pub fn parse(source: &str) -> Result<Recipe, &'static str> {
-    parse_diagnostic(source).map_err(|error| error.reason)
+#[unconfined]
+pub fn parse(source: &str, assets: RefPath<'_>) -> Result<Recipe, &'static str> {
+    parse_limited(source, assets, MAX_LAYERS, MAX_EVENTS, routing::DENSE_BUSES).map_err(|error| error.reason)
 }
 
-pub(crate) fn parse_diagnostic(source: &str) -> Result<Recipe, Diagnostic> {
-    let mut recipe = Recipe { rate: 0, frames: 0, layers: Vec::new(), cues: Vec::new(), buses: routing::new() };
+#[unconfined]
+pub(crate) fn parse_stream(source: &str, assets: RefPath<'_>) -> Result<Recipe, Diagnostic> {
+    let capacity = crate::stream::SCHEDULE_CAPACITY;
+    parse_limited(source, assets, capacity, capacity, routing::MAX_BUSES)
+}
+
+#[unconfined]
+fn parse_limited(source: &str, assets: RefPath<'_>, max_plays: usize, max_events: usize, max_buses: usize) -> Result<Recipe, Diagnostic> {
+    let mut recipe = Recipe { rate: 0, frames: 0, layers: Vec::new(), cues: Vec::new(), buses: routing::new(), bend_points: 0 };
+    let mut instruments = Vec::new();
+    let mut score = crate::score::Score::new();
+    let mut presets = Vec::new();
     let mut curves = Vec::new();
     let mut header = false;
     let mut used = 0;
+    let mut notes = 0;
+    let mut after_pending_note = false;
     for (number, line) in source.lines().enumerate() {
         let words: Vec<&str> = line.split_whitespace().collect();
         if words.is_empty() || words[0].starts_with("#") { continue; }
@@ -214,19 +241,53 @@ pub(crate) fn parse_diagnostic(source: &str) -> Result<Recipe, Diagnostic> {
                 }
                 header = true;
             }
-            "bus" if header => routing::add_bus(&mut recipe.buses, &words)?,
+            "bus" if header => routing::add_bus(&mut recipe.buses, &words, max_buses)?,
             "curve" if header => routing::add_curve(&mut curves, &words, recipe.frames)?,
+            "effect" if header && words.get(2) == Some(&"preset") => {
+                crate::preset::add(&mut presets, &mut recipe.buses, &curves, &words, recipe.frames, assets)?;
+            }
             "effect" if header => routing::add_effect(&mut recipe.buses, &curves, &words, recipe.frames)?,
-            "cue" if header => define_cue(&mut recipe, &words)?,
-            "layer" if header => used = add_layer(&mut recipe, &words, used, number + 1)?,
+            "clock" if header => score.clock(&words, number + 1)?,
+            "tempo" if header => score.tempo(&words)?,
+            "cue" if header => define_cue(&mut recipe, &words, &mut score)?,
+            "instrument" if header => instrument::define(&mut instruments, &words, assets)?,
+            "pattern" if header && words.get(3).map_or(false, |value| value.starts_with("tick=")) => {
+                notes += score.place(&instruments, &recipe, &words, number + 1, assets, max_events - used - notes)?;
+                after_pending_note = true;
+            }
+            "pattern" if header => {
+                notes += crate::pattern::place(&mut instruments, &mut recipe, &words, number + 1, assets, max_events - used - notes)?;
+                score.bind(words[1], false)?;
+                after_pending_note = false;
+            }
+            "note" if header => {
+                instrument::play(&mut instruments, &mut recipe, &words, number + 1)?;
+                score.bind(words[1], false)?;
+                after_pending_note = false;
+                notes += 1;
+            }
+            "layer" if header => {
+                used = add_layer(&mut recipe, &words, used, number + 1, after_pending_note, max_plays)?;
+                after_pending_note = false;
+            }
             _ if !header => return Err("expected mix RATE FRAMES before bus, curve, effect, cue or layer"),
             _ => return Err("unknown recipe command"),
+            }
+            if used + notes > max_events {
+                return Err(if max_events == MAX_EVENTS { "too many notes and layer plays (maximum 512)" }
+                           else { "expanded score exceeds schedule memory budget" });
             }
             Ok(())
         })();
         parsed.map_err(|reason| {
             let line = number + 1;
             match words[0] {
+                "instrument" if header => Diagnostic::new(line, "instrument", reason),
+                "note" if header => Diagnostic::new(line, "note", reason),
+                "pattern" if header && words.get(3).map_or(false, |value| value.starts_with("tick=")) => Diagnostic::new(line, "pattern", reason),
+                "pattern" if header => Diagnostic::new(line, "note", reason),
+                "clock" if header => Diagnostic::new(line, "clock", reason),
+                "tempo" if header => Diagnostic::new(line, "tempo", reason),
                 "layer" if header => Diagnostic::layer(line, reason),
                 "mix" => Diagnostic::new(line, match reason {
                     "invalid sample rate" => "rate",
@@ -242,5 +303,6 @@ pub(crate) fn parse_diagnostic(source: &str) -> Result<Recipe, Diagnostic> {
         })?;
     }
     if !header { return Err(Diagnostic::new(0, "mix", "missing mix header")); }
+    score.finish(&mut instruments, &mut recipe)?;
     Ok(recipe)
 }

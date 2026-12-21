@@ -10,6 +10,25 @@ Inspired by Bob's source-to-artifact workflow, not a GUI-based DAW.
 Studio is a separate read-only browser preview. Its newer indexed project
 examples are not a promise of `.norie` support in the v0.1.0 command-line release.
 
+## What current source can do
+
+- Compose with reusable note patterns, tempo maps, procedural voices and sample
+  instruments with held sustains and pitch bends. [Run the generated pack lesson](docs/library.md).
+- Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
+  and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
+- Render a full mix through bounded streamed MCP eval, including 16- and 24-bit
+  FLAC within documented limits. Batch, sweep and CLI retain their own documented
+  budgets. [Run and cancel a render](docs/stream-eval.md).
+- Build guitar and room effects from the same rack used for render, audition and
+  parameter sweeps. [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md).
+
+For a Linux source build, see the [portable build instructions](docs/install.md).
+From Apple Silicon with an existing Rust toolchain and the Apple command-line
+linker, `sh tools/portable/build_macos.sh ./nora` builds the same source projection.
+Neither build script downloads or installs software. The older v0.1.0 release
+above remains the historical Linux preview; it does not include newer source
+features shown here. The benchmark chart below measures that older release.
+
 ## Performance and agent cost
 
 The released x86-64 Linux binary rendered 128 distinct takes with the same PCM

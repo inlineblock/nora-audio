@@ -1,0 +1,7 @@
+effect 1
+macro edge 1.5 -4 4
+macro trim 950 500 1100
+highpass 60 .707
+eq 1700 0.92 $edge
+eq 4200 1.5 $edge
+gain 0:$trim

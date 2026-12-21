@@ -1,0 +1,366 @@
+// Instruments compile to ordinary Nora layers. Only pitch and the note gate
+// need the recording's header; all other choices are fixed before rendering.
+use crate::{audio, file_open, pitch, recipe, routing, sustain, voice};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::RefPath;
+
+pub(crate) const MAX_BYTES: usize = 32 * 1024;
+const MAX_ZONES: usize = 256;
+const MAX_INSTRUMENTS: usize = 16;
+
+pub(crate) struct Note {
+    semitones: i16,
+    duration: usize,
+    release: usize,
+    choke_at: Option<usize>,
+    pub(crate) synth: Option<voice::Strike>,
+    pub(crate) sustain: Option<sustain::Loop>,
+    bend: Option<pitch::Curve>,
+    bend_duration: usize,
+}
+
+impl Note {
+    // Equal temperament, nearest Q24 rate factor for -12 through +12.
+    // Use the same integer clock and anti-aliasing filter as regular layers.
+    pub(crate) fn source_clock(&self, rate: u32) -> Result<u32, &'static str> {
+        const RATIOS: [u64; 25] = [
+            8388608, 8887421, 9415894, 9975792, 10568984, 11197448, 11863283,
+            12568711, 13316085, 14107901, 14946800, 15835583, 16777216,
+            17774841, 18831788, 19951585, 21137968, 22394897, 23726566,
+            25137421, 26632170, 28215802, 29893600, 31671166, 33554432,
+        ];
+        let ratio = RATIOS[(self.semitones + 12) as usize];
+        let clock = ((rate as u64 * ratio + (1 << 23)) >> 24) as u32;
+        if clock < 8000 || clock > 96000 { return Err("pitched rate outside 8000..96000 Hz; use a closer recording"); }
+        Ok(clock)
+    }
+
+    // Loop notes use the event length as a held gate, not a fade that
+    // eats the last part of it. The currently cycling sound falls away
+    // after note-off on the same phase timeline; it never jumps to a tail.
+    pub(crate) fn bend_clock(&self, clock: u32) -> Result<Option<pitch::Clock>, &'static str> {
+        if let Some(curve) = &self.bend {
+            let hold = self.choke_at.unwrap_or(self.duration).min(self.duration);
+            Ok(Some(pitch::Clock::new(curve, clock, self.bend_duration, hold)?))
+        } else { Ok(None) }
+    }
+
+    pub(crate) fn held_gate(&self, available: usize, rate: u32) -> (usize, usize) {
+        let mut hold = self.duration.min(available);
+        let mut end = hold + self.release.min(available - hold);
+        if let Some(choke) = self.choke_at {
+            hold = hold.min(choke);
+            end = end.min(choke.saturating_add((rate as usize * 3 + 500) / 1000 + 1));
+        }
+        (end, end - hold)
+    }
+
+    pub(crate) fn gate(&self, natural: usize, rate: u32) -> (usize, usize) {
+        let mut length = natural.min(self.duration);
+        let release = self.synth.as_ref().map_or(self.release, |model| model.release(rate));
+        let mut fade = if length < natural { release.min(length - 1) } else { 0 };
+        if let Some(at) = self.choke_at {
+            if at < length {
+                // Never move the start of a release later, which could make
+                // an already fading note suddenly jump back to full volume.
+                let start = (length - 1 - fade).min(at);
+                length = length.min(at + (rate as usize * 3 + 500) / 1000 + 1);
+                fade = length - 1 - start;
+            }
+        }
+        (length, fade)
+    }
+}
+
+#[derive(Drop)]
+struct Take {
+    path: String,
+    gain: i64,
+    release: Option<usize>,
+    sustain: Option<sustain::Loop>,
+}
+
+#[derive(Drop)]
+struct Zone {
+    lo: u8, hi: u8, root: u8,
+    soft: u8, hard: u8,
+    choke: usize,
+    takes: Vec<Take>,
+    next: usize,
+}
+
+#[derive(Drop)]
+pub(crate) struct Instrument {
+    alias: String,
+    recorded: bool,
+    zones: Vec<Zone>,
+    model: Option<voice::Model>,
+    strikes: u32,
+    last: [Option<usize>; 128],
+}
+
+fn midi(word: &str) -> Result<u8, &'static str> {
+    word.parse::<u8>().ok().filter(|key| *key < 128).ok_or("MIDI keys must be 0..127")
+}
+
+fn velocity(word: &str) -> Result<u8, &'static str> {
+    word.parse::<u8>().ok().filter(|v| *v > 0 && *v < 128).ok_or("velocity must be 1..127")
+}
+
+fn option<'a>(word: &'a str) -> Result<(&'a str, &'a str), &'static str> {
+    let mut parts = word.split('=');
+    let key = parts.next().ok_or("expected key=value")?;
+    let value = parts.next().ok_or("expected key=value")?;
+    if value.is_empty() || parts.next().is_some() { return Err("expected key=value"); }
+    Ok((key, value))
+}
+
+fn frames(word: &str) -> Result<usize, &'static str> {
+    word.parse::<usize>().ok().filter(|n| *n <= audio::MAX_FRAMES).ok_or("invalid instrument frame count")
+}
+
+fn add_zone(zones: &mut Vec<Zone>, words: &[&str]) -> Result<(), &'static str> {
+    if words.len() < 7 || words[0] != "zone" {
+        return Err("expected zone KEY_MIN KEY_MAX ROOT VELOCITY_MIN VELOCITY_MAX FILE");
+    }
+    let lo = midi(words[1])?;
+    let hi = midi(words[2])?;
+    let root = midi(words[3])?;
+    let soft = velocity(words[4])?;
+    let hard = velocity(words[5])?;
+    if lo > hi || soft > hard || lo.abs_diff(root) > 12 || hi.abs_diff(root) > 12 {
+        return Err("invalid zone range; use ordered bounds within an octave of root");
+    }
+    if !file_open::source_name(words[6]) { return Err("zone needs a scoped .wav or .flac basename"); }
+    let mut gain = None;
+    let mut release = None;
+    let mut choke = None;
+    let mut looped = None;
+    for word in &words[7..] {
+        let (key, value) = option(word)?;
+        match key {
+            "gain" if gain.is_none() => gain = Some(value.parse::<i64>().ok()
+                .filter(|n| *n >= 0 && *n <= 4000).ok_or("zone gain must be 0..4000")?),
+            "release" if release.is_none() => release = Some(frames(value)?),
+            "loop" if looped.is_none() => {
+                let mut parts = value.split(':');
+                let begin = frames(parts.next().ok_or("loop needs START:END[:CROSSFADE]")?)?;
+                let end = frames(parts.next().ok_or("loop needs START:END[:CROSSFADE]")?)?;
+                let blend = if let Some(part) = parts.next() { Some(frames(part)?) } else { None };
+                if parts.next().is_some() { return Err("loop needs START:END[:CROSSFADE]"); }
+                looped = Some(sustain::Loop::valid(begin, end, blend)?);
+            }
+            "choke" if choke.is_none() => choke = Some(value.parse::<usize>().ok()
+                .filter(|n| *n > 0 && *n < 128).ok_or("choke group must be 1..127")?),
+            _ => return Err("unknown or duplicate zone option; use gain, release, choke or loop"),
+        }
+    }
+    let choke = choke.unwrap_or(0);
+    let take = Take { path: words[6].to_string(), gain: gain.unwrap_or(1000), release, sustain: looped };
+    for zone in zones.iter_mut() {
+        if lo > zone.hi || hi < zone.lo || soft > zone.hard || hard < zone.soft { continue; }
+        if (lo, hi, root, soft, hard, choke) != (zone.lo, zone.hi, zone.root, zone.soft, zone.hard, zone.choke) {
+            return Err("overlapping instrument zones; alternate takes need identical key, root, velocity and choke");
+        }
+        zone.takes.push(take);
+        return Ok(());
+    }
+    zones.push(Zone { lo, hi, root, soft, hard, choke, takes: vec![take], next: 0 });
+    Ok(())
+}
+
+#[unconfined]
+pub(crate) fn read(assets: RefPath<'_>, name: &str) -> Result<Instrument, &'static str> {
+    if !file_open::instrument_name(name) { return Err("expected a scoped .nori basename"); }
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(file_open::read_flags(false)?)
+        .open(assets.join(name).as_path()).map_err(|_| "cannot open instrument file")?;
+    let metadata = file.metadata().map_err(|_| "cannot inspect instrument file")?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_BYTES as u64 {
+        return Err("instrument must be a regular file up to 32768 bytes");
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text).map_err(|_| "cannot read UTF-8 instrument file")?;
+    parse(&text)
+}
+
+pub(crate) fn parse(text: &str) -> Result<Instrument, &'static str> {
+    if text.len() > MAX_BYTES { return Err("instrument exceeds 32768 bytes"); }
+    let mut recorded = None;
+    let mut zones = Vec::new();
+    let mut count = 0;
+    let mut model = None;
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() || words[0].starts_with("#") { continue; }
+        if recorded.is_none() {
+            recorded = Some(match words.as_slice() {
+                ["instrument", "1"] | ["instrument", "1", "dynamics=linear"] => false,
+                ["instrument", "1", "dynamics=recorded"] => true,
+                _ => return Err("expected instrument 1 [dynamics=linear|recorded]"),
+            });
+            continue;
+        }
+        if words[0] == "voice" {
+            if model.is_some() || !zones.is_empty() || recorded == Some(true) {
+                return Err("voice needs one model, with linear dynamics and no samples");
+            }
+            model = Some(voice::Model::parse(&words)?);
+            continue;
+        }
+        if model.is_some() { return Err("cannot mix voice and recorded zones"); }
+        if count >= MAX_ZONES { return Err("too many instrument zone lines (maximum 256)"); }
+        add_zone(&mut zones, &words)?;
+        count += 1;
+    }
+    if zones.is_empty() && model.is_none() { return Err("instrument needs at least one zone or a voice"); }
+    Ok(Instrument { alias: String::new(), recorded: recorded.unwrap_or(false), zones, model,
+        strikes: 0, last: [None; 128] })
+}
+
+#[unconfined]
+pub(crate) fn define(
+    instruments: &mut Vec<Instrument>, words: &[&str], assets: RefPath<'_>,
+) -> Result<(), &'static str> {
+    if words.len() != 3 { return Err("expected instrument NAME FILE.nori"); }
+    let alias = words[1];
+    if alias.len() > 64 || !alias.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
+        return Err("instrument names use 1..64 ASCII letters, digits, underscore or hyphen");
+    }
+    if instruments.len() >= MAX_INSTRUMENTS { return Err("too many instruments (maximum 16)"); }
+    if instruments.iter().any(|i| i.alias.as_str() == alias) { return Err("duplicate instrument name"); }
+    let mut instrument = read(assets, words[2])?;
+    instrument.alias = alias.to_string();
+    instruments.push(instrument);
+    Ok(())
+}
+
+impl Instrument {
+    pub(crate) fn name(&self) -> &str { self.alias.as_str() }
+
+    pub(crate) fn sources(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        for zone in &self.zones {
+            for take in &zone.takes { names.push(take.path.as_str()); }
+        }
+        names
+    }
+
+    // Discovery describes playable ranges, not raw file text or comments.
+    pub(crate) fn summary(&self) -> String {
+        if let Some(model) = &self.model { return model.summary(); }
+        let mut zones = String::new();
+        for zone in &self.zones {
+            if !zones.is_empty() { zones.push(','); }
+            let _ = std::fmt::Write::write_fmt(&mut zones, format_args!(
+                "{{\"keys\":[{},{}],\"root\":{},\"velocity\":[{},{}],\"takes\":{},\"choke\":{}",
+                zone.lo, zone.hi, zone.root, zone.soft, zone.hard, zone.takes.len(), zone.choke
+            ));
+            let mut first_loop = true;
+            for (i, take) in zone.takes.iter().enumerate() {
+                if let Some(looped) = take.sustain {
+                    zones.push_str(if first_loop { ",\"loops\":[" } else { "," });
+                    first_loop = false;
+                    let _ = std::fmt::Write::write_fmt(&mut zones, format_args!(
+                        "{{\"take\":{},\"start\":{},\"end\":{},\"crossfade\":{},\"release\":{}}}",
+                        i, looped.begin, looped.end, looped.blend,
+                        take.release.map_or("null".to_string(), |n| n.to_string())
+                    ));
+                }
+            }
+            if !first_loop { zones.push(']'); }
+            zones.push('}');
+        }
+        format!("{{\"instrument\":1,\"dynamics\":\"{}\",\"zones\":[{}]}}",
+            if self.recorded { "recorded" } else { "linear" }, zones)
+    }
+}
+
+pub(crate) fn play(
+    instruments: &mut [Instrument], recipe: &mut recipe::Recipe, words: &[&str], line: usize,
+) -> Result<(), &'static str> {
+    if words.len() < 5 { return Err("expected note NAME START MIDI VELOCITY"); }
+    let instrument = instruments.iter_mut().find(|i| i.alias.as_str() == words[1])
+        .ok_or("define an instrument before playing it")?;
+    let start = recipe::start_frame(recipe, words[2])?;
+    let key = midi(words[3])?;
+    let strike = velocity(words[4])?;
+    let mut gain = None;
+    let mut pan = None;
+    let mut duration = None;
+    let mut bend = None;
+    let mut bend_seen = false;
+    let mut bus = None;
+    for word in &words[5..] {
+        let (field, value) = option(word)?;
+        match field {
+            "gain" if gain.is_none() => gain = Some(value.parse::<i64>().ok()
+                .filter(|n| *n >= -4000 && *n <= 4000).ok_or("note gain must be -4000..4000")?),
+            "pan" if pan.is_none() => pan = Some(value.parse::<i64>().ok()
+                .filter(|n| *n >= -1000 && *n <= 1000).ok_or("note pan must be -1000..1000")?),
+            "duration" if duration.is_none() => {
+                let n = frames(value)?;
+                if n == 0 { return Err("note duration must be positive"); }
+                duration = Some(n);
+            }
+            "bend" if !bend_seen => {
+                bend = pitch::Curve::read(value)?;
+                bend_seen = true;
+            }
+            "bus" if bus.is_none() => bus = Some(routing::find(&recipe.buses, value).ok_or("unknown note bus")?),
+            _ => return Err("unknown or duplicate note option; use gain, pan, duration, bend or bus"),
+        }
+    }
+    if bend.is_some() && duration.is_none() { return Err("a bend needs an explicit note duration"); }
+    if let Some(curve) = &bend {
+        if curve.points() > pitch::POINT_BUDGET - recipe.bend_points { return Err("bend point memory budget exceeded"); }
+        recipe.bend_points += curve.points();
+    }
+    if let Some(model) = &instrument.model {
+        if bend.is_some() { return Err("bend requires a recorded instrument take"); }
+        let model_strike = model.strike(key, strike, instrument.strikes)?;
+        instrument.strikes += 1;
+        let gain = audio::rounded_ratio(gain.unwrap_or(1000) * strike as i64, 127);
+        let remaining = recipe.frames - start;
+        recipe.layers.push(recipe::Layer {
+            line, path: String::new(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
+            resample: false, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
+            plays: 1, seam: 0, from_previous: false, required_end: None,
+            note: Some(Note { semitones: 0, duration: duration.unwrap_or(remaining).min(remaining),
+                release: 0, choke_at: None, synth: Some(model_strike), sustain: None, bend: None, bend_duration: 0 }),
+        });
+        return Ok(());
+    }
+    let zone = instrument.zones.iter_mut().find(|z| key >= z.lo && key <= z.hi && strike >= z.soft && strike <= z.hard)
+        .ok_or("no instrument zone for this key and velocity")?;
+    let take = &zone.takes[zone.next];
+    zone.next = (zone.next + 1) % zone.takes.len();
+    let level = if instrument.recorded { 127 } else { strike as i64 };
+    let gain = audio::rounded_ratio(gain.unwrap_or(1000) * take.gain * level, 127000);
+    if gain < -4000 || gain > 4000 { return Err("combined instrument gain exceeds 4000"); }
+    if zone.choke != 0 {
+        if let Some(index) = instrument.last[zone.choke] {
+            let previous = &mut recipe.layers[index];
+            if start <= previous.start { return Err("write notes in each choke group in increasing time order"); }
+            previous.note.as_mut().ok_or("invalid choke target")?.choke_at = Some(start - previous.start);
+        }
+        instrument.last[zone.choke] = Some(recipe.layers.len());
+    }
+    let remaining = recipe.frames - start;
+    let note = Note {
+        semitones: key as i16 - zone.root as i16,
+        duration: duration.unwrap_or(remaining).min(remaining),
+        release: take.release.unwrap_or((recipe.rate as usize + 100) / 200),
+        choke_at: None,
+        synth: None,
+        sustain: take.sustain,
+        bend,
+        bend_duration: duration.unwrap_or(remaining),
+    };
+    recipe.layers.push(recipe::Layer {
+        line, path: take.path.to_string(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
+        resample: true, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
+        plays: 1, seam: 0, from_previous: false, required_end: None, note: Some(note),
+    });
+    Ok(())
+}

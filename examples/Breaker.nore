@@ -1,0 +1,11 @@
+effect 1
+macro tight 110 45 360
+macro push 18 0 48
+macro trim -14 -48 0
+macro blend 1000 0 1000
+macro edge 2 -6 6
+macro tone 5300 1500 11000
+highpass $tight 0.707
+drive $push $trim $blend
+eq 1450 0.8 $edge
+lowpass $tone 0.707

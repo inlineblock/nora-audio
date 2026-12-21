@@ -31,8 +31,10 @@ def transact(assets, outputs, calls):
                          input="".join(json.dumps(row) + "\n" for row in rows),
                          text=True, capture_output=True, timeout=15, check=True)
     replies = [json.loads(line) for line in run.stdout.splitlines()]
-    assert [row["id"] for row in replies] == list(range(len(rows) - 1)), replies
-    return [row.get("result", row.get("error")) for row in replies[1:]]
+    assert replies[0]["id"] == 0
+    indexed = {reply["id"]: reply for reply in replies}
+    assert len(replies) == len(indexed) == len(rows) - 1 and set(indexed) == set(range(len(rows) - 1)), replies
+    return [indexed[i].get("result", indexed[i].get("error")) for i in range(1, len(rows) - 1)]
 
 
 def result(reply):
@@ -119,15 +121,21 @@ def metadata_checks(root, assets, outputs, mono_flac, frames):
         assert len(json.dumps(replies[ix])) < 550
     preflight = result(replies[4])
     assert preflight == result(replies[5])  # CRC bytes are not read in admission.
-    assert preflight["pcm_checked"] is False and preflight["input_read_bytes_est"] == mono_flac.stat().st_size
-    assert preflight["decoded_audio_bytes_est"] == 2 * frames
+    assert preflight["pcm_checked"] is False and preflight["input_read_bytes_est"] >= mono_flac.stat().st_size
+    assert preflight["flac_index_bytes_upper"] > 0 and preflight["flac_initial_work_units_upper"] == frames * 33
+    assert preflight["decoded_audio_bytes_est"] <= 2_500_000
     for i, want in enumerate([
         "portable basename", "regular file, not a link", "regular file, not a link", "FLAC input exceeds 16 MiB",
-        "portable basename", "session decoded PCM byte limit", "known bounded sample count", "cumulative job input",
+        "portable basename", None, "known bounded sample count", "cumulative job input",
     ], 6):
-        reported_error(replies[i], want)
+        if want is None:
+            large = result(replies[i])
+            assert not large["pcm_checked"] and large["decoded_audio_bytes_est"] < 3 * 1024 * 1024
+        else:
+            reported_error(replies[i], want)
     unique = result(replies[14])
-    assert unique["assets"] == 1 and unique["input_read_bytes_est"] == mono_flac.stat().st_size
+    assert unique["assets"] == 1 and unique["input_read_bytes_est"] >= mono_flac.stat().st_size
+    assert unique["flac_index_bytes_upper"] == preflight["flac_index_bytes_upper"]
     reported_error(replies[15], "source range outside recording")
     assert not list(outputs.iterdir())
 
@@ -204,7 +212,6 @@ def quiet_lpc(path, frames):
     path.write_bytes(encoded)
 
 
-
 def refill_checks(root):
     """Decode late PCM after many encoded refills, without trusting earlier output."""
     assets, outputs = root / "refill-assets", root / "refill-outputs"
@@ -243,10 +250,10 @@ def work_budget_checks(root):
         ("nora_batch", {"recipes": [quiet("work_a.flac"), quiet("work_b.flac"), quiet("work_c.flac")]}),
     ])
     assert result(replies[0])["pcm_checked"] is False
-    reported_error(replies[1], "FLAC decode work limit exceeded")
+    assert result(replies[1])["statistics"]["peak_pcm"] == 0
     batch = result(replies[2])
     assert sum("artifact" in t for t in batch["takes"]) == 2 and "FLAC decode work limit exceeded" in batch["takes"][2]["error"], batch
-    assert len(list(outputs.iterdir())) == 2
+    assert len(list(outputs.iterdir())) == 3
 
 def main():
     with tempfile.TemporaryDirectory(prefix="nora-flac-mcp-") as tmp:

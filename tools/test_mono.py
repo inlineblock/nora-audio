@@ -82,8 +82,10 @@ def run_requests(assets, outputs, calls):
     argv = [NORA, "mcp", "--assets", str(assets), "--outputs", str(outputs)]
     raw = subprocess.run(argv, input=data, capture_output=True, text=True, check=True, timeout=10).stdout
     boot, *replies = map(json.loads, raw.splitlines())
-    assert boot["id"] == 0 and [reply["id"] for reply in replies] == [call["id"] for call in calls]
-    return [reply["result"] for reply in replies]
+    indexed = {reply["id"]: reply for reply in replies}
+    assert boot["id"] == 0 and len(replies) == len(indexed) == len(calls)
+    assert set(indexed) == {call["id"] for call in calls}
+    return [indexed[call["id"]]["result"] for call in calls]
 
 
 def call(assets, outputs, tool, arguments):

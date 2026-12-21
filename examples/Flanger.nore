@@ -1,0 +1,8 @@
+effect 1
+macro center 2400 125 100000
+macro depth 2100 0 49900
+macro rate 180 1 20000
+macro regen 620 -900 900
+macro mix 520 0 1000
+macro spread 0 0 359
+moddelay $center $depth $rate $regen $mix $spread

@@ -1,7 +1,7 @@
 use crate::{audio, flac, graph, master, recipe, resample, wave};
 use crate::audio::{OutputChannels, SampleSource};
 
-pub(crate) const SPEC: &str = "nora 0.1.0-dev\nnora spec | version | inspect INPUT | eval RECIPE --out FILE.wav [--format pcm16|pcm24|float32] [--channels 1|2] | mcp --assets DIR --outputs DIR | selftest\nRecipe: mix RATE FRAMES; cue NAME FRAME; layer PATH START|@NAME GAIN_MILLI PAN_MILLI FADE|FADE_IN:FADE_OUT [in=N] [out=N] [plays=N] [seam=N] [xfade=N] [bus=NAME] [resample] (one per line).\nRouting: bus NAME OUTPUT_BUS; default layer output is master.\nEffects: effect BUS lowpass HZ Q; highpass HZ Q; eq HZ Q DB; gain FRAME:MILLI ...; compressor DBFS RATIO ATTACK_FRAMES RELEASE_FRAMES MAKEUP_DB [key=BUS]; limiter DBFS RELEASE_FRAMES; reverb ASSET DRY WET [out=IR_FRAMES]; delay LEFT_FRAMES RIGHT_FRAMES; spatial PAN DISTANCE_M [propagation].\nHalf-open in/out ranges use source frames; all other times use mix frames. Layer gain is -4000..4000; negative gain inverts polarity.\nCLI sources: PCM16/PCM24/Float32 WAV or native 16/24-bit FLAC, mono/stereo; opt-in conversion; exports default to stereo PCM16; mono folds the exact L/R midpoint at export. MCP accepts scoped WAV/FLAC inputs with bounded reads; audition derivatives are PCM16. Paths relative to working directory, no whitespace.\n";
+pub(crate) const SPEC: &str = "nora 0.1.0-dev\nnora spec | version | inspect INPUT | eval RECIPE --out FILE.wav [--format pcm16|pcm24|float32] [--channels 1|2] | mcp --assets DIR --outputs DIR [--writable-assets] | library --assets DIR --outputs DIR [--writable-assets] JSON | selftest\nRecipe: mix RATE FRAMES; cue NAME FRAME; layer PATH START|@NAME GAIN_MILLI PAN_MILLI FADE|FADE_IN:FADE_OUT [in=N] [out=N] [plays=N] [seam=N] [xfade=N] [bus=NAME] [resample] (one per line).\nInstruments: instrument NAME FILE.nori; note NAME START|@NAME MIDI VELOCITY [gain=N] [pan=N] [duration=N] [bus=NAME]. Instrument file: instrument 1 [dynamics=linear|recorded]; zone KEY_MIN KEY_MAX ROOT VELOCITY_MIN VELOCITY_MAX FILE [gain=N] [release=N] [choke=N]. Repeat a zone to alternate takes. For a sustained take, add loop=START:END[:CROSSFADE] using source frames (END exclusive); duration is the hold, then release=N fades for N mix frames. Recorded notes accept bend=0:0,50:200,100:0 (percent of held duration:cents), including reusable pattern notes. Use scoped basenames together in one directory.\nSound generators: instrument 1; voice pluck|sub [low=MIDI] [high=MIDI] [attack_ms=N] [decay_ms=N] [release_ms=N] [brightness=0..1000] [variation=0..1000] [seed=N]. No recordings needed.\nPatterns: pattern INSTRUMENT FILE.norn START|@NAME BPM [bus=NAME]. File: pattern 1 TICKS_PER_BEAT; note TICK MIDI VELOCITY DURATION_TICKS. Song clock: clock TICKS_PER_QUARTER; tempo TICK BPM|Nus (first tick 0, sorted before placement); pattern INSTRUMENT FILE.norn tick=N [bus=NAME]; cue NAME tick=N.\nLibrary: list, inspect, get; opt in to create, replace, delete, export, import. Pack: pack 1 NAME X.Y.Z; one KIND FILE per line, plus LICENSE ORIGIN for each recording.\nRouting: bus NAME OUTPUT_BUS; default layer output is master.\nEffect presets: effect BUS preset FILE.nore [NAME=VALUE ...]. File: effect 1; macro NAME DEFAULT MIN MAX; 1..16 stages without effect BUS prefix, e.g. eq 1200 1 $boost. Numeric macros only.\nEffects: effect BUS lowpass HZ Q; highpass HZ Q; eq HZ Q DB; drive BOOST_DB(0..48) TRIM_DB(-48..0) WET_MILLI(0..1000); gain FRAME:MILLI ...; compressor DBFS RATIO ATTACK_FRAMES RELEASE_FRAMES MAKEUP_DB [key=BUS]; limiter DBFS RELEASE_FRAMES; reverb ASSET DRY WET [out=IR_FRAMES]; delay LEFT_FRAMES RIGHT_FRAMES; moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG; spatial PAN DISTANCE_M [propagation].\nHalf-open in/out ranges use source frames; other times use mix frames unless explicitly in ticks. Layer gain is -4000..4000; negative gain inverts polarity.\nCLI sources: PCM16/PCM24/Float32 WAV or native 16/24-bit FLAC, mono/stereo; opt-in conversion; exports default to stereo PCM16; mono folds the exact L/R midpoint at export. MCP accepts scoped WAV/FLAC inputs with bounded reads; audition derivatives are PCM16. Paths relative to working directory, no whitespace.\n";
 
 #[unconfined]
 fn say(text: &str) {
@@ -21,12 +21,12 @@ pub(crate) fn stats_json(audio: &audio::Audio, stats: &audio::Stats, preclip: bo
 }
 
 #[unconfined]
-fn load(path: &str) -> Result<master::SourceAudio, &'static str> {
+fn load(path: &str, follow_symlinks: bool) -> Result<master::SourceAudio, &'static str> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     // Nonblocking before descriptor inspection; CLI may use normal local
     // paths, but never accept special files or read an open-ended stream.
-    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(crate::file_open::read_flags(true)?)
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(crate::file_open::read_flags(follow_symlinks)?)
         .open(path).map_err(|_| if path.ends_with(".flac") { "cannot read FLAC input" } else { "cannot read WAV input" })?;
     let size = file.metadata().map_err(|_| "cannot read audio input metadata")?;
     if !size.file_type().is_file() || size.len() < 4 { return Err("expected a regular audio input file"); }
@@ -63,6 +63,7 @@ pub(crate) struct RenderSession<L> {
     filter_work_left: usize,
     bus_work_left: usize,
     room_work_left: usize,
+    synth_work_left: usize,
 }
 
 // Up to 128 sources, usually fewer than a dozen. Keep one compact table;
@@ -96,6 +97,7 @@ impl<L: FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>> RenderS
             filter_work_left: MAX_FILTER_WORK,
             bus_work_left: graph::MAX_BUS_WORK,
             room_work_left: crate::room::MAX_ROOM_WORK,
+            synth_work_left: crate::voice::MAX_WORK,
         }
     }
 
@@ -124,8 +126,9 @@ impl<L: FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>> RenderS
 
     #[unconfined]
     pub(crate) fn render(
-        &mut self, script: &recipe::Recipe,
+        &mut self, script: &recipe::Recipe, check: impl Fn() -> Result<(), &'static str>,
     ) -> Result<audio::Mix, &'static str> {
+        check()?;
         if self.variants_left == 0 { return Err("session variant limit exceeded"); }
         if script.frames > self.frames_left { return Err("session mix frame limit exceeded"); }
         self.variants_left -= 1;
@@ -135,6 +138,7 @@ impl<L: FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>> RenderS
         if graph_plan.frame_work > self.bus_work_left { return Err("session bus work limit exceeded"); }
         self.bus_work_left -= graph_plan.frame_work;
         let room_work = graph_plan.prepare_rooms(self.room_work_left, |path, out, remaining| {
+            check()?;
             let index = self.resolve(path)?;
             let source = &self.sources.get(index).ok_or("missing decoded impulse")?.1;
             crate::room::Impulse::from_source(source, script.rate, out, remaining)
@@ -144,28 +148,53 @@ impl<L: FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>> RenderS
         // Preflight before allocating the accumulator or running any convolution.
         let mut prepared = Vec::with_capacity(script.layers.len());
         for layer in &script.layers {
+            check()?;
+            if let Some(voice) = layer.note.as_ref().and_then(|note| note.synth.as_ref()) {
+                let plan = crate::timeline::plan_shape(script, voice.frames(script.rate), script.rate, layer)?;
+                let frames = plan.play_frames;
+                if frames > self.frames_left { return Err("session mix frame limit exceeded"); }
+                let work = voice.work(frames);
+                if work > self.synth_work_left { return Err("session voice work limit exceeded"); }
+                self.frames_left -= frames;
+                self.synth_work_left -= work;
+                prepared.push((None, plan));
+                continue;
+            }
             let index = self.resolve(&layer.path)?;
             let source = &self.sources.get(index).ok_or("missing decoded source")?.1;
             let plan = crate::timeline::plan(script, source, layer)?;
             let frames = plan.play_frames * layer.plays;
             if frames > self.frames_left { return Err("session mix frame limit exceeded"); }
-            let work = filter_work(source.rate(), source.channels(), script.rate, frames, layer.plays);
+            let mut work = if let Some(clock) = &plan.bend {
+                crate::pitch::work(clock, frames, source.channels(), script.rate, layer.plays)
+            } else { filter_work(plan.input_rate, source.channels(), script.rate, frames, layer.plays) };
+            if plan.sustain.is_some() {
+                let windows = (frames + crate::timeline::SUSTAIN_CHUNK - 1) / crate::timeline::SUSTAIN_CHUNK;
+                let reads = frames * plan.processing_rate() as usize / script.rate as usize + windows * 412;
+                work += reads * source.channels() as usize * 16;
+            }
             if work > self.filter_work_left { return Err("session resampling work limit exceeded"); }
             self.frames_left -= frames;
             self.filter_work_left -= work;
-            prepared.push((index, plan));
+            prepared.push((Some(index), plan));
         }
 
         let graph = graph::Render::new(graph_plan)?;
         let sources = &self.sources;
         let conversions = &mut self.conversions;
         let more_takes = self.variants_left > 0;
-        graph.master_with(|bus, mix| {
+        graph.master_with(&check, |bus, mix| {
             for (layer, (index, plan)) in script.layers.iter().zip(prepared.iter()) {
                 if layer.bus != bus { continue; }
-                let source = &sources.get(*index).ok_or("missing decoded source")?.1;
-                let reusable = more_takes || script.layers.len() > 1 || layer.plays > 1;
-                conversions.render_layer(mix, *index, source, layer, plan, reusable)?;
+                if let Some(index) = index {
+                    let source = &sources.get(*index).ok_or("missing decoded source")?.1;
+                    let reusable = more_takes || script.layers.len() > 1 || layer.plays > 1;
+                    conversions.render_layer(mix, *index, source, layer, plan, reusable, &check)?;
+                } else {
+                    let voice = layer.note.as_ref().and_then(|note| note.synth.as_ref()).ok_or("missing prepared voice")?;
+                    let source = voice.render(script.rate, plan.play_frames, &check)?;
+                    crate::timeline::render_layer_checked(mix, &source, layer, plan, &check)?;
+                }
             }
             Ok(())
         })
@@ -175,10 +204,11 @@ impl<L: FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>> RenderS
 #[unconfined]
 pub(crate) fn render_recipe(
     script: &recipe::Recipe, loader: impl FnMut(&str, usize) -> Result<master::SourceAudio, &'static str>,
+    check: impl Fn() -> Result<(), &'static str>,
 ) -> Result<audio::Mix, &'static str> {
     let mut session = RenderSession::new(loader);
     session.variants_left = 1;
-    session.render(script)
+    session.render(script, check)
 }
 
 // Trusted CLI jobs can exceed MCP's job limits. Stream unique recordings,
@@ -187,17 +217,30 @@ pub(crate) fn render_recipe(
 fn render_file_mix(script: &recipe::Recipe) -> Result<audio::Mix, &'static str> {
     let mut graph_plan = graph::plan(script)?;
     graph_plan.prepare_rooms(crate::room::MAX_ROOM_WORK, |path, out, remaining| {
-        let source = load(path)?;
+        let source = load(path, true)?;
         crate::room::Impulse::from_source(&source, script.rate, out, remaining)
     })?;
     let mut graph = graph::Render::new(graph_plan)?;
     let mut sources = Vec::new();
     let mut resident_bytes = 0;
+    let mut synth_work = 0;
     for (position, layer) in script.layers.iter().enumerate() {
+        if let Some(voice) = layer.note.as_ref().and_then(|note| note.synth.as_ref()) {
+            let plan = crate::timeline::plan_shape(script, voice.frames(script.rate), script.rate, layer)?;
+            let work = voice.work(plan.play_frames);
+            if work > crate::voice::MAX_WORK - synth_work { return Err("session voice work limit exceeded"); }
+            synth_work += work;
+            let source = voice.render(script.rate, plan.play_frames, &|| Ok(()))?;
+            crate::timeline::render_layer(graph.bus(layer.bus)?, &source, layer, &plan)?;
+            continue;
+        }
         let index = match source_index(&sources, &layer.path) {
             Some(index) => index,
             None => {
-                let source = load(&layer.path)?;
+                // Shared instruments never follow links, including when an
+                // ordinary layer requests the same file before a note does.
+                let scoped = script.layers.iter().any(|l| l.note.is_some() && l.path == layer.path);
+                let source = load(&layer.path, !scoped)?;
                 resident_bytes += source.resident_bytes();
                 sources.push((layer.path.to_string(), source));
                 sources.len() - 1
@@ -244,7 +287,7 @@ pub(crate) fn encode_result(
 #[unconfined]
 fn evaluate(path: &str, output: &str, options: &ExportOptions) -> Result<(), &'static str> {
     let source = std::fs::read_to_string(path).map_err(|_| "cannot read recipe")?;
-    let script = recipe::parse(&source)?;
+    let script = recipe::parse(&source, std::path::PathBuf::from(".").as_path())?;
     let mix = render_file_mix(&script)?;
     let (bytes, report, _, _) = encode_result(&mix, options)?;
     // Never overwrite a source asset accidentally; version output filenames.
@@ -283,11 +326,14 @@ fn eval_args(recipe: &str, args: &[String]) -> Result<(), &'static str> {
     evaluate(recipe, output, &options)
 }
 
+#[unconfined]
 fn selftest() -> Result<(), &'static str> {
     resample::selftest()?;
     crate::analysis::selftest()?;
     crate::effects::selftest()?;
     crate::acoustics::selftest()?;
+    crate::moddelay::selftest()?;
+    crate::stream::selftest()?;
     let mut clip = audio::Audio { sample_rate: 48000, channels: 1, samples: Vec::new() };
     clip.samples.push(20000);
     clip.samples.push(-20000);
@@ -301,7 +347,7 @@ fn selftest() -> Result<(), &'static str> {
     assert!(output.samples[4] == -32768 && output.samples[5] == -20000);
     assert!(stats.peak == 40000 && stats.clipped_samples == 2);
     assert!(wave::decode(b"RIFF").is_err());
-    assert!(recipe::parse("layer a.wav 0 1000 0 0").is_err());
+    assert!(recipe::parse("layer a.wav 0 1000 0 0", std::path::PathBuf::from(".").as_path()).is_err());
     Ok(())
 }
 
@@ -311,8 +357,18 @@ fn dispatch() -> Result<(), &'static str> {
     if args.len() < 2 { say(SPEC); return Ok(()); }
     match args[1].as_str() {
         "spec" | "version" | "--version" | "--help" => { say(SPEC); Ok(()) }
+        "inspect" if args.len() == 3 && crate::file_open::instrument_name(&args[2]) => {
+            let bank = crate::instrument::read(std::path::PathBuf::from(".").as_path(), &args[2])?;
+            say(&format!("{}\n", bank.summary()));
+            Ok(())
+        }
+        "inspect" if args.len() == 3 && crate::preset::name(&args[2]) => {
+            let rack = crate::preset::read(std::path::PathBuf::from(".").as_path(), &args[2])?;
+            say(&format!("{}\n", rack.summary()));
+            Ok(())
+        }
         "inspect" if args.len() == 3 => {
-            let clip = load(&args[2])?;
+            let clip = load(&args[2], true)?;
             if let master::SourceAudio::Pcm16(pcm) = &clip {
                 say(&stats_json(pcm, &audio::inspect(pcm), false));
             } else {
@@ -322,7 +378,15 @@ fn dispatch() -> Result<(), &'static str> {
             Ok(())
         }
         "eval" if args.len() >= 3 => eval_args(&args[2], &args[3..]),
-        "mcp" if args.len() == 6 && args[2].as_str() == "--assets" && args[4].as_str() == "--outputs" => crate::mcp::run(&args[3], &args[5]),
+        "mcp" | "library" if args.len() >= 6 && args[2] == "--assets" && args[4] == "--outputs" => {
+            let writable = args.get(6).map(|s| s.as_str()) == Some("--writable-assets");
+            let next = if writable { 7 } else { 6 };
+            if args[1] == "mcp" && args.len() == next {
+                crate::mcp::run(&args[3], &args[5], writable, None)
+            } else if args[1] == "library" && args.len() == next + 1 {
+                crate::mcp::run(&args[3], &args[5], writable, Some(&args[next]))
+            } else { Err("invalid library or MCP arguments") }
+        }
         "selftest" if args.len() == 2 => { selftest()?; say("{\"ok\":true}\n"); Ok(()) }
         _ => Err("invalid invocation; run nora spec"),
     }

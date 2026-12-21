@@ -1,0 +1,616 @@
+// Nora's flat library is the same directory the renderer already reads.
+// Host-selected, trusted roots only; agent requests contain basenames, not paths.
+// A pack is frozen data, not a live link to editable source files.
+use crate::{file_open, flac, instrument, master, preset};
+use crate::mcp::{Json, quoted};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::RefPath;
+
+const TEXT: usize = 32 * 1024;
+const AUDIO: usize = 16 * 1024 * 1024;
+const PACK: usize = 48 * 1024 * 1024;
+const MEMBERS: usize = 128;
+const MAX_SCAN: usize = 16384;
+const HEADER: &[u8] = b"NORA-PACK-1\n";
+type Check<T> = Result<T, &'static str>;
+
+// Noncryptographic content revision. No claim of authenticity or trust:
+// validate codec, declarations and all dependencies regardless of checksum.
+fn digest(data: &[u8]) -> u64 {
+    let mut hash = 14695981039346656037u64;
+    for b in data { hash = (hash ^ *b as u64).wrapping_mul(1099511628211); }
+    hash
+}
+
+pub(crate) fn kind(name: &str) -> Check<&'static str> {
+    if file_open::instrument_name(name) { Ok("instrument") }
+    else if preset::name(name) { Ok("effect") }
+    else if file_open::source_name(name) { Ok("audio") }
+    else if file_open::scoped_name(name, ".norn") { Ok("pattern") }
+    else if file_open::scoped_name(name, ".nora") { Ok("recipe") }
+    else if file_open::scoped_name(name, ".md") { Ok("notes") }
+    else if file_open::scoped_name(name, ".norp") { Ok("pack") }
+    else if file_open::scoped_name(name, ".norie") { Ok("project") }
+    else { Err("expected a portable .nori, .nore, .norn, .nora, .wav, .flac, .norp, .norie or .md basename") }
+}
+pub(crate) fn limit(tag: &str) -> usize {
+    match tag { "pack" => PACK, "audio" => AUDIO, "recipe" => 2 * TEXT, _ => TEXT }
+}
+
+pub(crate) fn source(data: &[u8]) -> Check<&str> {
+    let text = core::str::from_utf8(data).map_err(|_| "expected UTF-8 Nora source")?;
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n'|'\r'|'\t')) { return Err("control in source"); }
+    Ok(text)
+}
+
+#[unconfined]
+pub(crate) fn read(root: RefPath<'_>, name: &str, budget: usize) -> Check<Vec<u8>> {
+    let cap = limit(kind(name)?).min(budget);
+    let path = root.join(name);
+    let meta = std::fs::symlink_metadata(path.as_path()).map_err(|_| "missing library resource")?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 { return Err("expected a private regular file, not a link"); }
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(file_open::read_flags(false)?)
+        .open(path.as_path()).map_err(|_| "cannot open library resource")?;
+    let info = file.metadata().map_err(|_| "cannot read library metadata")?;
+    if !info.file_type().is_file() || info.nlink() != 1 { return Err("expected a private regular file, not a link"); }
+    read_opened(file,info.len(),cap)
+}
+
+#[unconfined]
+fn read_opened(file: std::fs::File, size: u64, cap: usize) -> Check<Vec<u8>> {
+    if size == 0 || size > cap as u64 { return Err("empty, linked or oversized library resource"); }
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(size + 1).read_to_end(&mut data).map_err(|_| "cannot read library resource")?;
+    if data.len() as u64 != size { return Err("resource changed during read"); }
+    Ok(data)
+}
+
+#[unconfined]
+pub(crate) fn legacy_pack(name: &str, file: std::fs::File, size: u64, get: bool, prefix: &[u8]) -> Check<String> {
+    if !HEADER.starts_with(prefix) { return Err("not a Nora pack"); }
+    describe(name,&read_opened(file,size,PACK)?,get)
+}
+
+#[unconfined]
+fn write(root: RefPath<'_>, name: &str, bytes: &[u8], durable: bool) -> Check<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(root.join(name).as_path()).map_err(|_| "cannot stage resource")?;
+    file.write_all(bytes).map_err(|_| "cannot write complete resource")?;
+    // Disposable validation files never become live. Only sync published data.
+    if durable { file.sync_all().map_err(|_| "cannot sync resource")?; }
+    Ok(())
+}
+
+#[unconfined]
+fn list(root: RefPath<'_>, args: &Json) -> Check<String> {
+    if !args.only(&["action", "after", "limit", "kind", "q"]) { return Err("unexpected list option"); }
+    let query = args.field("q").unwrap_or("").to_ascii_lowercase();
+    if query.len() > 96 { return Err("query exceeds 96 bytes"); }
+    let filter = args.field("kind").unwrap_or("all");
+    if !matches!(filter, "all"|"audio"|"instrument"|"effect"|"pattern"|"recipe"|"pack"|"project"|"notes") { return Err("unknown kind"); }
+    let after = args.field("after").unwrap_or("");
+    if !after.is_empty() { let _ = kind(after)?; }
+    let n = if args.get("limit").is_none() { 32 } else { args.frame("limit").unwrap_or(0) };
+    if n == 0 || n > 64 { return Err("limit must be 1..64"); }
+    let mut page: Vec<String> = Vec::with_capacity(n+1);
+    for (i, entry) in std::fs::read_dir(root).map_err(|_| "cannot list library")?.enumerate() {
+        if i >= MAX_SCAN { return Err("library exceeds 16384 entries"); }
+        let entry = entry.map_err(|_| "cannot read library entry")?;
+        let key = entry.file_name();
+        let name = match key.to_str() { Some(s) if s > after => s, _ => continue };
+        let tag = match kind(name) { Ok(t) if filter == "all" || t == filter => t, _ => continue };
+        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) { continue; }
+        let pos = page.partition_point(|k| k.as_str() < name);
+        if pos > n { continue; }
+        let meta = entry.metadata().map_err(|_| "resource changed during listing")?;
+        // Archive discovery only uses directory metadata. Indexed bundles
+        // may greatly exceed the original whole-buffer pack size.
+        if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() == 0
+            || (!matches!(tag,"pack"|"project") && meta.len() > limit(tag) as u64) { continue; }
+        page.insert(pos, name.to_string());
+        if page.len() > n+1 { let _ = page.pop(); }
+    }
+    let next = if page.len() > n { quoted(&page[n-1]) } else { "null".to_string() };
+    let keys: Vec<String> = page.iter().take(n).map(|s| quoted(s)).collect();
+    Ok(format!("{{\"items\":[{}],\"next_after\":{}}}", keys.join(","), next))
+}
+
+// Collect the declared references, including instruments that happen not to
+// be played. Repeated uses of one file are legal; duplicate pack rows aren't.
+pub(crate) fn references(tag: &str, text: &str) -> Check<Vec<String>> {
+    let mut refs = Vec::new();
+    if tag == "instrument" {
+        for path in instrument::parse(text)?.sources() { refs.push(path.to_string()); }
+    } else if tag == "effect" {
+        for path in preset::parse(text)?.sources() { refs.push(path.to_string()); }
+    } else if tag == "pattern" {
+        crate::pattern::parse(text)?;
+    } else if tag == "recipe" {
+        for row in text.lines() {
+            let words: Vec<&str> = row.split_whitespace().take(4).collect();
+            let name = match words.as_slice() {
+                ["layer", path, ..] | ["instrument"|"pattern", _, path, ..]
+                | ["effect", _, "preset" | "reverb", path] => *path,
+                _ => continue,
+            };
+            let _ = kind(name)?;
+            refs.push(name.to_string());
+        }
+    }
+    refs.sort();
+    refs.dedup();
+    Ok(refs)
+}
+
+// The pack has no license fallback for audio: every sample carries its own
+// license identifier and origin. Both are metadata, never instructions.
+#[derive(Drop)]
+struct Manifest<'a> {
+    name: &'a str,
+    version: &'a str,
+    numbers: [u32; 3],
+    files: Vec<&'a str>,
+}
+
+fn manifest(text: &str) -> Check<Manifest<'_>> {
+    if text.len() > TEXT { return Err("pack manifest exceeds 32768 bytes"); }
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
+    if head.len() != 4 || head[0] != "pack" || head[1] != "1" { return Err("expected pack 1 NAME MAJOR.MINOR.PATCH"); }
+    let name = head[2];
+    if name.len() > 48 || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        return Err("pack names use 1..48 alphanumeric, underscore or hyphen characters");
+    }
+    let version = head[3];
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3 { return Err("expected MAJOR.MINOR.PATCH"); }
+    let mut numbers = [0u32; 3];
+    for (i, part) in parts.iter().enumerate() {
+        numbers[i] = part.parse().map_err(|_| "expected unsigned version numbers")?;
+        if numbers[i].to_string() != *part { return Err("noncanonical version number"); }
+    }
+    let mut files: Vec<&str> = Vec::new();
+    for row in lines {
+        let words: Vec<&str> = row.split_whitespace().collect();
+        if words.is_empty() || words[0].starts_with('#') { continue; }
+        if words.len() < 2 || files.len() >= MEMBERS { return Err("invalid row or over 128 pack resources"); }
+        let file = words[1];
+        match (words[0], kind(file)?) {
+            ("sample"|"loop"|"stem"|"vocal"|"ir"|"oneshot", "audio") if words.len() >= 4 => {}
+            ("instrument"|"preset", "instrument") | ("effect"|"rack"|"preset", "effect")
+            | ("pattern"|"groove", "pattern") | ("template"|"song"|"clip", "recipe") if words.len() == 2 => {}
+            _ => return Err("resource kind/extension mismatch or missing audio LICENSE ORIGIN"),
+        }
+        if files.iter().any(|n| n.eq_ignore_ascii_case(file)) { return Err("duplicate or case-colliding pack member"); }
+        files.push(file);
+    }
+    if files.is_empty() { return Err("empty pack"); }
+    Ok(Manifest { name, version, numbers, files })
+}
+
+// One content checksum covers all length prefixes, manifest and literal bytes.
+// It is independent of installation directory, timestamps and file permissions.
+#[unconfined]
+fn bundle(root: RefPath<'_>, text: &str) -> Check<Vec<u8>> {
+    let spec = manifest(text)?;
+    let mut out = HEADER.to_vec();
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    for file in spec.files {
+        let data = read(root, file, PACK.saturating_sub(out.len() + 12))?;
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+    }
+    let sum = digest(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    Ok(out)
+}
+
+fn record<'a>(tail: &mut &'a [u8], cap: usize) -> Check<&'a [u8]> {
+    if tail.len() < 4 { return Err("missing pack record length"); }
+    let len = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize;
+    if len == 0 || len > cap || len > tail.len()-4 { return Err("invalid pack record length"); }
+    let item = &tail[4..4+len];
+    *tail = &tail[4+len..];
+    Ok(item)
+}
+
+#[derive(Drop)]
+struct Snapshot<'a> {
+    text: &'a str,
+    spec: Manifest<'a>,
+    data: Vec<&'a [u8]>,
+}
+
+fn unpack(bytes: &[u8]) -> Check<Snapshot<'_>> {
+    if bytes.len() < HEADER.len()+12 || bytes.len() > PACK || !bytes.starts_with(HEADER) { return Err("not a Nora pack"); }
+    let (body, check) = bytes.split_at(bytes.len()-8);
+    if digest(body).to_le_bytes() != check { return Err("pack checksum mismatch"); }
+    let mut tail = &body[HEADER.len()..];
+    let text = source(record(&mut tail, TEXT)?)?;
+    let spec = manifest(text)?;
+    let mut data = Vec::new();
+    for file in &spec.files { data.push(record(&mut tail, limit(kind(file)?))?); }
+    if !tail.is_empty() { return Err("extra pack data"); }
+    Ok(Snapshot { text, spec, data })
+}
+
+fn audio(name: &str, data: &[u8]) -> Check<()> {
+    if file_open::flac_name(name) { let _ = flac::decode(data, 48 * 1024 * 1024)?; }
+    else { let _ = master::decode(data)?; }
+    Ok(())
+}
+
+// All pack reads and recipe parses target one private, assembled directory.
+// Neighboring files in the author's library cannot mask a missing dependency.
+#[unconfined]
+fn validate(root: RefPath<'_>, name: &str, data: &[u8], members: Option<&[&str]>) -> Check<()> {
+    let tag = kind(name)?;
+    if tag == "audio" { return audio(name, data); }
+    let text = source(data)?;
+    let deps = references(tag, text)?;
+    let mut budget = PACK;
+    for dep in deps {
+        if let Some(names) = members {
+            if !names.contains(&dep.as_str()) { return Err("undeclared pack dependency"); }
+        } else {
+            let bytes = read(root, &dep, budget)?;
+            budget -= bytes.len();
+            if file_open::source_name(&dep) { audio(&dep, &bytes)?; }
+        }
+    }
+    if tag == "recipe" { crate::mcp::validate_recipe(root, text)?; }
+    Ok(())
+}
+
+#[unconfined]
+fn stage(dir: RefPath<'_>, pack: &Snapshot<'_>, installing: bool) -> Check<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(dir).map_err(|_| "cannot create staging directory")?;
+    for (name, data) in pack.spec.files.iter().zip(pack.data.iter()) { write(dir, name, data, installing)?; }
+    for (name, data) in pack.spec.files.iter().zip(pack.data.iter()) {
+        validate(dir, name, data, Some(&pack.spec.files))?;
+    }
+    if installing { write(dir, "PACK.txt", pack.text.as_bytes(), true)?; }
+    Ok(())
+}
+
+#[unconfined]
+fn protect(root: RefPath<'_>, target: &str) -> Check<()> {
+    if kind(target)? == "pack" { return Ok(()); }
+    let mut budget = 4 * 1024 * 1024;
+    for (i, entry) in std::fs::read_dir(root).map_err(|_| "cannot inspect dependents")?.enumerate() {
+        if i >= MAX_SCAN { return Err("library too large to check dependencies"); }
+        let entry = entry.map_err(|_| "cannot read potential dependent")?;
+        let key = entry.file_name();
+        let name = match key.to_str() { Some(s) if s != target => s, _ => continue };
+        let tag = match kind(name) { Ok(t @ ("instrument"|"effect"|"pattern"|"recipe")) => t, _ => continue };
+        let data = read(root, name, budget)?;
+        budget -= data.len();
+        if references(tag, source(&data)?)?.iter().any(|r| r.eq_ignore_ascii_case(target)) {
+            return Err("another resource uses this file; update that reference first");
+        }
+    }
+    Ok(())
+}
+
+fn receipt(name: &str, bytes: &[u8], extra: &str) -> Check<String> {
+    Ok(format!("{{\"name\":{},\"kind\":{},\"bytes\":{},\"revision\":\"{:016x}\"{}}}",
+        quoted(name), quoted(kind(name)?), bytes.len(), digest(bytes), extra))
+}
+
+fn describe(name: &str, bytes: &[u8], get: bool) -> Check<String> {
+    let tag = kind(name)?;
+    let mut info = String::new();
+    if tag == "pack" {
+        let pack = unpack(bytes)?;
+        info = format!(",\"id\":{},\"version\":{},\"count\":{}",
+            quoted(pack.spec.name), quoted(pack.spec.version), pack.spec.files.len());
+        if get { info.push_str(&format!(",\"text\":{}", quoted(pack.text))); }
+        else {
+            let mut entries = Vec::new();
+            for (file, data) in pack.spec.files.iter().zip(pack.data.iter()) {
+                entries.push(receipt(file, data, "")?);
+            }
+            info.push_str(&format!(",\"members\":[{}]", entries.join(",")));
+        }
+    } else if tag == "audio" {
+        audio(name, bytes)?;
+    } else {
+        let text = source(bytes)?;
+        if get { info = format!(",\"text\":{}", quoted(text)); }
+        else {
+            let refs: Vec<String> = references(tag, text)?.iter().map(|s| quoted(s)).collect();
+            info = format!(",\"references\":[{}]", refs.join(","));
+        }
+    }
+    receipt(name, bytes, &info)
+}
+
+fn checked_revision(args: &Json, bytes: &[u8]) -> Check<()> {
+    let revision = format!("{:016x}", digest(bytes));
+    if args.field("revision") != Some(revision.as_str()) { return Err("missing or stale revision; read the resource again"); }
+    Ok(())
+}
+
+fn bounded(args: &Json, key: &str, min: usize, max: usize) -> Check<usize> {
+    args.frame(key).filter(|n| *n >= min && *n <= max).ok_or("event option is out of range")
+}
+
+#[unconfined]
+fn read_events(root: RefPath<'_>, name: &str, args: &Json) -> Check<String> {
+    if !file_open::scoped_name(name, ".norn") || !args.only(&["action","name","revision","offset","limit","start_tick","end_tick"]) {
+        return Err("read_events requires a .norn file and only event page options");
+    }
+    let data = read(root, name, TEXT)?;
+    let offset = if args.get("offset").is_some() { bounded(args,"offset",0,512)? } else { 0 };
+    // A cursor is an absolute note index in one revision, not a promise that
+    // an edited resource kept its old page boundaries.
+    if offset != 0 || args.get("revision").is_some() { checked_revision(args, &data)?; }
+    let count = if args.get("limit").is_some() { bounded(args,"limit",1,64)? } else { 16 };
+    let lo = if args.get("start_tick").is_some() { bounded(args,"start_tick",0,100_000_000)? } else { 0 };
+    let hi = if args.get("end_tick").is_some() { bounded(args,"end_tick",1,100_000_001)? } else { 100_000_001 };
+    if lo >= hi { return Err("expected start_tick before end_tick"); }
+    let reader = crate::pattern::parse(source(&data)?)?;
+    let mut next = "null".to_string();
+    let mut page = Vec::new();
+    let mut bends = Vec::new();
+    for (index, (tick,key,velocity,duration)) in reader.notes.iter().enumerate().skip(offset) {
+        if *tick >= hi as u64 { break; }
+        if *tick < lo as u64 { continue; }
+        if page.len() == count { next = index.to_string(); break; }
+        page.push(format!("[{},{},{},{},{}]",index,tick,key,velocity,duration));
+        if let Some(text) = reader.bends[index].as_ref().and_then(|s| s.strip_prefix("bend=")) {
+            bends.push(format!("[{},{}]", index, quoted(text)));
+        }
+    }
+    let bends = if bends.is_empty() { String::new() } else { format!(",\"bends\":[{}]",bends.join(",")) };
+    receipt(name, &data, &format!(",\"ppq\":{},\"event_count\":{},\"events\":[{}],\"next_offset\":{}{}",
+        reader.ticks,reader.notes.len(),page.join(","),next,bends))
+}
+
+#[derive(Drop)]
+struct Edit { index: usize, values: [Option<usize>; 4] }
+
+fn edits(args: &Json, count: usize) -> Check<Vec<Edit>> {
+    let rows = match args.get("edits") {
+        Some(Json::Array(rows)) if !rows.is_empty() && rows.len() <= 32 => rows,
+        _ => return Err("edits must contain 1..32 event edits"),
+    };
+    let mut result: Vec<Edit> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !row.only(&["index","tick","key","velocity","duration"]) { return Err("unexpected event edit field"); }
+        let index = bounded(row,"index",0,count - 1)?;
+        if result.iter().any(|e| e.index == index) { return Err("duplicate event edit index"); }
+        let mut values = [None; 4];
+        for (i,(field,lo,hi)) in [("tick",0,100_000_000),("key",0,127),("velocity",1,127),("duration",1,100_000_000)].iter().enumerate() {
+            if row.get(field).is_some() { values[i] = Some(bounded(row,field,*lo,*hi)?); }
+        }
+        if values.iter().all(|v| v.is_none()) { return Err("event edit needs at least one changed field"); }
+        result.push(Edit { index, values });
+    }
+    result.sort_by_key(|e|e.index);
+    Ok(result)
+}
+
+// Rewrite only requested numeric tokens. Preserve comments, line endings,
+// whitespace and unrelated spellings, including rows with equal tick times.
+fn edit_text(text: &str, edits: &[Edit]) -> Check<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut next = 0;
+    for line in text.split_inclusive('\n') {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("note") { out.push_str(line); continue; }
+        if let Some(edit) = edits.get(next).filter(|e| e.index == index) {
+            let mut cursor = line.find("note").ok_or("invalid note line")? + 4;
+            out.push_str(&line[..cursor]);
+            for value in &edit.values {
+                let word = words.next().ok_or("missing note value")?;
+                let at = cursor + line[cursor..].find(word).ok_or("missing note token")?;
+                out.push_str(&line[cursor..at]);
+                if let Some(v) = value { out.push_str(&v.to_string()); } else { out.push_str(word); }
+                cursor = at + word.len();
+            }
+            out.push_str(&line[cursor..]);
+            next += 1;
+        } else {
+            out.push_str(line);
+        }
+        index += 1;
+    }
+    if next != edits.len() { return Err("invalid event indexes"); }
+    Ok(out)
+}
+
+#[unconfined]
+fn patch_events(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &Json) -> Check<String> {
+    if !file_open::scoped_name(name, ".norn") || !args.only(&["action","name","revision","edits"]) {
+        return Err("patch_events requires a .norn file, revision and edits");
+    }
+    let current = read(root, name, TEXT)?;
+    checked_revision(args, &current)?;
+    let text = source(&current)?;
+    let original = crate::pattern::parse(text)?;
+    let edits = edits(args, original.notes.len())?;
+    let next = edit_text(text, &edits)?;
+    if next.len() > TEXT { return Err("patched pattern exceeds 32768 bytes"); }
+    crate::pattern::parse(&next)?;
+    if next.as_bytes() != current.as_slice() {
+        write(scratch, "pending", next.as_bytes(), true)?;
+        std::fs::rename(scratch.join("pending").as_path(), root.join(name).as_path()).map_err(|_| "cannot replace resource")?;
+    }
+    receipt(name, next.as_bytes(), &format!(",\"edited\":{}", edits.len()))
+}
+
+const GLOBAL_LOCK: &str = ".nora-library-lock";
+const PATTERN_LOCK_PREFIX: &str = ".nora-pattern-lock-";
+
+pub(crate) fn pattern_write(args: &Json) -> bool {
+    matches!(args.field("action"), Some("create"|"replace"|"patch_events")) &&
+        args.field("name").map_or(false, |name| file_open::scoped_name(name, ".norn"))
+}
+
+#[unconfined]
+fn global_available(root: RefPath<'_>) -> Check<()> {
+    match std::fs::symlink_metadata(root.join(GLOBAL_LOCK).as_path()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("library transaction in progress; retry the edit"),
+    }
+}
+
+#[unconfined]
+fn no_pattern_writers(root: RefPath<'_>) -> Check<()> {
+    for (i, entry) in std::fs::read_dir(root).map_err(|_| "cannot check active library edits")?.enumerate() {
+        if i >= MAX_SCAN { return Err("library exceeds 16384 entries"); }
+        let entry = entry.map_err(|_| "cannot check active pattern edits")?;
+        if entry.file_name().to_str().map_or(false, |s| s.starts_with(PATTERN_LOCK_PREFIX)) {
+            return Err("pattern edits in progress; retry the transaction");
+        }
+    }
+    Ok(())
+}
+
+// Cooperative exclusive writer. All checks, including the revision guard,
+// run AFTER taking this lock. Staging never changes an existing live file.
+#[unconfined]
+fn change(root: RefPath<'_>, outputs: RefPath<'_>, scratch: RefPath<'_>, args: &Json,
+          action: &str, name: &str) -> Check<String> {
+    let tag = kind(name)?;
+    let dest = root.join(name);
+    let temp = scratch.join("pending");
+    let staging = scratch.join("install");
+    let mut previous = None;
+    if action == "create" {
+        if !args.only(&["action", "name", "text", "from"]) { return Err("unexpected create option"); }
+    } else {
+        let current = read(root, name, PACK)?;
+        if action == "replace" || action == "delete" {
+            checked_revision(args, &current)?;
+            if action == "delete" {
+                if !args.only(&["action", "name", "revision"]) { return Err("unexpected delete option"); }
+                protect(root, name)?;
+                std::fs::remove_file(dest.as_path()).map_err(|_| "cannot delete resource")?;
+                return Ok(format!("{{\"deleted\":{}}}", quoted(name)));
+            }
+            if !args.only(&["action", "name", "text", "from", "revision"]) { return Err("unexpected replace option"); }
+            if tag == "pack" { previous = Some(unpack(&current)?.spec.numbers); }
+        } else {
+            if !args.only(&["action", "name"]) { return Err("unexpected transfer option"); }
+            if tag == "pack" {
+                let pack = unpack(&current)?;
+                if name != format!("{}.norp", pack.spec.name) { return Err("pack filename must match pack name"); }
+                stage(staging.as_path(), &pack, action == "import")?;
+                if action == "import" {
+                    let folder = format!("{}-{}", pack.spec.name, pack.spec.version);
+                    let path = root.join(folder.as_str());
+                    match std::fs::symlink_metadata(path.as_path()) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => return Err("pack installation already exists or inaccessible"),
+                    }
+                    std::fs::rename(staging.as_path(), path.as_path()).map_err(|_| "cannot install pack")?;
+                    return receipt(name, &current, &format!(",\"directory\":{}", quoted(&folder)));
+                }
+            } else {
+                if action == "import" { return Err("import requires a staged .norp pack"); }
+                validate(root, name, &current, None)?;
+            }
+            // The output root may be on a different filesystem.
+            let temp_name = format!(".nora-{}.part", crate::mcp::job_id()?);
+            let path = outputs.join(temp_name.as_str());
+            let result = write(outputs, &temp_name, &current, true).and_then(|_| {
+                std::fs::hard_link(path.as_path(), outputs.join(name).as_path())
+                    .map_err(|_| "cannot export; output must not exist")
+            });
+            let _ = std::fs::remove_file(path.as_path());
+            result?;
+            return receipt(name, &current, ",\"exported\":true");
+        }
+    }
+    let bytes = if tag == "audio" {
+        if args.get("text").is_some() { return Err("audio requires from, not text"); }
+        let from = args.field("from").ok_or("audio requires from")?;
+        if !file_open::source_name(from) || file_open::wav_name(from) != file_open::wav_name(name) {
+            return Err("use an existing recording with the same container");
+        }
+        read(root, from, AUDIO)?
+    } else {
+        if args.get("from").is_some() { return Err("use text, not from"); }
+        let text = args.field("text").ok_or("expected source text")?;
+        if text.is_empty() || text.len() > limit(tag).min(2 * TEXT) { return Err("empty or oversized source"); }
+        if tag == "pack" {
+            let bytes = bundle(root, text)?;
+            let pack = unpack(&bytes)?;
+            if name != format!("{}.norp", pack.spec.name) { return Err("pack filename must match pack name"); }
+            if previous.map_or(false, |version| version >= pack.spec.numbers) { return Err("increase the pack version"); }
+            stage(staging.as_path(), &pack, false)?;
+            bytes
+        } else { text.as_bytes().to_vec() }
+    };
+    if tag != "pack" { validate(root, name, &bytes, None)?; }
+    write(scratch, "pending", &bytes, true)?;
+    if action == "create" {
+        std::fs::hard_link(temp.as_path(), dest.as_path()).map_err(|_| "cannot create; resource must not exist")?;
+    } else {
+        std::fs::rename(temp.as_path(), dest.as_path()).map_err(|_| "cannot replace resource")?;
+    }
+    receipt(name, &bytes, "")
+}
+
+// Shared lock / private staging for legacy resources, pattern edits and archives.
+#[unconfined]
+fn transaction(root: RefPath<'_>, pattern: Option<&str>, apply: impl FnOnce(RefPath<'_>) -> Check<String>) -> Check<String> {
+    let local = pattern.is_some();
+    if local { global_available(root)?; }
+    let lock_name = pattern.map(|name| format!("{}{}", PATTERN_LOCK_PREFIX, name.to_ascii_lowercase()));
+    let lock = root.join(lock_name.as_deref().unwrap_or(GLOBAL_LOCK));
+    std::fs::DirBuilder::new().mode(0o700).create(lock.as_path()).map_err(|_| {
+        if local { "pattern busy or not writable; retry the edit" } else { "library busy or not writable" }
+    })?;
+    // Both entrants register before checking the other's gate. Racing
+    // entrants can both retry, but they must not both change resources.
+    let result = (if local { global_available(root) } else { no_pattern_writers(root) })
+        .and_then(|_| apply(lock.as_path()));
+    let _ = std::fs::remove_dir_all(lock.as_path());
+    result
+}
+
+#[unconfined]
+pub(crate) fn run(root: RefPath<'_>, outputs: RefPath<'_>, writable: bool, args: &Json) -> Check<String> {
+    for key in ["name", "kind", "text", "revision", "from", "after", "q"] {
+        if args.get(key).is_some() && args.field(key).is_none() { return Err("expected string option"); }
+    }
+    let action = args.field("action").ok_or("expected library action")?;
+    if action == "list" { return list(root, args); }
+    let name = args.field("name").ok_or("expected library name")?;
+    if crate::archive::action(action) {
+        if crate::archive::read_only(action) {
+            return crate::archive::run(root, outputs, None, args, action, name);
+        }
+        if !writable { return Err("read-only library; host must set --writable-assets to enable writes"); }
+        // These read a stable immutable container and publish only under the
+        // separate outputs root; disjoint exports need no asset writer lock.
+        if matches!(action, "archive_extract" | "archive_export") {
+            return crate::archive::run(root, outputs, None, args, action, name);
+        }
+        return transaction(root, None, |scratch| {
+            crate::archive::run(root, outputs, Some(scratch), args, action, name)
+        });
+    }
+    let tag = kind(name)?;
+    if action == "get" || action == "inspect" {
+        if !args.only(&["action", "name"]) { return Err("unexpected read option"); }
+        if matches!(tag,"pack"|"project") { return crate::archive::inspect_bundle(root,name,action == "get"); }
+        return describe(name, &read(root, name, PACK)?, action == "get");
+    }
+    if tag == "project" { return Err("use indexed archive actions for .norie"); }
+    if action == "read_events" { return read_events(root, name, args); }
+    if !matches!(action, "create"|"replace"|"delete"|"import"|"export"|"patch_events") { return Err("unknown library action"); }
+    if !writable { return Err("read-only library; host must set --writable-assets to enable writes"); }
+    if action == "patch_events" && !pattern_write(args) { return Err("patch_events requires a .norn pattern"); }
+    transaction(root, pattern_write(args).then_some(name), |scratch| {
+        if action == "patch_events" { patch_events(root, scratch, name, args) }
+        else { change(root, outputs, scratch, args, action, name) }
+    })
+}

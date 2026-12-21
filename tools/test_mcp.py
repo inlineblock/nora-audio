@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix="nora-mcp-") as work:
         assert i["result"]["protocolVersion"] == "2025-11-25"
         send(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
         tools = rpc(1,"tools/list")["result"]["tools"]
-        assert [t["name"] for t in tools] == ["nora_spec","nora_inspect","nora_preflight","nora_eval","nora_preview","nora_compare","nora_batch","nora_assets","nora_output_status","nora_sweep","nora_analyze"]
+        assert [t["name"] for t in tools] == ["nora_spec","nora_inspect","nora_preflight","nora_eval","nora_preview","nora_compare","nora_batch","nora_assets","nora_output_status","nora_sweep","nora_analyze","nora_library"]
         spec = tool(2,"nora_spec")["content"][0]["text"]
         assert "mix RATE FRAMES" in spec
         info = tool(3,"nora_inspect",{"asset":"hit.wav"})["structuredContent"]
@@ -59,7 +59,8 @@ with tempfile.TemporaryDirectory(prefix="nora-mcp-") as work:
         assert tool(5,"nora_eval",{"recipe":recipe,"output":"mix.wav"})["isError"]
         assert (outputs / "mix.wav").read_bytes()==original
         assert tool(6,"nora_inspect",{"asset":"missing.wav"})["isError"]
-        assert tool(7,"nora_eval",{"recipe":"mix 48000 2880001\n","output":"large.wav"})["isError"]
+        assert tool(70,"nora_preflight",{"recipe":"mix 48000 2880001\n"})["structuredContent"]["ok"]
+        assert tool(7,"nora_eval",{"recipe":"mix 48000 28800001\n","output":"large.wav"})["isError"]
         assert not (outputs / "large.wav").exists()
         send(b'{"jsonrpc":"2.0","id":8,"method":"ping","method":"tools/list"}')
         assert receive(None)["error"]["code"] == -32700

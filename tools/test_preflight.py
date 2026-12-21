@@ -13,10 +13,10 @@ def verify(root):
     assets, outputs = root / "assets", root / "outputs"
     assets.mkdir()
     outputs.mkdir()
-    with wave.open(str(assets / "Room_Loop.wav"), "wb") as wav:
+    with wave.open(str(assets / "Bowl_Loop.wav"), "wb") as wav:
         wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
         wav.writeframes(struct.pack("<16h", *range(16)))
-    (assets / "alias.wav").symlink_to(assets / "Room_Loop.wav")
+    (assets / "alias.wav").symlink_to(assets / "Bowl_Loop.wav")
     # Exact shape is valid; float sample itself is deliberately not.
     (assets / "BadFloat.wav").write_bytes(
         struct.pack("<4sI4s4sIHHIIHH4sIf", b"RIFF", 40, b"WAVE", b"fmt ", 16,
@@ -50,15 +50,17 @@ def verify(root):
                            "clientInfo":{"name":"preflight-check","version":"1"}})
         tools = rpc("tools/list", {})["tools"]
         assert next(tool for tool in tools if tool["name"] == "nora_preflight")["annotations"]["readOnlyHint"]
-        intro = "# Synthetic staging\n\nmix 48000 96\nbus Wide master\ncue wall 24\n"
-        good = intro+"layer Room_Loop.wav 0 900 0 0 out=8 resample bus=Wide\n"+                     "layer Room_Loop.wav @wall 500 0 0 out=8 resample bus=Wide\n"
+        intro = "# Pier Nine\n\nmix 48000 96\nbus Wide master\ncue wall 24\n"
+        good = intro+"layer Bowl_Loop.wav 0 900 0 0 out=8 resample bus=Wide\n"+                     "layer Bowl_Loop.wav @wall 500 0 0 out=8 resample bus=Wide\n"
         pre = call("nora_preflight", good, channels=1, format="pcm24")
         assert not pre["isError"], pre
         estimates = pre["structuredContent"]
         assert estimates == {
             "ok": True, "rate":48000, "frames":96, "channels":1, "sample_format":"pcm24",
             "output_pcm_bytes":288, "assets":1, "input_read_bytes_est":76,
-            "decoded_audio_bytes_est":32, "frame_visits":128, "resampler_work_units":305472,
+            "decoded_audio_bytes_est":32, "flac_index_bytes_upper":0,
+            "flac_initial_work_units_upper":0, "frame_visits":128, "resampler_work_units":305472,
+            "voice_work_units":0, "voice_bytes_peak_est":0,
             "bus_work_units":96, "q20_bus_bytes_upper":3072, "room_effects":0,
             "room_budget_checked":True, "pcm_checked":False,
         }, estimates
@@ -66,11 +68,11 @@ def verify(root):
         fail(good.replace("@wall", "@missing"), 7, "start", "unknown cue; define cue NAME FRAME before using @NAME")
         fail(good.replace("out=8", "out=300", 1), 6, "in/out", "source range outside recording or empty")
         fail(good.replace(" out=8 resample", " out=8", 1), 6, "resample", "sample-rate mismatch; add resample to the layer")
-        fail(good.replace("Room_Loop.wav", "../private.wav", 1), 6, "asset", "WAV or FLAC asset must be a portable basename")
-        fail(good.replace("Room_Loop.wav", "alias.wav", 1), 6, "asset", "asset must be a regular file, not a link")
-        fail(good.replace("Room_Loop.wav", "absent.wav", 1), 6, "asset", "cannot read asset")
+        fail(good.replace("Bowl_Loop.wav", "../private.wav", 1), 6, "asset", "WAV or FLAC asset must be a portable basename")
+        fail(good.replace("Bowl_Loop.wav", "alias.wav", 1), 6, "asset", "asset must be a regular file, not a link")
+        fail(good.replace("Bowl_Loop.wav", "absent.wav", 1), 6, "asset", "cannot read asset")
         fail(good.replace("Wide master", "Wide Nonexistent"), None, "graph", "bus routes to an unknown output bus")
-        fail(intro+"effect Wide reverb Room_Loop.wav 1 .5", None, "reverb", "reverb impulse rate must match the mix; resample it first")
+        fail(intro+"effect Wide reverb Bowl_Loop.wav 1 .5", None, "reverb", "reverb impulse rate must match the mix; resample it first")
 
         room = call("nora_preflight", good+"effect Wide delay 1 1")
         assert not room["isError"] and room["structuredContent"]["room_effects"] == 1, room

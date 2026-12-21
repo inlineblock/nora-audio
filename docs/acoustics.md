@@ -29,7 +29,7 @@ selected for production.
   decay without full direct convolution. Buffers are allocated at construction,
   up to roughly 32 MiB for the maximum stereo response. The longest partition
   can produce a compute burst, so this is not a hard-real-time game audio
-  plugin. Use the game engine’s real-time mixer or bake measured environments for play.
+  plugin. Use Unreal's real-time mixer or bake measured environments for play.
 - This is not a stadium impulse itself. Match IR distance and venue coverage
   to the scene (field vs. concourse, bowl, tunnel), and use separately recorded
   crowd/field sources for the content rather than mistaking a reverb for it.

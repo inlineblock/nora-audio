@@ -38,7 +38,7 @@ fn valid_sample(sample: f64) -> bool {
     sample.is_finite() && sample.abs() <= MAX_INPUT_LEVEL
 }
 
-fn valid_frame(frame: Frame) -> bool {
+pub(crate) fn valid_frame(frame: Frame) -> bool {
     valid_sample(frame.0) && valid_sample(frame.1)
 }
 
@@ -356,9 +356,13 @@ fn delay_offset(frames: f64, rate: u32) -> Result<Offset, &'static str> {
     if !frames.is_finite() || frames < 0.0 || frames > mul(rate as f64, 2.0) {
         return Err("delay must be between zero and two seconds in frames");
     }
+    Ok(known_delay_offset(frames))
+}
+
+fn known_delay_offset(frames: f64) -> Offset {
     let integral = frames.floor();
     let whole: usize = std::num::casts::FloatCast::cast(integral);
-    Ok(Offset { whole, fraction: sub(frames, integral) })
+    Offset { whole, fraction: sub(frames, integral) }
 }
 
 #[derive(Drop)]
@@ -370,13 +374,25 @@ pub struct StereoDelay {
 }
 
 fn delayed_slots(offset: Offset, cursor: usize, length: usize) -> (usize, usize) {
-    let recent = (cursor + length - offset.whole) % length;
+    let recent = if cursor >= offset.whole { cursor - offset.whole } else { cursor + length - offset.whole };
     let older = if recent == 0 { length - 1 } else { recent - 1 };
     (recent, older)
 }
 
 fn interpolate(recent: f64, older: f64, fraction: f64) -> f64 {
     add(recent, mul(fraction, sub(older, recent)))
+}
+
+fn read_delay(buffer: &[Frame], cursor: usize, left: Offset, right: Offset) -> Frame {
+    let (left_recent, left_older) = delayed_slots(left, cursor, buffer.len());
+    let (right_recent, right_older) = delayed_slots(right, cursor, buffer.len());
+    (interpolate(buffer[left_recent].0, buffer[left_older].0, left.fraction),
+     interpolate(buffer[right_recent].1, buffer[right_older].1, right.fraction))
+}
+
+// Only called with finite, causal offsets from an admitted modulated ring.
+pub(crate) fn read_variable_delay(buffer: &[Frame], cursor: usize, left: f64, right: f64) -> Frame {
+    read_delay(buffer, cursor, known_delay_offset(left), known_delay_offset(right))
 }
 
 impl StereoDelay {
@@ -394,11 +410,8 @@ impl StereoDelay {
         let cursor = self.cursor;
         let length = self.buffer.len();
         self.buffer[cursor] = sample;
-        let (left_recent, left_older) = delayed_slots(self.left, cursor, length);
-        let (right_recent, right_older) = delayed_slots(self.right, cursor, length);
         self.cursor = if cursor + 1 == length { 0 } else { cursor + 1 };
-        (interpolate(self.buffer[left_recent].0, self.buffer[left_older].0, self.left.fraction),
-         interpolate(self.buffer[right_recent].1, self.buffer[right_older].1, self.right.fraction))
+        read_delay(&self.buffer, cursor, self.left, self.right)
     }
 
     pub fn process_frame(&mut self, sample: Frame) -> Result<Frame, &'static str> {

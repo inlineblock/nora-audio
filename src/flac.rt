@@ -7,9 +7,13 @@ const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_METADATA_BLOCKS: usize = 128;
 const MAX_BLOCK: usize = 16_384;
 const MAX_CODED_FRAMES: usize = 262_144;
-// A shared fixed-size read buffer feeds the frame decoder. A window
-// does not allocate the whole encoded body, even when it keeps tail PCM.
-const IO_BYTES: usize = 64 * 1024;
+// Full validation on the opened source establishes positions once. Frame
+// coding bounds CPU independently of the size of a decoded output window.
+pub(crate) const STREAM_WORK: usize = 8_000_000_000;
+pub(crate) const IO_BYTES: usize = 64 * 1024;
+pub(crate) const CACHE_FRAMES: usize = 8;
+pub(crate) const CACHE_BYTES: usize = CACHE_FRAMES * MAX_BLOCK * 2 * 8;
+pub(crate) const SCRATCH_BYTES: usize = IO_BYTES + MAX_BLOCK * 2 * 8;
 
 pub(crate) const MAX_DECODE_WORK: usize = 64_000_000;
 pub(crate) const MAX_JOB_DECODE_WORK: usize = 128_000_000;
@@ -32,6 +36,11 @@ pub(crate) struct Layout {
 impl Layout {
     pub(crate) fn format(&self) -> wave::Format {
         if self.bits == 16 { wave::Format::Pcm16 } else { wave::Format::Pcm24 }
+    }
+
+    pub(crate) fn index_bytes(&self) -> usize {
+        let upper = ((self.frames - 1) / self.block_min + 1).min(MAX_CODED_FRAMES);
+        upper * core::mem::size_of::<Position>()
     }
 
     pub(crate) fn decoded_bytes(&self, frames: usize) -> usize {
@@ -408,10 +417,13 @@ fn decode_frame(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct Position { offset: u32, sample: u32 }
+
 fn decode_frames(
     data: &mut Input<'_, impl FnMut(usize, &mut [u8]) -> Result<(), &'static str>>, head: &Layout, first: usize, keep_lo: usize, keep_hi: usize,
     work: &mut usize, check: &impl Fn() -> Result<(), &'static str>,
-    mut append: impl FnMut(i64),
+    mut remember: impl FnMut(Position) -> Result<(), &'static str>, mut append: impl FnMut(i64),
 ) -> Result<(), &'static str> {
     let mut scratch = Scratch::new(head);
     let mut bits = Bits { data, checks: &scratch.checks, byte: first, used: 0, header_crc: None, frame_crc: 0 };
@@ -422,6 +434,7 @@ fn decode_frames(
     while done < head.frames {
         check()?;
         if index >= MAX_CODED_FRAMES { return Err("too many FLAC frames"); }
+        let begin = bits.byte;
         let frame = frame_header(&mut bits, head)?;
         if index == 0 { variable = frame.variable; fixed_block = frame.block; }
         let is_last = frame.block == head.frames - done;
@@ -434,6 +447,7 @@ fn decode_frames(
         }
         decode_frame(&mut bits, head, &frame, &mut scratch.left, &mut scratch.right, work,
             keep_lo.saturating_sub(done), keep_hi.saturating_sub(done), &mut append)?;
+        remember(Position { offset: begin as u32, sample: done as u32 })?;
         done += frame.block;
         index += 1;
     }
@@ -487,7 +501,7 @@ pub(crate) fn decode_window(
     let mut work = limit;
     let mut input = Input { length: data.len(), slice: data, offset: 0, bytes: Vec::new(), fetch: None::<fn(usize, &mut [u8]) -> Result<(), &'static str>> };
     let mut pcm = Pcm::new(head, count);
-    let result = decode_frames(&mut input, head, 0, start, start + count, &mut work, check, |sample| pcm.push(sample));
+    let result = decode_frames(&mut input, head, 0, start, start + count, &mut work, check, |_| Ok(()), |sample| pcm.push(sample));
     *job_work -= limit - work;
     result.map(|_| pcm.into_source(head))
 }
@@ -505,7 +519,89 @@ pub(crate) fn decode_source_window(
     let mut input = Input { length, slice: &[], offset: 0, bytes: Vec::new(), fetch: Some(&mut read) };
     if start > head.frames || count > head.frames - start { return Err("window outside FLAC frame range"); }
     let mut pcm = Pcm::new(head, count);
-    let result = decode_frames(&mut input, head, head.first_frame, start, start + count, &mut work, check, |sample| pcm.push(sample));
+    let result = decode_frames(&mut input, head, head.first_frame, start, start + count, &mut work, check, |_| Ok(()), |sample| pcm.push(sample));
     *job_work -= limit - work;
     result.map(|_| pcm.into_source(head))
+}
+
+#[derive(Drop)]
+pub(crate) struct Index {
+    positions: Vec<Position>,
+}
+
+impl Index {
+    pub(crate) fn build(
+        head: &Layout, length: usize, work: &mut usize, check: &impl Fn() -> Result<(), &'static str>,
+        mut fetch: impl FnMut(usize, &mut [u8]) -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
+        let mut positions = Vec::with_capacity(head.index_bytes() / core::mem::size_of::<Position>());
+        let mut read = |offset, bytes: &mut [u8]| { check()?; fetch(offset, bytes) };
+        let mut input = Input { length, slice: &[], offset: 0, bytes: Vec::new(), fetch: Some(&mut read) };
+        decode_frames(&mut input, head, head.first_frame, 0, 0, work, check, |position| {
+            positions.push(position);
+            Ok(())
+        }, |_| {})?;
+        Ok(Self { positions })
+    }
+
+    pub(crate) fn window(
+        &self, head: &Layout, length: usize, id: usize, start: usize, count: usize, cache: &mut Cache, work: &mut usize,
+        check: &impl Fn() -> Result<(), &'static str>,
+        mut fetch: impl FnMut(usize, &mut [u8]) -> Result<(), &'static str>,
+    ) -> Result<master::SourceAudio, &'static str> {
+        if start > head.frames || count > head.frames - start { return Err("window outside FLAC frame range"); }
+        let mut pcm = Pcm::new(head, count);
+        if count == 0 { return Ok(pcm.into_source(head)); }
+        let end = start + count;
+        let i = self.positions.partition_point(|pos| pos.sample as usize <= start).saturating_sub(1);
+        let j = self.positions.partition_point(|pos| (pos.sample as usize) < end);
+        let window_end = self.positions.get(j).map_or(length, |pos| pos.offset as usize);
+        let mut read = |offset, bytes: &mut [u8]| { check()?; fetch(offset, bytes) };
+        let mut input = Input { length: window_end, slice: &[], offset: 0, bytes: Vec::new(), fetch: Some(&mut read) };
+        let mut scratch = None;
+        {
+            for slot in i..j {
+                check()?;
+                let pos = self.positions[slot];
+                let first = pos.sample as usize;
+                if first >= end { break; }
+                let tail = self.positions.get(slot + 1);
+                let next = tail.map_or(head.frames, |p| p.sample as usize);
+                let limit = tail.map_or(length, |p| p.offset as usize);
+                let frame = match cache.frames.iter().position(|row| row.source == id && row.slot == slot) {
+                    Some(index) => cache.frames.remove(index),
+                    None => {
+                        if cache.frames.len() == CACHE_FRAMES { let _ = cache.frames.remove(0); }
+                        if scratch.is_none() { scratch = Some(Scratch::new(head)); }
+                        let work_buf = scratch.as_mut().ok_or(BAD_DATA)?;
+                        let mut bits = Bits { data: &mut input, checks: &work_buf.checks,
+                            byte: pos.offset as usize, used: 0, header_crc: None, frame_crc: 0 };
+                        let frame = frame_header(&mut bits, head)?;
+                        if frame.number != if frame.variable { first } else { slot }
+                            || frame.block != next - first { return Err("indexed FLAC frame changed"); }
+                        let mut samples = Vec::with_capacity(frame.block * head.channels as usize);
+                        decode_frame(&mut bits, head, &frame, &mut work_buf.left, &mut work_buf.right,
+                            work, 0, frame.block, &mut |sample| samples.push(sample))?;
+                        if bits.byte != limit { return Err("indexed FLAC frame extent changed"); }
+                        CachedFrame { source: id, slot, samples }
+                    }
+                };
+                let lo = start.saturating_sub(first) * head.channels as usize;
+                let hi = (end.min(next) - first) * head.channels as usize;
+                for sample in &frame.samples[lo..hi] { pcm.push(*sample); }
+                cache.frames.push(frame);
+            }
+        }
+        Ok(pcm.into_source(head))
+    }
+}
+
+#[derive(Drop)]
+struct CachedFrame { source: usize, slot: usize, samples: Vec<i64> }
+
+#[derive(Drop)]
+pub(crate) struct Cache { frames: Vec<CachedFrame> }
+
+impl Cache {
+    pub(crate) fn new() -> Self { Self { frames: Vec::with_capacity(CACHE_FRAMES) } }
 }

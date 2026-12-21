@@ -27,4 +27,16 @@ On a trusted build host, obtain Rust 1.88.0 and its official `x86_64-unknown-lin
 
 The wrapper generates Rust from the `.rt` files using the checked-in projection rules, then builds with optimization and overflow checks. It produces a Linux executable regardless of build host. Different SDK or compiler metadata can alter executable bytes; check the published source identity, pinned toolchain and output checksum rather than assuming an unrelated local SHA will match.
 
+### Apple Silicon source build
+
+Use an existing arm64 Rust compiler, Python 3 and the Apple command-line linker.
+The local build does not download a toolchain, install files or require an account:
+
+    sh tools/portable/build_macos.sh ./nora
+    ./nora selftest
+
+You may select an existing executable through `RUSTC`. A local build is
+different from an Apple-notarized downloadable release. FFmpeg is an optional
+external verification tool for reference codec tests, not a runtime dependency.
+
 The existing Bazel targets represent a direct Rattle build experiment and require a separate, compatible upstream checkout. They are not required for the supported release, and this preview does not certify direct Rattle compilation or performance.

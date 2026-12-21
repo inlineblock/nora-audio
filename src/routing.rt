@@ -3,7 +3,9 @@ use crate::audio::MAX_FRAMES;
 use crate::room;
 use crate::effects::{self, Effect, CompressorSettings, GainPoint};
 
-pub(crate) const MAX_BUSES: usize = 16;
+pub(crate) const DENSE_BUSES: usize = 16;
+// Stream bus storage: one signed 64-bit pair per frame in an 8 MiB working set.
+pub(crate) const MAX_BUSES: usize = (8 * 1024 * 1024) / (effects::MAX_BLOCK_FRAMES * 16);
 const MAX_CURVES: usize = 16;
 const BLEND_Q: u64 = 1_048_576;
 
@@ -55,6 +57,7 @@ pub(crate) enum EffectSpec {
     LowPass(f64, f64),
     HighPass(f64, f64),
     Peaking(f64, f64, f64),
+    Drive(f64, f64, u32),
     Gain(Vec<GainPoint>),
     GainTransition(GainTransition),
     Compressor(CompressorSettings, Option<String>),
@@ -68,6 +71,7 @@ impl EffectSpec {
             EffectSpec::LowPass(frequency, q) => effects::low_pass(rate, *frequency, *q),
             EffectSpec::HighPass(frequency, q) => effects::high_pass(rate, *frequency, *q),
             EffectSpec::Peaking(frequency, q, db) => effects::peaking_eq(rate, *frequency, *q, *db),
+            EffectSpec::Drive(boost, trim, wet) => effects::drive(*boost, *trim, *wet),
             EffectSpec::Gain(points) => effects::gain_automation(points),
             EffectSpec::GainTransition(transition) => transition.bind(),
             EffectSpec::Compressor(settings, _) => effects::compressor(settings),
@@ -109,14 +113,17 @@ pub(crate) fn find(buses: &[Bus], name: &str) -> Option<usize> {
     None
 }
 
-pub(crate) fn add_bus(buses: &mut Vec<Bus>, words: &[&str]) -> Result<(), &'static str> {
+pub(crate) fn add_bus(buses: &mut Vec<Bus>, words: &[&str], max_buses: usize) -> Result<(), &'static str> {
     if words.len() != 3 { return Err("expected bus NAME OUTPUT_BUS"); }
     let name = words[1];
     let output = words[2];
     if !valid_bus_name(name) || !valid_bus_name(output) {
         return Err("bus names use 1..32 ASCII letters, digits, underscore or hyphen");
     }
-    if buses.len() >= MAX_BUSES { return Err("bus limit is 16 including master"); }
+    if buses.len() >= max_buses {
+        return Err(if max_buses == DENSE_BUSES { "bus limit is 16 including master" }
+                   else { "bus buffers exceed stream working set" });
+    }
     if find(buses, name).is_some() { return Err("duplicate or reserved bus name"); }
     if name == output { return Err("bus cannot route to itself"); }
     buses.push(Bus { name: name.to_string(), output_name: Some(output.to_string()), effects: Vec::new() });
@@ -247,6 +254,8 @@ pub(crate) fn add_effect(
         "lowpass" if arguments.len() == 2 => EffectSpec::LowPass(real(arguments[0])?, real(arguments[1])?),
         "highpass" if arguments.len() == 2 => EffectSpec::HighPass(real(arguments[0])?, real(arguments[1])?),
         "eq" if arguments.len() == 3 => EffectSpec::Peaking(real(arguments[0])?, real(arguments[1])?, real(arguments[2])?),
+        "drive" if arguments.len() == 3 => EffectSpec::Drive(real(arguments[0])?, real(arguments[1])?,
+            arguments[2].parse::<u32>().map_err(|_| "drive wet mix must be an integer 0..1000")?),
         "gain" => EffectSpec::Gain(gain_points(arguments, mix_frames)?),
         "gain_curve" => curve_effect(curves, arguments, mix_frames)?,
         "compressor" => compressor(arguments)?,
@@ -255,9 +264,17 @@ pub(crate) fn add_effect(
             left: real(arguments[0])?,
             right: real(arguments[1])?,
         }),
+        "moddelay" if arguments.len() == 6 => {
+            let value = |i: usize| arguments[i].parse::<u32>().map_err(|_| "moddelay requires integer values");
+            let feedback_milli = arguments[3].parse::<i32>().map_err(|_| "moddelay feedback must be an integer")?;
+            EffectSpec::Room(room::Spec::Modulated(crate::moddelay::Settings {
+                center_us: value(0)?, depth_us: value(1)?, rate_mhz: value(2)?, feedback_milli,
+                wet_milli: value(4)?, spread_deg: value(5)?,
+            }))
+        }
         "spatial" => spatial(arguments)?,
         "limiter" if arguments.len() == 2 => EffectSpec::Limiter(real(arguments[0])?, frames(arguments[1])?),
-        _ => return Err("expected lowpass HZ Q, highpass HZ Q, eq HZ Q DB, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, or spatial PAN DISTANCE_M [propagation]"),
+        _ => return Err("expected lowpass HZ Q, highpass HZ Q, eq HZ Q DB, drive BOOST_DB TRIM_DB WET_MILLI, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG, or spatial PAN DISTANCE_M [propagation]"),
     };
     effects.push(effect);
     Ok(())

@@ -1,0 +1,7 @@
+mix 48000 48000
+instrument lead voice.nori
+note lead 0 60 112
+note lead 12000 63 90 duration=6000
+note lead 18000 67 75
+note lead 24000 60 112
+note lead 30000 55 68

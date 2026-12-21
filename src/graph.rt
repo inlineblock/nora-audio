@@ -2,6 +2,8 @@
 use crate::{audio, effects, recipe, room, routing};
 
 pub(crate) const MAX_BUS_WORK: usize = 64_000_000;
+pub(crate) const MAX_STREAM_BUS_WORK: usize = crate::stream::WORK_UNITS;
+const MAX_STREAM_EFFECT_STATE: usize = 64 * 1024 * 1024;
 const MAX_GRAPH_STORAGE_FRAMES: usize = 8_388_608; // 128 MiB of stereo Q20 pairs
 
 #[derive(Drop)]
@@ -30,9 +32,17 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn plan(script: &recipe::Recipe) -> Result<Plan, &'static str> {
+    plan_with_limits(script, false, MAX_BUS_WORK)
+}
+
+pub(crate) fn stream_plan(script: &recipe::Recipe) -> Result<Plan, &'static str> {
+    plan_with_limits(script, true, MAX_STREAM_BUS_WORK)
+}
+
+fn plan_with_limits(script: &recipe::Recipe, streaming: bool, work_limit: usize) -> Result<Plan, &'static str> {
     let count = script.buses.len();
     if count == 0 || count > routing::MAX_BUSES { return Err("invalid number of buses"); }
-    if count > 1 && script.frames > MAX_GRAPH_STORAGE_FRAMES / count {
+    if !streaming && count > 1 && script.frames > MAX_GRAPH_STORAGE_FRAMES / count {
         return Err("bus graph exceeds memory budget; shorten the mix or use fewer buses");
     }
     let mut compiled = Vec::with_capacity(count);
@@ -74,7 +84,7 @@ pub(crate) fn plan(script: &recipe::Recipe) -> Result<Plan, &'static str> {
         compiled.push(CompiledBus { stages, output, key, process: !bus.effects.is_empty() });
     }
     let frame_work = script.frames.checked_mul(per_frame_cost).ok_or("bus graph effect work exceeds budget")?;
-    if frame_work > MAX_BUS_WORK { return Err("bus graph effect work exceeds budget"); }
+    if frame_work > work_limit { return Err("bus graph effect work exceeds budget"); }
 
     // Stable Kahn traversal: among currently ready buses, prefer declaration
     // order. A source precedes every destination it is routed or keyed into.
@@ -100,15 +110,34 @@ pub(crate) fn plan(script: &recipe::Recipe) -> Result<Plan, &'static str> {
 impl Plan {
     pub(crate) fn prepare_rooms(
         &mut self, work_left: usize,
+        load: impl FnMut(&str, Option<usize>, usize) -> Result<room::Impulse, &'static str>,
+    ) -> Result<usize, &'static str> {
+        self.prepare_rooms_limited(work_left, None, load)
+    }
+
+    pub(crate) fn prepare_stream_rooms(
+        &mut self, work_left: usize,
+        load: impl FnMut(&str, Option<usize>, usize) -> Result<room::Impulse, &'static str>,
+    ) -> Result<usize, &'static str> {
+        self.prepare_rooms_limited(work_left, Some(MAX_STREAM_EFFECT_STATE), load)
+    }
+
+    fn prepare_rooms_limited(
+        &mut self, work_left: usize, max_resident: Option<usize>,
         mut load: impl FnMut(&str, Option<usize>, usize) -> Result<room::Impulse, &'static str>,
     ) -> Result<usize, &'static str> {
         let mut rooms = room::Assets::new();
+        let mut cumulative_state = 0usize;
         for bus in &self.buses {
             let mut memory = 0;
             for stage in &bus.stages {
                 if let Stage::Room(spec) = stage {
                     rooms.admit(spec, self.rate, self.frames, &mut memory, work_left, &mut load)?;
                 }
+            }
+            cumulative_state = cumulative_state.checked_add(memory).ok_or("room state exceeds memory budget")?;
+            if max_resident.map_or(false, |limit| cumulative_state > limit) {
+                return Err("all streaming room processors share one aggregate memory budget");
             }
         }
         let used = rooms.work;
@@ -165,9 +194,11 @@ fn ensure_mix(
 
 fn run_effects(
     chain: &mut effects::Chain, frames: &mut [(i64, i64)], key: Option<&[(i64, i64)]>,
+    check: &impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let mut start = 0;
     while start < frames.len() {
+        check()?;
         let end = (start + effects::MAX_BLOCK_FRAMES).min(frames.len());
         let key_block = key.map(|source| &source[start..end]);
         chain.process(&mut frames[start..end], key_block)?;
@@ -188,17 +219,19 @@ impl Render {
     }
 
     pub(crate) fn master(self) -> Result<audio::Mix, &'static str> {
-        self.master_with(|_, _| Ok(()))
+        self.master_with(&|| Ok(()), |_, _| Ok(()))
     }
 
     // Lazily render authored layers at their bus, then process effects and
     // route them in the original topological order. Integer sums don't round
     // before effects, so contributing layers late is exact, not float reordering.
     pub(crate) fn master_with(
-        mut self, mut render_layers: impl FnMut(usize, &mut audio::Mix) -> Result<(), &'static str>,
+        mut self, check: &impl Fn() -> Result<(), &'static str>,
+        mut render_layers: impl FnMut(usize, &mut audio::Mix) -> Result<(), &'static str>,
     ) -> Result<audio::Mix, &'static str> {
         let mut key_readers = self.plan.key_readers;
         for index in &self.plan.order {
+            check()?;
             let index = *index;
             let bus = &mut self.plan.buses[index];
             let mix = ensure_mix(&mut self.mixes, index, self.plan.rate, self.plan.frames)?;
@@ -209,11 +242,11 @@ impl Render {
                 let mut chain = bind_chain(bus, self.plan.rate, &self.plan.rooms)?;
                 if let Some(key) = bus.key {
                     let (output, key_mix) = destination_and_source(&mut self.mixes, index, key)?;
-                    run_effects(&mut chain, audio::mix_frames_mut(output), Some(audio::mix_frames(key_mix)))?;
+                    run_effects(&mut chain, audio::mix_frames_mut(output), Some(audio::mix_frames(key_mix)), check)?;
                     key_readers[key] -= 1;
                     if key_readers[key] == 0 { let _ = self.mixes[key].take(); }
                 } else {
-                    run_effects(&mut chain, audio::mix_frames_mut(mix), None)?;
+                    run_effects(&mut chain, audio::mix_frames_mut(mix), None, check)?;
                 }
             }
             if let Some(output) = bus.output {
@@ -229,7 +262,8 @@ impl Render {
                 // Headroom stays well inside signed i64: each processed bus
                 // caps at 2^52 Q20; at most 16 such contributions can be routed
                 // once each along their unique ancestry.
-                for (out, input) in audio::mix_frames_mut(destination).iter_mut().zip(audio::mix_frames(source).iter()) {
+                for (i, (out, input)) in audio::mix_frames_mut(destination).iter_mut().zip(audio::mix_frames(source).iter()).enumerate() {
+                    if i & 4095 == 0 { check()?; }
                     out.0 += input.0;
                     out.1 += input.1;
                 }
@@ -239,5 +273,75 @@ impl Render {
             }
         }
         self.mixes[0].take().ok_or("missing master bus")
+    }
+}
+
+// Blocks own all effect chains for this request. They are never reopened at
+// a segment boundary. Q20 buffers are current-block only; an upstream block
+// is available to both its route destination and keyed compressor.
+#[derive(Drop)]
+pub(crate) struct StreamGraph {
+    plan: Plan,
+    buffers: Vec<Option<audio::Mix>>,
+    effects: Vec<Option<effects::Chain>>,
+    next: usize,
+    capacity: usize,
+}
+
+impl StreamGraph {
+    pub(crate) fn new(mut plan: Plan, capacity: usize) -> Result<Self, &'static str> {
+        if capacity == 0 || capacity > effects::MAX_BLOCK_FRAMES {
+            return Err("invalid stream block capacity");
+        }
+        let mut buffers = Vec::with_capacity(plan.buses.len());
+        let mut chains = Vec::with_capacity(plan.buses.len());
+        for bus in &mut plan.buses {
+            buffers.push(Some(audio::mixer(plan.rate, capacity)?));
+            chains.push(if bus.process { Some(bind_chain(bus, plan.rate, &plan.rooms)?) } else { None });
+        }
+        Ok(Self { plan, buffers, effects: chains, next: 0, capacity })
+    }
+
+    pub(crate) fn advance(
+        &mut self, frames: usize, check: &impl Fn() -> Result<(), &'static str>,
+        fill: impl FnOnce(&mut [Option<audio::Mix>]) -> Result<(), &'static str>,
+        emit: impl FnOnce(&[(i64, i64)]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        check()?;
+        if frames == 0 || frames > self.capacity || frames > self.plan.frames - self.next {
+            return Err("invalid stream block frame count");
+        }
+        for buffer in &mut self.buffers {
+            let mix = buffer.as_mut().ok_or("missing stream bus")?;
+            audio::reset_mix_layers(mix);
+            audio::mix_frames_mut(mix)[..frames].fill((0, 0));
+        }
+        fill(&mut self.buffers)?;
+        for index in &self.plan.order {
+            check()?;
+            let i = *index;
+            let bus = &self.plan.buses[i];
+            if let Some(chain) = &mut self.effects[i] {
+                if let Some(key) = bus.key {
+                    let (signal, keyed) = destination_and_source(&mut self.buffers, i, key)?;
+                    chain.process(&mut audio::mix_frames_mut(signal)[..frames], Some(&audio::mix_frames(keyed)[..frames]))?;
+                } else {
+                    let signal = self.buffers[i].as_mut().ok_or("missing stream bus")?;
+                    chain.process(&mut audio::mix_frames_mut(signal)[..frames], None)?;
+                }
+            }
+            if let Some(target) = bus.output {
+                let (next, current) = destination_and_source(&mut self.buffers, target, i)?;
+                for (to, from) in audio::mix_frames_mut(next)[..frames].iter_mut().zip(audio::mix_frames(current)[..frames].iter()) {
+                    to.0 += from.0;
+                    to.1 += from.1;
+                }
+            }
+        }
+        check()?;
+        let master = self.buffers[0].as_ref().ok_or("missing stream master")?;
+        emit(&audio::mix_frames(master)[..frames])?;
+        self.next += frames;
+        Ok(())
     }
 }

@@ -43,8 +43,9 @@ def run_tools(assets, outputs, *calls):
     )
     boot, *replies = [json.loads(line) for line in completed.stdout.splitlines()]
     assert boot["result"]["protocolVersion"] == "2025-11-25"
-    assert [reply["id"] for reply in replies] == list(range(len(calls)))
-    return [reply["result"] for reply in replies]
+    indexed = {reply["id"]: reply for reply in replies}
+    assert len(replies) == len(indexed) == len(calls) and set(indexed) == set(range(len(calls)))
+    return [indexed[i]["result"] for i in range(len(calls))]
 
 
 def read_preview(reply):

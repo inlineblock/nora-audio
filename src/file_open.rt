@@ -12,11 +12,12 @@ pub(crate) fn read_flags(follow_symlinks: bool) -> Result<i32, &'static str> {
 
 // Only lower-case extensions and portable, single-component source names
 // are admitted at the MCP boundary. Output publication remains WAV-only.
+pub(crate) fn instrument_name(name: &str) -> bool { scoped_name(name, ".nori") }
 pub(crate) fn wav_name(name: &str) -> bool { scoped_name(name, ".wav") }
 pub(crate) fn flac_name(name: &str) -> bool { scoped_name(name, ".flac") }
 pub(crate) fn source_name(name: &str) -> bool { wav_name(name) || flac_name(name) }
 
-fn scoped_name(name: &str, extension: &str) -> bool {
+pub(crate) fn scoped_name(name: &str, extension: &str) -> bool {
     if name.len() > 96 || name.len() <= extension.len() || !name.ends_with(extension) { return false; }
     let bytes = name.as_bytes();
     bytes[0].is_ascii_alphanumeric()

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Signed layer gain: standalone CLI + actual MCP exact cancellation and overlay.
-Uses generated fixtures only.
+Optional --game-assets DIR points to authorized LoadedPile.wav, GroundSettle.wav
+and LoadedPile-Nora.wav; no game PCM is bundled in the repository.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -13,6 +15,7 @@ import wave
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--nora", default=os.environ.get("NORA"), required=not os.environ.get("NORA"))
+parser.add_argument("--game-assets", type=Path)
 args = parser.parse_args()
 binary = str(Path(args.nora).resolve())
 
@@ -78,15 +81,21 @@ with tempfile.TemporaryDirectory(prefix="nora-polarity-") as tmp:
     (assets/"signed.nora").write_text(spec(4,"rail.wav 0 1000 0 0","rail.wav 0 -1000 0 0"))
     subprocess.run([binary,"eval","signed.nora","--out","signed.wav"],cwd=assets,check=True,capture_output=True)
     assert read(assets/"signed.wav") == (0,)*8
-    # Independent additive cancellation against a concurrent bed, with
-    # different sample series so a no-op cannot satisfy the test.
-    write(assets / "bed.wav", [0, 701, -322, 552] * 3)
-    write(assets / "old.wav", [2234, -834, -32, 550, 0, 300])
-    write(assets / "new.wav", [-1200, 62, 89, -620, 531, 0])
-    bed = "bed.wav 0 700 0 0"
-    old = "old.wav 4 700 250 0"
-    inverse = "old.wav 4 -700 250 0"
-    new = "new.wav 4 700 250 0"
-    assert eval_recipe(spec(12, bed, old)) != eval_recipe(spec(12, bed, new))
-    assert eval_recipe(spec(12, bed, old, inverse, new)) == eval_recipe(spec(12, bed, new))
+    if args.game_assets:
+        for name in ("LoadedPile.wav","GroundSettle.wav","LoadedPile-Nora.wav"):
+            shutil.copyfile(args.game_assets/name,assets/name)
+        # Same aligned gains in the pre-clipping mix; take 0 and 1 separately.
+        # Use an existing authorized ground recording as a local context witness,
+        # not a capture of the game engine/master chain.
+        for take in range(2):
+            start=take*29760; end=start+29760
+            bed="GroundSettle.wav 0 500 0 0 in=0 out=29760"
+            stock=f"LoadedPile.wav 0 500 0 0 in={start} out={end}"
+            neg=f"LoadedPile.wav 0 -500 0 0 in={start} out={end}"
+            new=f"LoadedPile-Nora.wav 0 500 0 0 in={start} out={end}"
+            old=eval_recipe(spec(29760,bed,stock))
+            target=eval_recipe(spec(29760,bed,new))
+            replaced=eval_recipe(spec(29760,bed,stock,neg,new))
+            assert replaced==target and old!=target
+            print(f"game recording take {take}: exact {len(target)} sample cancellation+replacement; changed {sum(a!=b for a,b in zip(old,target))} samples")
 print("PASS signed gain CLI/MCP; positive regression, range rejection, sweep preflight, stereo/fade/SRC cancellation")

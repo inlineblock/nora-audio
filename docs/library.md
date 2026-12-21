@@ -1,0 +1,163 @@
+# Share a beat, not a folder of missing files
+
+**Click Study** is an eight-member Nora-native teaching pack: four synthetic FLAC
+hits, one instrument, an effect rack, a reusable note pattern, and a short
+session. Python generates the fixtures in a scratch directory; neither the
+audio nor the score uses any third-party recording or composition. Generated
+fixtures are dedicated to the public domain under CC0-1.0.
+
+## Send and play the example
+
+Use a fresh scratch directory. Set `NORA` to the absolute path of your compiled
+binary. The following commands run from the repository root.
+
+```sh
+test -x "$NORA"
+T=$(mktemp -d)
+python3 tools/make_public_fixtures.py "$T/bank"
+mkdir "$T/out" "$T/receiver"
+request=$(python3 -c 'import json,sys; print(json.dumps(dict(action="create",name="Click-Study.norp",text=open(sys.argv[1]).read())))' "$T/bank/Pack.txt")
+"$NORA" library --assets "$T/bank" --outputs "$T/out" --writable-assets "$request"
+"$NORA" library --assets "$T/bank" --outputs "$T/out" --writable-assets '{"action":"export","name":"Click-Study.norp"}'
+cp "$T/out/Click-Study.norp" "$T/receiver/"
+"$NORA" library --assets "$T/receiver" --outputs "$T/out" --writable-assets '{"action":"import","name":"Click-Study.norp"}'
+(cd "$T/receiver/Click-Study-1.0.0" && "$NORA" eval Demo.nora --out "$T/backbeat.wav")
+```
+
+For an agent, start `nora mcp --assets DIR --outputs OTHER_DIR` and call
+`nora_library` with exactly the same JSON. The host, not the agent, enables
+mutations with a trailing `--writable-assets`. Use an imported directory as
+the asset root of the next MCP session. Read a session with `get` and pass
+its text to `nora_preflight` then `nora_eval`. Audition clips with `nora_preview`.
+
+## Resource operations
+
+- `{"action":"list","kind":"pattern","q":"swing","limit":8}` finds names by
+  case-insensitive substring. Use `next_after` as `after`. Pages of 1–64 names
+  (32 by default), at most 16,384 entries scanned. Other kinds: instrument,
+  effect, recipe, audio, pack, all.
+- `{"action":"get","name":"Steps.norn"}` reads source and a 16-digit revision.
+  For packs, get returns editable manifest text. Audio stays on disk.
+  Replace `get` with `inspect` for direct dependencies or pack member receipts.
+- `{"action":"create","name":"soft.nore","text":"effect 1\ngain 0:700\n"}`
+  creates a resource. To copy audio, use `"from":"take.wav"` instead of text,
+  with the same extension as the target. Stage new recordings inside the root.
+- To update, use `replace` with the complete new text or audio source and the
+  current `revision` from get. To delete use only action, name and revision.
+  Stale edits fail. Deletes refuse current source references and never cascade.
+  Replacements affect future renders: preflight dependent sessions after changing
+  a sound. Existing packs are frozen snapshots; repack at a higher version.
+- Export writes a new file under outputs, with no overwrite. Export a pack, not
+  a single source, to include dependencies. Import reads one staged pack and
+  publishes a fresh directory, never a merge or overwrite.
+- IDs for a snapshot are its pack name and version plus exact member basename.
+  Revisions are FNV-1a 64-bit checksums for change detection, **not** signatures,
+  proof of origin, or a defense against intentional collisions. Verify provenance
+  and rights separately before sharing.
+
+## Patterns and sessions
+
+A `.norn` is independent of the destination instrument, song and tempo:
+
+```text
+pattern 1 480
+note 0 36 115 240
+note 224 42 75 160
+note 480 38 110 240
+```
+
+The header sets ticks per quarter note (1–9,600). Each row contains tick,
+MIDI key, velocity and length in ticks. Use chronological order; simultaneous
+notes are fine. Place it in a `.nora` session with
+`pattern drums Steps.norn 0 96 bus=drums`, after defining the instrument
+and optional bus. Start is a frame or @cue; tempo is an integer 20–400 BPM.
+Repeat by placing the same pattern again. Absolute tick rounding avoids drift.
+Notes use the same velocity layers, alternating takes and choke groups as
+handwritten notes. Placements count against the 512-event session budget. For shared musical
+time across tempo changes, use the song clock exercised in [tools/test_score.py](../tools/test_score.py) and `tick=N` placements.
+
+## Format, validation and recovery
+
+The manifest begins `pack 1 NAME X.Y.Z`; the filename is `NAME.norp`.
+Use ASCII letters, digits, hyphens or underscores, alphanumeric first, up to
+48 characters. Include each resource once. Use `instrument` for .nori,
+`effect` or `rack` for .nore (`preset` works with either), `pattern` or
+`groove` for .norn, `song`, `clip` or `template` for .nora. For WAV and FLAC,
+use `sample`, `oneshot`, `loop`, `ir`, `stem` or `vocal` followed by filename,
+license ID and source. Roles describe the file, not new playback engines.
+No includes, executable payload types, path separators or remote fetches.
+License and source are required declarations; Nora cannot verify rights.
+
+Binary layout: ASCII `NORA-PACK-1` followed by LF, a length-prefixed manifest
+and one length-prefixed literal per row in order. Lengths are little-endian
+u32. The final little-endian u64 checksums all preceding bytes. No compression
+or unbounded expansion. Max 48 MiB total, 128 entries, 16 MiB per audio asset,
+32 KiB per text file (64 KiB per session). Import validates each member and
+all dependencies in isolation before committing. The directory includes
+`PACK.txt` to preserve the manifest. No symlinks, hard links or special files.
+
+Use two trusted, distinct, non-nested directories, not shared writable roots
+for unrelated users. Editors serialize on `.nora-library-lock`; conflicts fail
+instead of overwriting. If a process dies, inspect the lock directory and remove
+it only after confirming nobody is editing. Writes publish by same-filesystem
+link or rename; this is not a claim of crash-proof multi-file transactions.
+
+## Reproduce the native check
+
+```sh
+NORA=/absolute/path/to/nora python3 tools/test_library.py
+NORA=/absolute/path/to/nora python3 tools/test_archive_credits.py
+NORA=/absolute/path/to/nora python3 tools/test_archive_notes.py
+NORA=/absolute/path/to/nora python3 tools/test_score.py
+```
+
+The score test generates a new 161-event mixed-tempo fixture, verifies its
+expanded frame-timed and reusable pattern forms render exactly, and cold-imports
+the pack before comparing the complete rendered file. This is functional
+coverage, not a music-quality or performance benchmark.
+
+## Edit a few notes without replacing a whole pattern
+
+`nora_library` (also `nora library ... JSON`) accepts a typed event page:
+
+```json
+{"action":"read_events","name":"Pocket.norn","limit":8,"start_tick":0,"end_tick":960}
+```
+
+The page contains `ppq`, `event_count`, `revision`, and
+`events: [[index,tick,key,velocity,duration], ...]`. Tick bounds are half
+open. Pages default to 16 events and contain at most 64; `next_offset` is
+either the next note's absolute zero-based index or null. Pass the same
+bounds, the returned `next_offset` as `offset`, and the exact page
+`revision`. If another edit committed, the server rejects a stale page.
+
+```json
+{"action":"patch_events","name":"Pocket.norn","revision":"0123456789abcdef","edits":[{"index":0,"velocity":100},{"index":5,"duration":480}]}
+```
+
+A patch updates fields on at most 32 existing notes. Tick, key, velocity,
+and duration are supported. Add or remove notes with whole-file
+`replace`. Every field and final note order is checked before publishing
+anything, so a bad edit changes nothing. Untouched tokens, comments, and
+line endings stay byte-for-byte unchanged. Refresh the revision before
+retrying a stale edit. A matching no-op keeps the same revision. Patch
+requires the same host `--writable-assets` opt-in as replacement.
+
+Different pattern files can be created, replaced or patched concurrently.
+Writes to the same name serialize, including case-folded aliases on Mac.
+Pack creation, replacement, import, export and deletion still reserve the
+whole root; other asset mutations and dependency checks do too. A busy
+transaction returns a retryable message, not a partial edit. In one MCP
+connection, concurrent pattern edits form an ordered block of work; an
+earlier parse/render finishes before them, and a later one waits until
+the block finishes. Separate processes cannot promise a snapshot across
+unrelated recipe reads while another process edits; use an immutable pack
+for that requirement.
+
+All cooperative writers of one asset directory must run the same
+locking version. An older write process does not honor the per-file
+markers. Restart writers together before using a shared writable root.
+The host still chooses trusted roots; do not let other programs or
+untrusted users mutate live assets or coordination directories. As before,
+an abrupt process exit may leave its own lock marker for the host to
+inspect and clean after all writers stop.

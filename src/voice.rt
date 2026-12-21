@@ -1,0 +1,155 @@
+// Native parameterized one-shot voices. Pure data and fixed-point sound math;
+// no loader, executable, external dependency, or random system input.
+use crate::master;
+pub(crate) const MAX_WORK: usize = 24_000_000;
+
+#[derive(Clone, Copy)]
+enum Kind { Pluck, Sub }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Model {
+    kind: Kind, low: u8, high: u8, attack_ms: u32, decay_ms: u32, release_ms: u32,
+    brightness: u32, variation: u32, seed: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Strike {
+    model: Model, key: u8, velocity: u8, ordinal: u32,
+}
+
+impl Model {
+    pub(crate) fn parse(words: &[&str]) -> Result<Self, &'static str> {
+        let kind = match words.get(1) {
+            Some(&"pluck") => Kind::Pluck,
+            Some(&"sub") => Kind::Sub,
+            _ => return Err("voice must be pluck or sub"),
+        };
+        let mut model = Self { kind, low: 24, high: 84, attack_ms: 3,
+            decay_ms: 750, release_ms: 20, brightness: 500, variation: 120, seed: 1 };
+        let mut set: u32 = 0;
+        for word in &words[2..] {
+            let (name, value) = word.split_once('=').ok_or("expected voice key=value")?;
+            let n = value.parse::<u32>().map_err(|_| "voice values must be unsigned integers")?;
+            let field = match name {
+                "low" if (12..=96).contains(&n) => { model.low = n as u8; 1 },
+                "high" if (12..=96).contains(&n) => { model.high = n as u8; 2 },
+                "attack_ms" if (1..=160).contains(&n) => { model.attack_ms = n; 4 },
+                "decay_ms" if (20..=3800).contains(&n) => { model.decay_ms = n; 8 },
+                "release_ms" if (2..=240).contains(&n) => { model.release_ms = n; 16 },
+                "brightness" if n <= 1000 => { model.brightness = n; 32 },
+                "variation" if n <= 1000 => { model.variation = n; 64 },
+                "seed" => { model.seed = n; 128 },
+                _ => return Err("unknown voice parameter or value outside range"),
+            };
+            if (set & field) != 0 { return Err("duplicate voice parameter"); }
+            set |= field;
+        }
+        if model.low > model.high { return Err("voice low exceeds high"); }
+        Ok(model)
+    }
+
+    pub(crate) fn strike(&self, key: u8, velocity: u8, ordinal: u32) -> Result<Strike, &'static str> {
+        if key < self.low || key > self.high { return Err("key outside voice range"); }
+        Ok(Strike { model: *self, key, velocity, ordinal })
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let kind = if matches!(self.kind, Kind::Pluck) { "pluck" } else { "sub" };
+        format!("{{\"instrument\":1,\"voice\":\"{}\",\"keys\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"release_ms\":{},\"brightness\":{},\"variation\":{},\"seed\":{}}}",
+            kind, self.low, self.high, self.attack_ms, self.decay_ms, self.release_ms,
+            self.brightness, self.variation, self.seed)
+    }
+}
+
+fn millis(rate: u32, ms: u32) -> usize { (rate as usize * ms as usize + 500) / 1000 }
+
+impl Strike {
+    pub(crate) fn frames(&self, rate: u32) -> usize {
+        millis(rate, self.model.attack_ms + self.model.decay_ms)
+    }
+
+    pub(crate) fn release(&self, rate: u32) -> usize { millis(rate, self.model.release_ms) }
+
+    fn harmonics(&self) -> usize { if matches!(self.model.kind, Kind::Pluck) { 8 } else { 2 } }
+
+    pub(crate) fn work(&self, frames: usize) -> usize { frames * self.harmonics() }
+
+    // Generate only the live part of the voice. Preserve authored clock and
+    // use the same mix placement, gate, room effects, pan and export path.
+    pub(crate) fn render(&self, rate: u32, length: usize,
+                         check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
+        self.window(rate, 0, length, check)
+    }
+
+    pub(crate) fn window(&self, rate: u32, first: usize, length: usize,
+                         check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
+        if first > self.frames(rate) || length > self.frames(rate) - first { return Err("voice window exceeds note"); }
+        check()?;
+        let attack = millis(rate, self.model.attack_ms);
+        let decay = millis(rate, self.model.decay_ms);
+        let base = step(self.key, rate);
+        let count = self.harmonics().min(((1u64 << 31) - 1) as usize / base as usize);
+        let mut phase = [0u32; 8];
+        let mut steps = [0u32; 8];
+        let mut amplitude = [0i64; 8];
+        let mut ends = [0usize; 8];
+        let touch = (self.velocity as u32 * 1000 + 63) / 127;
+        let bright = (self.model.brightness * (500 + touch / 2)) / 1000;
+        let mut entropy = self.model.seed ^ (self.key as u32).wrapping_mul(747796405)
+            ^ self.ordinal.wrapping_mul(2891336453);
+        for k in 0..count {
+            let harmonic = (k + 1) as u32;
+            entropy = entropy.wrapping_mul(1664525).wrapping_add(1013904223);
+            let jitter = (entropy >> 24) as i64 - 128;
+            phase[k] = (jitter * self.model.variation as i64 * 8192) as u32;
+            steps[k] = base * harmonic;
+            // Skip directly to the exact wrapping oscillator phase; age never resets.
+            phase[k] = phase[k].wrapping_add(steps[k].wrapping_mul(first as u32));
+            ends[k] = attack + decay * 1000 / (1000 + k * (1700 - bright as usize));
+            let level = if k == 0 { 6300 } else if matches!(self.model.kind, Kind::Sub) {
+                (bright as i64 * 1000) / 1000
+            } else { (bright as i64 * 4) / (harmonic as i64 * harmonic as i64) };
+            amplitude[k] = level + level * jitter * self.model.variation as i64 / 1_280_000;
+        }
+        let mut samples = Vec::with_capacity(length);
+        for age in first..first + length {
+            if age % 4096 == 0 { check()?; }
+            let up = (age.min(attack) * 1024 / attack) as i64;
+            let mut sum = 0i64;
+            for k in 0..count {
+                if age >= ends[k] { continue; }
+                let remaining = (ends[k] - age.max(attack)) as i64;
+                let span = (ends[k] - attack) as i64;
+                let drop = remaining * 1024 / span;
+                // Smoother low decay with faster upper harmonics; avoid
+                // oscillator aliasing by omitting partials over Nyquist.
+                let env = drop * drop;
+                sum += sine(phase[k]) * amplitude[k] * env / 32_768;
+                phase[k] = phase[k].wrapping_add(steps[k]);
+            }
+            samples.push(sum * up / 1024);
+        }
+        check()?;
+        Ok(master::pcm24_source_q20(rate, 1, samples))
+    }
+}
+
+fn step(key: u8, rate: u32) -> u32 {
+    const HZ_Q24: [u64; 12] = [137167144, 145323527, 153964914, 163120144, 172819773, 183096171, 193983636, 205518503, 217739269, 230686720, 244404066, 258937088];
+    let freq = HZ_Q24[(key % 12) as usize] << (key / 12);
+    (((freq << 8) + rate as u64 / 2) / rate as u64) as u32
+}
+
+// Quarter-wave lookup and interpolation. Tables are source constants; every
+// supported platform performs the same exact integer phase evolution.
+fn sine(phase: u32) -> i64 {
+    const WAVE: [i64; 65] = [0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793, 12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530, 18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594, 23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790, 27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956, 30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971, 32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757, 32767];
+    let quarter = phase >> 30;
+    let forward = (phase & ((1 << 30) - 1)) as usize;
+    let pos = if quarter & 1 == 0 { forward } else { (1 << 30) - forward };
+    let index = pos >> 24;
+    let result = if index == 64 { WAVE[64] } else {
+        WAVE[index] + ((WAVE[index+1] - WAVE[index]) * ((pos & ((1 << 24) - 1)) as i64) >> 24)
+    };
+    if quarter < 2 { result } else { -result }
+}

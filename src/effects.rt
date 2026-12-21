@@ -17,23 +17,23 @@ const LOG_AMPLITUDE_PER_DB: f64 = 0.11512925464970229;
 const IGNORE_DENORMAL: f64 = 1e-25;
 
 #[inline(always)]
-fn fadd(a: f64, b: f64) -> f64 {
+pub(crate) fn fadd(a: f64, b: f64) -> f64 {
     f64::from_bits((MaybeNan::new(a) + MaybeNan::new(b)).to_bits())
 }
 #[inline(always)]
-fn fsub(a: f64, b: f64) -> f64 {
+pub(crate) fn fsub(a: f64, b: f64) -> f64 {
     f64::from_bits((MaybeNan::new(a) - MaybeNan::new(b)).to_bits())
 }
 #[inline(always)]
-fn fmul(a: f64, b: f64) -> f64 {
+pub(crate) fn fmul(a: f64, b: f64) -> f64 {
     f64::from_bits((MaybeNan::new(a) * MaybeNan::new(b)).to_bits())
 }
 #[inline(always)]
-fn fdiv(a: f64, b: f64) -> f64 {
+pub(crate) fn fdiv(a: f64, b: f64) -> f64 {
     f64::from_bits((MaybeNan::new(a) / MaybeNan::new(b)).to_bits())
 }
 
-fn db_to_amplitude(db: f64) -> f64 {
+pub(crate) fn db_to_amplitude(db: f64) -> f64 {
     fmul(db, LOG_AMPLITUDE_PER_DB).exp()
 }
 
@@ -177,6 +177,7 @@ impl Limiter {
 #[derive(Drop)]
 enum Stage {
     Filter(Biquad),
+    Drive(crate::drive::Processor),
     Gain(Automation),
     Compress(Compressor),
     Limit(Limiter),
@@ -190,6 +191,11 @@ pub struct Effect {
 
 pub(crate) fn room_effect(processor: room::Processor) -> Effect {
     Effect { stage: Stage::Room(processor) }
+}
+
+pub(crate) fn drive(drive_db: f64, trim_db: f64, wet_milli: u32) -> Result<Effect, &'static str> {
+    let processor = crate::drive::Processor::new(drive_db, trim_db, wet_milli)?;
+    Ok(Effect { stage: Stage::Drive(processor) })
 }
 
 pub fn biquad(sample_rate: u32, b: [f64; 3], a: [f64; 2]) -> Result<Effect, &'static str> {
@@ -394,6 +400,11 @@ impl Chain {
                         right = filter.capture(1, right);
                         continue;
                     }
+                    Stage::Drive(processor) => {
+                        left = processor.capture(0, left);
+                        right = processor.capture(1, right);
+                        continue;
+                    }
                     Stage::Room(processor) => {
                         match processor.process((left, right)) {
                             Ok((out_left, out_right)) => { left = out_left; right = out_right; }
@@ -568,7 +579,37 @@ fn test_dynamics() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn test_drive() -> Result<(), &'static str> {
+    let mut one = Chain::new(48000)?;
+    let mut split = Chain::new(48000)?;
+    let mut dry = Chain::new(48000)?;
+    one.push(drive(18.0, -14.0, 1000)?)?;
+    split.push(drive(18.0, -14.0, 1000)?)?;
+    dry.push(drive(48.0, -48.0, 0)?)?;
+    let mut expected = fill_tone(2111.0, MAX_BLOCK_FRAMES);
+    let mut pieces = expected.clone();
+    dry.process(&mut pieces, None)?;
+    assert!(expected == pieces);
+    one.process(&mut expected, None)?;
+    for block in pieces.chunks_mut(137) { split.process(block, None)?; }
+    assert!(expected == pieces && split.position() == MAX_BLOCK_FRAMES);
+    assert!(pieces.iter().all(|p| p.1 == 0));
+    let mut hot = Chain::new(96000)?;
+    hot.push(drive(48.0, 0.0, 1000)?)?;
+    let mut step = [(MAX_Q20, -MAX_Q20); 4];
+    step[2] = (0, 0);
+    step[3] = (0, 0);
+    hot.process(&mut step, None)?;
+    assert!(step[0].0 > 0 && step[0].0 == -step[0].1 && step[1].0 <= PCM_FULL_SCALE_Q20);
+    assert!(step[2] == step[0] && step[3] == (0, 0));
+    assert!(drive(f64::INFINITY, 0.0, 0).is_err());
+    assert!(drive(0.0, 0.1, 1000).is_err());
+    assert!(drive(0.0, 0.0, 1001).is_err());
+    Ok(())
+}
+
 pub(crate) fn selftest() -> Result<(), &'static str> {
+    test_drive()?;
     test_biquads()?;
     test_gain_clock()?;
     test_dynamics()

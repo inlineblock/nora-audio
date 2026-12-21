@@ -4,7 +4,9 @@
 mod audio;
 mod analysis;
 mod acoustics;
+mod moddelay;
 mod effects;
+mod drive;
 mod graph;
 mod routing;
 mod room;
@@ -13,12 +15,23 @@ mod flac;
 mod file_open;
 mod master;
 mod recipe;
+mod instrument;
+mod voice;
+mod preset;
 mod preflight;
 mod timeline;
 mod resample;
 mod conversion;
 mod cli;
 mod mcp;
+mod mcp_queue;
+mod library;
+mod archive;
+mod pattern;
+mod score;
+mod stream;
+mod sustain;
+mod pitch;
 
 #[unconfined]
 fn main() {

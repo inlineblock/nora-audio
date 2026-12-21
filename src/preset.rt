@@ -1,0 +1,194 @@
+// Data-only effect racks. Resolve controls once per use, then discard the
+// template: routing owns the exact same EffectSpec nodes as inline effects.
+use crate::{audio, effects, file_open, routing};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::RefPath;
+
+pub(crate) const MAX_BYTES: usize = 32 * 1024;
+const MAX_MACROS: usize = 16;
+const MAX_PRESETS: usize = 16;
+
+#[derive(Drop)]
+struct Control {
+    name: String,
+    default: String, // Preserve the authored lexeme for integer-only slots.
+    min: f64,
+    max: f64,
+    used: bool,
+}
+
+#[derive(Drop)]
+struct Stage {
+    line: String,
+    // Numeric argument position, control index and optional "FRAME:" or "out=" prefix.
+    bindings: Vec<(usize, usize, String)>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Preset {
+    macros: Vec<Control>,
+    stages: Vec<Stage>,
+}
+
+pub(crate) fn name(value: &str) -> bool { file_open::scoped_name(value, ".nore") }
+
+fn number(text: &str) -> Result<f64, &'static str> {
+    if text.len() > 32 { return Err("effect macro number exceeds 32 characters"); }
+    text.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or("effect macros require finite numbers")
+}
+
+fn control(macros: &mut Vec<Control>, words: &[&str]) -> Result<(), &'static str> {
+    if words.len() != 5 { return Err("expected macro NAME DEFAULT MIN MAX"); }
+    let key = words[1];
+    if key.is_empty() || key.len() > 32 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("effect macro names use 1..32 ASCII letters, digits, underscore or hyphen");
+    }
+    if macros.len() >= MAX_MACROS || macros.iter().any(|m| m.name.as_str() == key) {
+        return Err("duplicate effect macro or limit reached (maximum 16)");
+    }
+    let default = number(words[2])?;
+    let min = number(words[3])?;
+    let max = number(words[4])?;
+    if default < min || default > max || min >= max { return Err("expected MIN <= DEFAULT <= MAX with MIN < MAX"); }
+    macros.push(Control { name: key.to_string(), default: words[2].to_string(), min, max, used: false });
+    Ok(())
+}
+
+pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
+    if text.len() > MAX_BYTES { return Err("effect preset exceeds 32768 bytes"); }
+    let mut rack = Preset { macros: Vec::new(), stages: Vec::new() };
+    let mut header = false;
+    let mut curves = Vec::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() || words[0].starts_with('#') { continue; }
+        if !header {
+            if words.as_slice() != ["effect", "1"] { return Err("expected effect 1"); }
+            header = true;
+            continue;
+        }
+        if words[0] == "macro" {
+            if !rack.stages.is_empty() { return Err("declare macros before effect stages"); }
+            control(&mut rack.macros, &words)?;
+            continue;
+        }
+        if rack.stages.len() >= effects::MAX_EFFECTS { return Err("too many effects in preset (maximum 16)"); }
+        // Host curves are unresolved at inspection. Validate the syntax with
+        // one placeholder knot; actual use always resolves the recipe curve.
+        if words[0] == "gain_curve" && words.len() >= 2
+            && !rack.stages.iter().any(|s| s.line.split_whitespace().take(2).eq(words[..2].iter().copied())) {
+            routing::add_curve(&mut curves, &["curve", words[1], "0:1000"], audio::MAX_FRAMES)?;
+        }
+        let mut bindings = Vec::new();
+        for (i, word) in words.iter().enumerate() {
+            if let Some((prefix, key)) = word.split_once('$') {
+                let scalar = prefix.is_empty() && i != 0 && !(i == 1 && matches!(words[0], "reverb" | "gain_curve"));
+                let point = words[0] == "gain" && prefix.ends_with(':');
+                let stop = words[0] == "reverb" && i == 4 && prefix == "out=";
+                if !(scalar || point || stop) { return Err("effect macro must occupy a numeric field"); }
+                let index = rack.macros.iter().position(|m| m.name.as_str() == key).ok_or("unknown effect macro")?;
+                rack.macros[index].used = true;
+                bindings.push((i, index, prefix.to_string()));
+            }
+        }
+        rack.stages.push(Stage { line: line.to_string(), bindings });
+    }
+    if rack.stages.is_empty() { return Err("effect preset needs at least one stage"); }
+    if rack.macros.iter().any(|m| !m.used) { return Err("unused effect macro"); }
+    // Check defaults at the widest supported clock and duration. Normal
+    // graph planning revalidates the actual clock, keys and dependencies.
+    let mut buses = routing::new();
+    rack.apply(&mut buses, &curves, "master", &[], audio::MAX_FRAMES)?;
+    for effect in &buses[0].effects {
+        if let routing::EffectSpec::Room(room) = effect { room.validate(96000)?; }
+        else { let _ = effect.bind(96000)?; }
+    }
+    Ok(rack)
+}
+
+impl Preset {
+    fn apply(&self, buses: &mut [routing::Bus], curves: &[routing::Curve], bus: &str,
+             overrides: &[&str], frames: usize) -> Result<(), &'static str> {
+        let mut values = [None; MAX_MACROS];
+        for option in overrides {
+            let (key, value) = option.split_once('=').ok_or("expected effect macro NAME=VALUE")?;
+            let index = self.macros.iter().position(|m| m.name.as_str() == key).ok_or("unknown effect macro override")?;
+            if values[index].is_some() { return Err("duplicate effect macro override"); }
+            let control = &self.macros[index];
+            let n = number(value)?;
+            if n < control.min || n > control.max { return Err("effect macro override outside declared range"); }
+            values[index] = Some(value);
+        }
+        for stage in &self.stages {
+            let replacements: Vec<String> = stage.bindings.iter().map(|(_, index, prefix)| {
+                let value = values[*index].unwrap_or(self.macros[*index].default.as_str());
+                format!("{}{}", prefix, value)
+            }).collect();
+            let mut words = vec!["effect", bus];
+            words.extend(stage.line.split_whitespace());
+            for ((i, _, _), value) in stage.bindings.iter().zip(replacements.iter()) {
+                words[2 + *i] = value.as_str();
+            }
+            routing::add_effect(buses, curves, &words, frames)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sources(&self) -> Vec<&str> {
+        let mut inputs = Vec::new();
+        for stage in &self.stages {
+            let mut words = stage.line.split_whitespace();
+            if words.next() == Some("reverb") {
+                if let Some(path) = words.next() {
+                    if !inputs.contains(&path) { inputs.push(path); }
+                }
+            }
+        }
+        inputs
+    }
+
+    // Return only validated names and numbers, never comments or raw text.
+    pub(crate) fn summary(&self) -> String {
+        let stages: Vec<String> = self.stages.iter().map(|stage| {
+            format!("\"{}\"", stage.line.split_whitespace().next().unwrap_or(""))
+        }).collect();
+        let sources: Vec<String> = self.sources().iter().map(|name| format!("\"{}\"", name)).collect();
+        let macros: Vec<String> = self.macros.iter().map(|m| {
+            format!("{{\"name\":\"{}\",\"default\":{},\"min\":{},\"max\":{}}}",
+                    m.name, m.default.parse::<f64>().unwrap_or(0.0), m.min, m.max)
+        }).collect();
+        format!("{{\"effect\":1,\"stages\":[{}],\"macros\":[{}],\"sources\":[{}]}}",
+                stages.join(","), macros.join(","), sources.join(","))
+    }
+}
+
+#[unconfined]
+pub(crate) fn read(assets: RefPath<'_>, file: &str) -> Result<Preset, &'static str> {
+    if !name(file) { return Err("expected a scoped .nore basename"); }
+    let stream = std::fs::OpenOptions::new().read(true).custom_flags(file_open::read_flags(false)?)
+        .open(assets.join(file).as_path()).map_err(|_| "cannot open effect preset")?;
+    let metadata = stream.metadata().map_err(|_| "cannot inspect effect preset")?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_BYTES as u64 {
+        return Err("effect preset must be a regular file up to 32768 bytes");
+    }
+    let mut text = String::new();
+    stream.take(MAX_BYTES as u64 + 1).read_to_string(&mut text).map_err(|_| "cannot read UTF-8 effect preset")?;
+    parse(&text)
+}
+
+#[unconfined]
+pub(crate) fn add(cache: &mut Vec<(String, Preset)>, buses: &mut [routing::Bus], curves: &[routing::Curve],
+                  words: &[&str], frames: usize, assets: RefPath<'_>) -> Result<(), &'static str> {
+    if words.len() < 4 { return Err("expected effect BUS preset FILE.nore [NAME=VALUE ...]"); }
+    let file = words[3];
+    let index = match cache.iter().position(|(path, _)| path.as_str() == file) {
+        Some(i) => i,
+        None => {
+            if cache.len() >= MAX_PRESETS { return Err("too many distinct effect presets (maximum 16)"); }
+            cache.push((file.to_string(), read(assets, file)?));
+            cache.len() - 1
+        }
+    };
+    cache[index].1.apply(buses, curves, words[1], &words[4..], frames)
+}

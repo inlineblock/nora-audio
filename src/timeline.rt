@@ -1,11 +1,19 @@
 // Plan each layer before touching the mix. No cropped or repeated PCM copies.
-use crate::{audio, recipe, resample};
+use crate::{audio, pitch, recipe, resample, sustain};
 
 pub(crate) struct Plan {
     pub source_count: usize,
+    pub input_rate: u32,
+    fade_out: usize,
     pub play_frames: usize,
     pub stride: usize,
     pub end: usize,
+    pub sustain: Option<sustain::Loop>,
+    pub bend: Option<pitch::Clock>,
+}
+
+impl Plan {
+    pub(crate) fn processing_rate(&self) -> u32 { self.bend.as_ref().map_or(self.input_rate, |clock| clock.max_rate) }
 }
 
 fn exceeds_span(left: usize, right: usize, span: usize) -> bool {
@@ -27,8 +35,34 @@ pub(crate) fn plan_shape(
         return Err("sample-rate mismatch; add resample to the layer");
     }
     let count = end - layer.source_in;
-    let length = resample::convert_count(count, input_rate, script.rate)?;
-    if layer.plays == 0 || layer.plays > audio::MAX_LAYERS {
+    let input_rate = match &layer.note {
+        Some(note) => note.source_clock(input_rate)?,
+        None => input_rate,
+    };
+    let sustain = layer.note.as_ref().and_then(|note| note.sustain);
+    let bend = if let Some(note) = &layer.note { note.bend_clock(input_rate)? } else { None };
+    let (length, fade_out, source_count) = if let Some(looped) = sustain {
+        if looped.end > end { return Err("sustain loop outside recording"); }
+        let note = layer.note.as_ref().ok_or("missing sustained note")?;
+        let (length, fade) = note.held_gate(script.frames - layer.start, script.rate);
+        if length == 0 { return Err("empty sustained note"); }
+        // The virtual timeline extends through the last FIR tap. No
+        // truncated gate or note boundary clamps the meaning of a tap.
+        let virtual_count = if let Some(clock) = &bend { clock.sample(length - 1, script.rate) + 206 }
+            else if input_rate == script.rate { length }
+            else { (length - 1) * input_rate as usize / script.rate as usize + 206 };
+        (length, fade, virtual_count)
+    } else {
+        let natural = if let Some(clock) = &bend {
+            clock.one_shot_frames(count, script.rate, script.frames - layer.start + 1)
+        } else { resample::convert_count(count, input_rate, script.rate)? };
+        let (length, fade) = match &layer.note {
+            Some(note) => note.gate(natural, script.rate),
+            None => (natural, layer.fade_out),
+        };
+        (length, fade, count)
+    };
+    if layer.plays == 0 || layer.plays > crate::stream::SCHEDULE_CAPACITY {
         return Err("layer plays exceed mixer budget");
     }
     if layer.seam == 1 || (layer.seam != 0 && layer.plays == 1) || layer.seam >= length {
@@ -36,7 +70,7 @@ pub(crate) fn plan_shape(
     }
     // Count both endpoints for each complementary crossfade, not for a plain fade.
     let incoming = layer.fade_in.checked_add(if layer.from_previous { 1 } else { 0 }).ok_or("invalid fade-in")?;
-    let outgoing = layer.fade_out.checked_add(if layer.required_end.is_some() { 1 } else { 0 }).ok_or("invalid fade-out")?;
+    let outgoing = fade_out.checked_add(if layer.required_end.is_some() { 1 } else { 0 }).ok_or("invalid fade-out")?;
     if layer.plays == 1 {
         if exceeds_span(incoming, outgoing, length) { return Err("fades overlap or exceed clip length"); }
     } else if exceeds_span(incoming, layer.seam, length) || exceeds_span(layer.seam, outgoing, length)
@@ -53,7 +87,7 @@ pub(crate) fn plan_shape(
     if layer.required_end.map_or(false, |required| required != end) {
         return Err("xfade must equal the exact overlap with preceding layer");
     }
-    Ok(Plan { source_count: count, play_frames: length, stride, end })
+    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend })
 }
 
 pub(crate) fn placement(layer: &recipe::Layer, plan: &Plan, index: usize) -> audio::Placement {
@@ -63,19 +97,101 @@ pub(crate) fn placement(layer: &recipe::Layer, plan: &Plan, index: usize) -> aud
         gain: layer.gain,
         pan: layer.pan,
         fade_in: if index == 0 { layer.fade_in } else { crossfade },
-        fade_out: if index + 1 == layer.plays { layer.fade_out } else { crossfade },
+        fade_out: if index + 1 == layer.plays { plan.fade_out } else { crossfade },
     }
+}
+
+pub(crate) const SUSTAIN_CHUNK: usize = 4096;
+
+pub(crate) fn render_sustain(
+    mix: &mut audio::Mix, plan: &Plan, placement: &audio::Placement, channels: u16,
+    filter: Option<&resample::Filter>, cursor: usize, count: usize,
+    check: &impl Fn() -> Result<(), &'static str>,
+    mut load: impl FnMut(usize, usize, &mut sustain::Window) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let looped = plan.sustain.ok_or("missing prepared sustain loop")?;
+    let mut step = 0;
+    while step < count {
+        check()?;
+        let play_at = cursor + step;
+        let n = SUSTAIN_CHUNK.min(count - step);
+        let (first, span) = if let Some(filter) = filter {
+            if let Some(clock) = &plan.bend { filter.footprint_bend(clock, play_at, n, plan.source_count) }
+            else { filter.footprint(play_at, n, plan.source_count) }
+        } else {
+            (play_at, n)
+        };
+        let pcm = sustain::Window::assemble(looped, plan.input_rate, channels, first, span, check,
+            |start, len, window| load(start, len, window))?;
+        let placed = audio::Placement { start: placement.start + step, gain: placement.gain,
+            pan: placement.pan, fade_in: placement.fade_in, fade_out: placement.fade_out };
+        if step != 0 { audio::resume_mix_layer(mix)?; }
+        if let Some(filter) = filter {
+            if let Some(clock) = &plan.bend {
+                resample::segment_bend(mix, &pcm, first, 0, plan.source_count, &placed, filter,
+                    clock, plan.play_frames, play_at, n, check)?;
+            } else {
+                resample::segment(mix, &pcm, first, 0, plan.source_count, &placed, filter,
+                    plan.play_frames, play_at, n, check, |_| {})?;
+            }
+        } else {
+            let width = channels as usize;
+            audio::layer_window_from(mix, plan.play_frames, play_at, n, &placed, check, |offset| {
+                let index = (offset - first) * width;
+                let left = audio::SampleSource::sample_q20(&pcm, index);
+                (left, if width == 1 { left } else { audio::SampleSource::sample_q20(&pcm, index + 1) })
+            })?;
+        }
+        step += n;
+    }
+    Ok(())
+}
+
+// A pitched recording has the same PCM, but a different playback clock.
+// Keep the original sample representation and all existing range checks.
+pub(crate) struct Playback<'a, S> {
+    pub source: &'a S,
+    pub rate: u32,
+}
+
+impl<S: audio::SampleSource> audio::SampleSource for Playback<'_, S> {
+    fn rate(&self) -> u32 { self.rate }
+    fn channels(&self) -> u16 { self.source.channels() }
+    fn sample_count(&self) -> usize { self.source.sample_count() }
+    fn sample_q20(&self, index: usize) -> i64 { self.source.sample_q20(index) }
+    fn pcm16(&self) -> Option<&[i16]> { self.source.pcm16() }
 }
 
 pub(crate) fn render_layer(
     mix: &mut audio::Mix, source: &impl audio::SampleSource, layer: &recipe::Layer, plan: &Plan,
 ) -> Result<(), &'static str> {
+    render_layer_checked(mix, source, layer, plan, &|| Ok(()))
+}
+
+pub(crate) fn render_layer_checked(
+    mix: &mut audio::Mix, source: &impl audio::SampleSource, layer: &recipe::Layer, plan: &Plan,
+    check: &impl Fn() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let playing = Playback { source, rate: plan.input_rate };
     for index in 0..layer.plays {
+        check()?;
         let placement = placement(layer, plan, index);
-        if source.rate() == mix.sample_rate {
-            audio::layer_range(mix, source, layer.source_in, plan.source_count, &placement)?;
+        if plan.sustain.is_some() {
+            let filter = if plan.input_rate != mix.sample_rate || plan.bend.is_some() {
+                Some(resample::prepare_mode(plan.processing_rate(), mix.sample_rate, plan.bend.is_some())?)
+            } else { None };
+            render_sustain(mix, plan, &placement, source.channels(), filter.as_ref(), 0, plan.play_frames,
+                check, |first, count, window| window.add(source, 0, first, count, check))?;
+        } else if let Some(clock) = &plan.bend {
+            let filter = resample::prepare_mode(clock.max_rate, mix.sample_rate, true)?;
+            resample::segment_bend(mix, &playing, 0, layer.source_in, plan.source_count, &placement,
+                &filter, clock, plan.play_frames, 0, plan.play_frames, check)?;
+        } else if plan.input_rate == mix.sample_rate {
+            audio::layer_range_checked(mix, &playing, layer.source_in, plan.play_frames, &placement, check)?;
         } else {
-            resample::layer_range(mix, source, layer.source_in, plan.source_count, &placement)?;
+            let filter = resample::prepare(plan.input_rate, mix.sample_rate)?;
+            resample::layer_prepared_checked(mix, &playing, layer.source_in, plan.source_count,
+                &placement, &filter, plan.play_frames, check, |_| {})?;
         }
     }
     Ok(())

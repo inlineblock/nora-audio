@@ -7,7 +7,7 @@ pub(crate) const PCM24_STEP_Q20: i64 = 4096;
 const FLOAT_INPUT_LIMIT: u32 = 0x4100_0000; // 8.0, +18.06 dBFS
 // Routed graphs can produce up to 16 * 2^52 Q20 units. A rendered artifact
 // can be measured at this amplitude, but it cannot be mixed back in unchanged.
-const FLOAT_LISTEN_LIMIT: u32 = 0x4a00_0000; // 2^21, or 2^56 Q20 units
+const FLOAT_LISTEN_LIMIT: u32 = 0x4b00_0000; // 2^23, or 2^58 Q20 units
 
 #[derive(Drop)]
 pub(crate) struct WideAudio {
@@ -280,4 +280,104 @@ pub(crate) fn encode_master(mix: &Mix, format: &wave::Format, channels: OutputCh
     });
     if padding != 0 { out.push(0); }
     Ok((out, meter))
+}
+
+// A bounded encoder for a known-length timeline. The caller controls the
+// private sink and the commit edge; this type has no filesystem access.
+#[derive(Drop)]
+pub(crate) struct StreamEncoder {
+    format: wave::Format,
+    channels: OutputChannels,
+    frames: usize,
+    written: usize,
+    padded: bool,
+    buffer: Vec<u8>,
+    pub(crate) pcm: audio::Stats,
+    pub(crate) wide: Meter,
+}
+
+impl StreamEncoder {
+    pub(crate) fn new(rate: u32, frames: usize, format: wave::Format, channels: OutputChannels,
+        emit: impl FnOnce(&[u8]) -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
+        if frames == 0 || frames > audio::MAX_FRAMES || !(8000..=96000).contains(&rate) {
+            return Err("invalid stream WAV duration or sample rate");
+        }
+        let block = format.bytes() * channels.count();
+        let size = (frames as u32).checked_mul(block as u32).ok_or("WAV exceeds RIFF size")?;
+        let padding = size % 2;
+        let float = matches!(format, wave::Format::Float32);
+        let header_size = if float { 58u32 } else { 44u32 };
+        let riff = size.checked_add(padding + header_size - 8).ok_or("WAV exceeds RIFF size")?;
+        let mut header = Vec::with_capacity(header_size as usize);
+        wave::add(&mut header, b"RIFF");
+        wave::add(&mut header, &riff.to_le_bytes());
+        wave::add(&mut header, b"WAVEfmt ");
+        wave::add(&mut header, &(if float { 18u32 } else { 16u32 }).to_le_bytes());
+        wave::add(&mut header, &(if float { 3u16 } else { 1u16 }).to_le_bytes());
+        wave::add(&mut header, &channels.count().to_le_bytes());
+        wave::add(&mut header, &rate.to_le_bytes());
+        wave::add(&mut header, &(rate * block as u32).to_le_bytes());
+        wave::add(&mut header, &block.to_le_bytes());
+        wave::add(&mut header, &(format.bytes() * 8).to_le_bytes());
+        if float {
+            wave::add(&mut header, &0u16.to_le_bytes());
+            wave::add(&mut header, b"fact");
+            wave::add(&mut header, &4u32.to_le_bytes());
+            wave::add(&mut header, &(frames as u32).to_le_bytes());
+        }
+        wave::add(&mut header, b"data");
+        wave::add(&mut header, &size.to_le_bytes());
+        emit(&header)?;
+        Ok(Self { format, channels, frames, written: 0, padded: padding != 0,
+            buffer: Vec::with_capacity(crate::effects::MAX_BLOCK_FRAMES * block as usize),
+            pcm: audio::Stats { frames, peak: 0, clipped_samples: 0, sum_squares: 0 }, wide: Meter::new() })
+    }
+
+    fn add(&mut self, numerator: i64, shift: u32) {
+        match self.format {
+            wave::Format::Pcm16 => {
+                let q = audio::rounded_ratio(numerator, audio::PCM_UNIT << shift);
+                self.pcm.peak = self.pcm.peak.max(q.unsigned_abs());
+                let safe = q.clamp(-32768, 32767);
+                if q != safe { self.pcm.clipped_samples += 1; }
+                self.pcm.sum_squares += safe.unsigned_abs() * safe.unsigned_abs();
+                wave::add(&mut self.buffer, &(safe as i16).to_le_bytes());
+            },
+            wave::Format::Pcm24 => {
+                self.wide.add(numerator, shift);
+                let q = audio::rounded_ratio(numerator, PCM24_STEP_Q20 << shift);
+                let safe = q.clamp(-8_388_608, 8_388_607);
+                if q != safe { self.wide.clipped_samples += 1; }
+                wave::add(&mut self.buffer, &(safe as i32).to_le_bytes()[..3]);
+            },
+            wave::Format::Float32 => {
+                self.wide.add(numerator, shift);
+                wave::add(&mut self.buffer, &q20_to_float32(numerator, shift).to_le_bytes());
+            },
+        }
+    }
+
+    pub(crate) fn push(&mut self, frames: &[(i64, i64)], emit: impl FnOnce(&[u8]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        if frames.len() > crate::effects::MAX_BLOCK_FRAMES || frames.len() > self.frames - self.written {
+            return Err("stream encoder received too many frames");
+        }
+        self.buffer.clear();
+        for pair in frames {
+            match self.channels {
+                OutputChannels::Stereo => { self.add(pair.0, 0); self.add(pair.1, 0); },
+                OutputChannels::Mono => self.add(pair.0 + pair.1, 1),
+            }
+        }
+        emit(&self.buffer)?;
+        self.written += frames.len();
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self, emit: impl FnOnce(&[u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        if self.frames != self.written { return Err("unfinished streamed WAV"); }
+        if self.padded { emit(&[0])?; }
+        Ok(())
+    }
 }

@@ -3,6 +3,9 @@
 
 pub const MAX_FRAMES: usize = 28_800_000;
 pub const MAX_LAYERS: usize = 128;
+// Short notes can be much more numerous than source clips. Keep a separate
+// overall cap without increasing any source, filter or decoded-byte budget.
+pub(crate) const MAX_EVENTS: usize = 512;
 pub(crate) const PCM_UNIT: i64 = 1_048_576;
 // IEEE float is accepted up to eight times normalized full scale. The FIR
 // can amplify that by at most eight, and the layer gain by at most four.
@@ -38,8 +41,8 @@ impl SampleSource for Audio {
 #[derive(Drop)]
 pub struct Mix {
     pub sample_rate: u32,
-    // Sources after filtering are bounded by 64 × 32768 PCM; 128 layers
-    // at 4× gain use at most 2^50 units per channel. Never saturate this buffer.
+    // Sources after filtering are bounded by 64 × 32768 PCM; 512 events
+    // at 4× gain use at most 2^52 units per channel. Never saturate this buffer.
     frames: Vec<(i64, i64)>,
     layers: usize,
 }
@@ -141,12 +144,19 @@ pub fn layer(
 pub(crate) fn layer_range(
     mix: &mut Mix, source: &impl SampleSource, first: usize, count: usize, placement: &Placement,
 ) -> Result<(), &'static str> {
+    layer_range_checked(mix, source, first, count, placement, &|| Ok(()))
+}
+
+pub(crate) fn layer_range_checked(
+    mix: &mut Mix, source: &impl SampleSource, first: usize, count: usize, placement: &Placement,
+    check: &impl Fn() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     if source.rate() != mix.sample_rate {
         return Err("sample-rate mismatch; set resample to convert the source");
     }
     check_range(source, first, count)?;
     let channels = source.channels() as usize;
-    layer_from(mix, count, placement, |frame| {
+    layer_from_checked(mix, count, placement, check, |frame| {
         let index = (first + frame) * channels;
         let left = source.sample_q20(index);
         let right = if channels == 1 { left } else { source.sample_q20(index + 1) };
@@ -157,15 +167,32 @@ pub(crate) fn layer_range(
 // The frame provider is called once per output frame, in increasing order.
 // Internal providers must stay within ±64 × 32768 PCM units.
 pub(crate) fn layer_from(
-    mix: &mut Mix, count: usize, placement: &Placement, mut sample_at: impl FnMut(usize) -> (i64, i64),
+    mix: &mut Mix, count: usize, placement: &Placement, sample_at: impl FnMut(usize) -> (i64, i64),
 ) -> Result<(), &'static str> {
+    layer_from_checked(mix, count, placement, &|| Ok(()), sample_at)
+}
+
+pub(crate) fn layer_from_checked(
+    mix: &mut Mix, count: usize, placement: &Placement, check: &impl Fn() -> Result<(), &'static str>,
+    sample_at: impl FnMut(usize) -> (i64, i64),
+) -> Result<(), &'static str> {
+    layer_window_from(mix, count, 0, count, placement, check, sample_at)
+}
+
+// `placement.start` is local to this output block; `cursor` is the
+// authored position in the original play. Never restart fades at block edges.
+pub(crate) fn layer_window_from(
+    mix: &mut Mix, play_frames: usize, cursor: usize, count: usize, placement: &Placement,
+    check: &impl Fn() -> Result<(), &'static str>, mut sample_at: impl FnMut(usize) -> (i64, i64),
+) -> Result<(), &'static str> {
+    if cursor > play_frames || count > play_frames - cursor { return Err("invalid sound block"); }
     let start = placement.start;
     let gain = placement.gain;
     let pan = placement.pan;
     if gain < -4000 || gain > 4000 || pan < -1000 || pan > 1000 {
         return Err("gain must be -4000..4000 and pan -1000..1000");
     }
-    if mix.layers >= MAX_LAYERS {
+    if mix.layers >= MAX_EVENTS {
         return Err("too many layers");
     }
     if start >= mix.frames.len() || count > mix.frames.len() - start {
@@ -173,21 +200,23 @@ pub(crate) fn layer_from(
     }
     let fade_in = placement.fade_in;
     let fade_out = placement.fade_out;
-    if fade_in > count || fade_out > count - fade_in {
+    if fade_in > play_frames || fade_out > play_frames - fade_in {
         return Err("fade length exceeds layer duration");
     }
     let left_gain = gain * if pan > 0 { 1000 - pan } else { 1000 };
     let right_gain = gain * if pan < 0 { 1000 + pan } else { 1000 };
-    let fade_out_start = count - fade_out;
+    let fade_out_start = play_frames - fade_out;
     for frame in 0..count {
-        let (left, right) = sample_at(frame);
+        if frame & 255 == 0 { check()?; }
+        let play_at = cursor + frame;
+        let (left, right) = sample_at(play_at);
         let mut left = gain_sample(left, left_gain);
         let mut right = gain_sample(right, right_gain);
-        if frame < fade_in {
-            left = fade_sample(left, frame as i64, fade_in as i64);
-            right = fade_sample(right, frame as i64, fade_in as i64);
-        } else if frame >= fade_out_start {
-            let remaining = (count - frame - 1) as i64;
+        if play_at < fade_in {
+            left = fade_sample(left, play_at as i64, fade_in as i64);
+            right = fade_sample(right, play_at as i64, fade_in as i64);
+        } else if play_at >= fade_out_start {
+            let remaining = (play_frames - play_at - 1) as i64;
             left = fade_sample(left, remaining, fade_out as i64);
             right = fade_sample(right, remaining, fade_out as i64);
         }
@@ -204,6 +233,14 @@ pub(crate) fn mix_frames_mut(mix: &mut Mix) -> &mut [(i64, i64)] { &mut mix.fram
 
 // Routing an owned buffer does not count as adding an authored layer.
 pub(crate) fn reset_mix_layers(mix: &mut Mix) { mix.layers = 0; }
+
+// A contiguous continuation of the previous layer does not consume a
+// second authored voice. Only use after a successful preceding segment.
+pub(crate) fn resume_mix_layer(mix: &mut Mix) -> Result<(), &'static str> {
+    if mix.layers == 0 { return Err("missing preceding layer segment"); }
+    mix.layers -= 1;
+    Ok(())
+}
 
 pub fn inspect(audio: &Audio) -> Stats {
     let mut stats = Stats { frames: audio.samples.len() / audio.channels as usize, peak: 0, clipped_samples: 0, sum_squares: 0 };
@@ -230,7 +267,7 @@ pub(crate) fn export_samples(mix: &Mix, channels: OutputChannels, mut sample: im
             }
         }
         OutputChannels::Mono => {
-            // Even two maximum graph samples (2^56 each) sum safely in i64.
+            // Even two maximum graph samples (2^58 each) sum safely in i64.
             for frame in &mix.frames { sample(frame.0 + frame.1, 1); }
         }
     }
@@ -291,14 +328,14 @@ pub(crate) fn selftest_fidelity() -> Result<(), &'static str> {
     let placement = Placement { start: 0, gain: 4000, pan: 0, fade_in: 0, fade_out: 0 };
     let mut overloaded = mixer(48000, 1)?;
     let mut cancelled = mixer(48000, 1)?;
-    for i in 0..MAX_LAYERS {
+    for i in 0..MAX_EVENTS {
         layer_from(&mut overloaded, 1, &placement, |_| (maximum, -maximum))?;
-        let signed = if i < MAX_LAYERS / 2 { maximum } else { -maximum };
+        let signed = if i < MAX_EVENTS / 2 { maximum } else { -maximum };
         layer_from(&mut cancelled, 1, &placement, |_| (signed, -signed))?;
     }
     let (peaks, clipped) = finish(&overloaded);
     assert!(peaks.samples[0] == 32767 && peaks.samples[1] == -32768);
-    assert!(clipped.peak == 1_073_741_824 && clipped.clipped_samples == 2);
+    assert!(clipped.peak == 4_294_967_296 && clipped.clipped_samples == 2);
     let (mono, mono_stats) = finish_channels(&overloaded, OutputChannels::Mono);
     assert!(mono.channels == 1 && mono.samples[0] == 0 && mono_stats.clipped_samples == 0);
     let mut half = mixer(48000, 1)?;
