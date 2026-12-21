@@ -150,10 +150,20 @@ Send initialization before tools. Wait for a render handle before sending
 a request that uses it. Independent renders and analysis share at most
 two active slots per process. Asset inspection and recipe preflight have a
 separate slot. Named WAV writes keep their relative order. Output
-inventory, other artifact reads and most library operations form a barrier. Indexed archive metadata
-reads use the metadata lane. Adjacent disjoint pattern edits can overlap
-without letting renders or metadata cross that block. The host must separately limit concurrent Nora processes;
-the per-process queue is not a machine-wide limit.
+inventory, other artifact reads and library writes form a barrier. Bounded
+library lists, pattern pages and text-only reads use the metadata lane, as
+do indexed archive metadata reads. They can reply while a render is active
+without overtaking earlier writes on the same connection. Adjacent disjoint
+pattern edits can overlap without letting renders or metadata cross that block.
+The host must separately limit concurrent Nora processes; the per-process
+queue is not a machine-wide limit.
+
+In eight paired local Linux trials with 16 pending metadata reads and two
+six-second renders on one server, 95th-percentile read latency moved from
+132 to 29 ms. The WAVs and reply bytes matched, but the complete median round
+took 104 ms instead of 78 ms, and median server peak memory rose from about
+3.0 to 3.4 MiB. This measures responsiveness for one generated workload, not
+an overall throughput improvement or a hosted performance promise.
 
 The server queues at most 32 render or exclusive requests and 16 metadata
 requests. When a lane is full, a new call receives a retryable queue-full

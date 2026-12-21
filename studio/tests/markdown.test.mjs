@@ -47,3 +47,18 @@ test('demo metadata is only a paged projection of the document and declared memb
  assert.equal((await model.page(64)).next,null);
  assert.equal(await demoNoteMetadata({rights:[]}).text(),null);
 });
+
+
+test('notes list indentation retains a wrapped sentence within its original list item',()=>{
+ const src='- Open and play its\n  embedded native render.\n- Notes include\n  [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).\n\n'+
+           '13. Keep the exact\n    source and note text.\n14. Do not copy\n    an external link automatically.\nIndependent next paragraph.\n\n> Quoted author.';
+ const ast=parseNotes(src);
+ assert.deepEqual(ast.map(n=>n.type),['ul','ol','p','quote']);
+ assert.equal(ast[0].values[0][0].text,'Open and play its embedded native render.');
+ assert.equal(ast[0].values[1].find(n=>n.type==='link').text,'CC0 1.0');
+ assert.equal(ast[1].start,13);
+ assert.equal(ast[1].values[1][0].text,'Do not copy an external link automatically.');
+ const safe=flatten(renderNotes('- Read this\n  ![author caption](https://example.org/remote-image) and <em>literal</em>.',doc));
+ assert.equal(safe.filter(n=>['a','img','em'].includes(n.name)).length,0);
+ assert.ok(safe.some(n=>n.name==='#text'&&n.text.includes('author caption and <em>literal</em>.')));
+});

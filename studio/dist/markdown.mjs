@@ -97,11 +97,22 @@ function blocks(lines,depth=0){
     if(rule.test(line)){out.push({type:'hr'});continue;}
     const item=line.match(list);
     if(item){
-      const ordered=/^\d/.test(item[1]), values=[noteInline(item[2])];
+      const ordered=/^\d/.test(item[1]), values=[];
+      const appendItem=(lead,match)=>{
+        const content=[match[2]], indent=lead.length-match[2].length;
+        while(i<lines.length){
+          const row=lines[i], text=row.trimStart();
+          // Only plain text indented to the content column continues this item.
+          if(!text||row.length-text.length<indent||block(text))break;
+          content.push(lines[i++].trim());
+        }
+        values.push(noteInline(content.join(' ')));
+      };
+      appendItem(line,item);
       while(i<lines.length){
-        const next=lines[i].match(list);
+        const lead=lines[i], next=lead.match(list);
         if(!next||/^\d/.test(next[1])!==ordered)break;
-        values.push(noteInline(next[2]));i++;
+        i++;appendItem(lead,next);
       }
       out.push({type:ordered?'ol':'ul',start:ordered?parseInt(item[1],10):1,values});continue;
     }

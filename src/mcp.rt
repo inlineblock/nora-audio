@@ -1744,11 +1744,25 @@ fn request_id(value: &Json) -> Option<String> {
     }
 }
 
+// Bounded, read-only asset work uses the existing metadata lane. Full
+// audio/archive gets and operations that can publish stay exclusive.
+fn library_metadata(args: &Json) -> bool {
+    match args.field("action") {
+        Some("list" | "read_events") => true,
+        Some("get") => args.field("name").map_or(false, |name| {
+            matches!(crate::library::kind(name),
+                Ok("instrument" | "effect" | "pattern" | "recipe" | "notes"))
+        }),
+        Some(action) => crate::archive::read_only(action),
+        None => false,
+    }
+}
+
 fn classify(req: &Json) -> Class {
     let Some(params) = req.get("params") else { return Class::Metadata; };
     match params.field("name") {
         Some("nora_library") if params.get("arguments").map_or(false, crate::library::pattern_write) => Class::PatternWrite,
-        Some("nora_library") if params.get("arguments").and_then(|a|a.field("action")).map_or(false, crate::archive::read_only) => Class::Metadata,
+        Some("nora_library") if params.get("arguments").map_or(false, library_metadata) => Class::Metadata,
         Some("nora_preflight" | "nora_spec" | "nora_assets") => Class::Metadata,
         Some("nora_inspect") if params.get("arguments").and_then(|a| a.get("artifact")).is_none() => Class::Metadata,
         Some("nora_eval") if params.get("arguments").and_then(|a| a.get("output")).is_some() => Class::Named,
