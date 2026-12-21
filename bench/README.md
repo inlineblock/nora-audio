@@ -1,5 +1,10 @@
 # Nora benchmark
 
+For the released v0.1.0 Linux executable, see [the MCP parallel run](mcp-parallel.md)
+with 128 matched synthetic renders, 1/4/16/64 workers, exact JSON traffic, and
+sampled aggregate RSS. The [Paper Steps generator](../examples/make_paper_steps.py)
+creates a runnable example without downloading audio.
+
 See [the Apple Metal architecture experiment](metal/README.md) for matched
 CPU/GPU benchmarks, raw timing data, and full-tail convolution quality checks.
 

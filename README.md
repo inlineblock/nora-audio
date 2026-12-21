@@ -5,7 +5,23 @@ Inspired by Bob's source-to-artifact workflow, not a GUI-based DAW.
 
 **Development preview.** The tested Linux x86-64 executable is compiled to machine code with rustc from a bounded source projection. Direct Rattle compilation and performance are not verified. [Install or build the supported preview](docs/install.md).
 
+[Open Nora Studio](https://nora-studio.inlineblock.chatgpt.site/) · [Listen to After the Ferry](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry) · [Download v0.1.0](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0)
+
+Studio is a separate read-only browser preview. Its newer indexed project
+examples are not a promise of `.norie` support in the v0.1.0 command-line release.
+
 ## Performance and agent cost
+
+The released x86-64 Linux binary rendered 128 distinct takes with the same PCM
+per take across 1, 4, 16 and 64 parallel clients. With one client, typed sweeps
+used **82% less MCP wire traffic** than separate calls (30,792 vs 174,904 UTF-8
+bytes). At 16 clients, recipe batches finished in **69.45 ms median** with
+**25.1 MiB peak aggregate RSS**; at 64, typed sweeps were 71.29 ms and 91.7 MiB.
+This is local IPC on one machine, not model tokens or a service benchmark.
+[Reproduce with generated audio and see the full table](bench/mcp-parallel.md).
+
+![Measured Nora v0.1.0 time, MCP bytes, and peak aggregate resident memory at four concurrency levels](bench/results/linux/mcp-parallel-v0.1.0.svg)
+
 
 The first matched Apple Silicon comparison passes the same audio fidelity gates.
 Nora's compact CLI recipes use **70–78% fewer authored tokens** than equivalent

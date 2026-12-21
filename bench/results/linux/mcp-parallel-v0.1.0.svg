@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 378" role="img" aria-labelledby="title desc">
+<title id="title">Nora v0.1.0: 128 matched renders at each concurrency level</title>
+<desc id="desc">Separate eval, recipe batch, and typed sweep shown for one, four, sixteen, and sixty-four warm local processes. Batching and sweeps reduce wire traffic. Resident memory grows at higher concurrency. Measurements are on the released Linux x86-64 executable. Audio output is bit-identical per take.</desc>
+<rect width="940" height="378" rx="22" fill="#181b22"/>
+<text x="30" y="40" fill="#f2f4f8" text-anchor="start" font-family="system-ui, sans-serif" font-size="26" font-weight="700">Nora v0.1.0 · 128 renders per test</text>
+<text x="31" y="66" fill="#aeb7c8" text-anchor="start" font-family="system-ui, sans-serif" font-size="13" font-weight="400">Released Linux build  /  1, 4, 16 and 64 warm MCP processes  /  identical PCM per take</text>
+<circle cx="36.00" cy="90.00" r="4.4" fill="#8dbfff"/>
+<text x="48" y="94" fill="#d6dce8" text-anchor="start" font-family="system-ui, sans-serif" font-size="12" font-weight="550">Separate eval</text>
+<rect x="162.00" y="86.00" width="8" height="8" rx="1" fill="#f9a768"/>
+<text x="178" y="94" fill="#d6dce8" text-anchor="start" font-family="system-ui, sans-serif" font-size="12" font-weight="550">Recipe batch</text>
+<path d="M296.00 85.00l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<text x="308" y="94" fill="#d6dce8" text-anchor="start" font-family="system-ui, sans-serif" font-size="12" font-weight="550">Typed sweep</text>
+<text x="30" y="124" fill="#f2f4f8" text-anchor="start" font-family="system-ui, sans-serif" font-size="17" font-weight="650">Median wave time</text>
+<text x="30" y="142" fill="#aeb7c8" text-anchor="start" font-family="system-ui, sans-serif" font-size="11" font-weight="400">Milliseconds</text>
+<path d="M66.00 310.00L310.00 310.00" stroke="#363d4c" fill="none"/>
+<text x="58" y="314.0" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">0</text>
+<path d="M66.00 279.40L310.00 279.40" stroke="#363d4c" fill="none"/>
+<text x="58" y="283.4" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">100</text>
+<path d="M66.00 248.80L310.00 248.80" stroke="#363d4c" fill="none"/>
+<text x="58" y="252.8" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">200</text>
+<path d="M66.00 218.20L310.00 218.20" stroke="#363d4c" fill="none"/>
+<text x="58" y="222.2" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">300</text>
+<path d="M66.00 187.60L310.00 187.60" stroke="#363d4c" fill="none"/>
+<text x="58" y="191.6" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">400</text>
+<path d="M66.00 157.00L310.00 157.00" stroke="#363d4c" fill="none"/>
+<text x="58" y="161.0" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">500</text>
+<text x="72.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">1</text>
+<text x="148.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">4</text>
+<text x="224.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">16</text>
+<text x="300.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">64</text>
+<path d="M72.00 169.96 L148.00 264.95 L224.00 283.80 L300.00 280.41" fill="none" stroke="#8dbfff" stroke-width="2.1" stroke-linecap="round"/>
+<circle cx="72.00" cy="169.96" r="4.4" fill="#8dbfff"/>
+<circle cx="148.00" cy="264.95" r="4.4" fill="#8dbfff"/>
+<circle cx="224.00" cy="283.80" r="4.4" fill="#8dbfff"/>
+<circle cx="300.00" cy="280.41" r="4.4" fill="#8dbfff"/>
+<path d="M72.00 181.15 L148.00 270.67 L224.00 288.75 L300.00 286.92" fill="none" stroke="#f9a768" stroke-width="2.1" stroke-linecap="round"/>
+<rect x="68.00" y="177.15" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="144.00" y="266.67" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="220.00" y="284.75" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="296.00" y="282.92" width="8" height="8" rx="1" fill="#f9a768"/>
+<path d="M72.00 185.42 L148.00 267.45 L224.00 279.35 L300.00 288.19" fill="none" stroke="#d1fb73" stroke-width="2.1" stroke-linecap="round"/>
+<path d="M72.00 180.42l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M148.00 262.45l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M224.00 274.35l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M300.00 283.19l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<text x="333" y="124" fill="#f2f4f8" text-anchor="start" font-family="system-ui, sans-serif" font-size="17" font-weight="650">Request + response</text>
+<text x="333" y="142" fill="#aeb7c8" text-anchor="start" font-family="system-ui, sans-serif" font-size="11" font-weight="400">KiB of UTF-8 JSONL</text>
+<path d="M369.00 310.00L613.00 310.00" stroke="#363d4c" fill="none"/>
+<text x="361" y="314.0" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">0</text>
+<path d="M369.00 271.75L613.00 271.75" stroke="#363d4c" fill="none"/>
+<text x="361" y="275.75" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">48</text>
+<path d="M369.00 233.50L613.00 233.50" stroke="#363d4c" fill="none"/>
+<text x="361" y="237.5" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">96</text>
+<path d="M369.00 195.25L613.00 195.25" stroke="#363d4c" fill="none"/>
+<text x="361" y="199.25" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">144</text>
+<path d="M369.00 157.00L613.00 157.00" stroke="#363d4c" fill="none"/>
+<text x="361" y="161.0" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">192</text>
+<text x="375.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">1</text>
+<text x="451.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">4</text>
+<text x="527.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">16</text>
+<text x="603.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">64</text>
+<path d="M375.00 173.89 L451.00 173.90 L527.00 174.09 L603.00 174.24" fill="none" stroke="#8dbfff" stroke-width="2.1" stroke-linecap="round"/>
+<circle cx="375.00" cy="173.89" r="4.4" fill="#8dbfff"/>
+<circle cx="451.00" cy="173.90" r="4.4" fill="#8dbfff"/>
+<circle cx="527.00" cy="174.09" r="4.4" fill="#8dbfff"/>
+<circle cx="603.00" cy="174.24" r="4.4" fill="#8dbfff"/>
+<path d="M375.00 252.32 L451.00 252.33 L527.00 249.79 L603.00 234.30" fill="none" stroke="#f9a768" stroke-width="2.1" stroke-linecap="round"/>
+<rect x="371.00" y="248.32" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="447.00" y="248.33" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="523.00" y="245.79" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="599.00" y="230.30" width="8" height="8" rx="1" fill="#f9a768"/>
+<path d="M375.00 286.04 L451.00 286.05 L527.00 280.37 L603.00 246.06" fill="none" stroke="#d1fb73" stroke-width="2.1" stroke-linecap="round"/>
+<path d="M375.00 281.04l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M451.00 281.05l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M527.00 275.37l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M603.00 241.06l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<text x="636" y="124" fill="#f2f4f8" text-anchor="start" font-family="system-ui, sans-serif" font-size="17" font-weight="650">Peak aggregate RSS</text>
+<text x="636" y="142" fill="#aeb7c8" text-anchor="start" font-family="system-ui, sans-serif" font-size="11" font-weight="400">MiB (sampled)</text>
+<path d="M672.00 310.00L916.00 310.00" stroke="#363d4c" fill="none"/>
+<text x="664" y="314.0" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">0</text>
+<path d="M672.00 271.75L916.00 271.75" stroke="#363d4c" fill="none"/>
+<text x="664" y="275.75" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">25</text>
+<path d="M672.00 233.50L916.00 233.50" stroke="#363d4c" fill="none"/>
+<text x="664" y="237.5" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">50</text>
+<path d="M672.00 195.25L916.00 195.25" stroke="#363d4c" fill="none"/>
+<text x="664" y="199.25" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">75</text>
+<path d="M672.00 157.00L916.00 157.00" stroke="#363d4c" fill="none"/>
+<text x="664" y="161.0" fill="#aeb7c8" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" font-weight="400">100</text>
+<text x="678.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">1</text>
+<text x="754.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">4</text>
+<text x="830.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">16</text>
+<text x="906.0" y="329" fill="#aeb7c8" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="400">64</text>
+<path d="M678.00 307.39 L754.00 299.76 L830.00 277.50 L906.00 191.99" fill="none" stroke="#8dbfff" stroke-width="2.1" stroke-linecap="round"/>
+<circle cx="678.00" cy="307.39" r="4.4" fill="#8dbfff"/>
+<circle cx="754.00" cy="299.76" r="4.4" fill="#8dbfff"/>
+<circle cx="830.00" cy="277.50" r="4.4" fill="#8dbfff"/>
+<circle cx="906.00" cy="191.99" r="4.4" fill="#8dbfff"/>
+<path d="M678.00 307.35 L754.00 299.38 L830.00 271.62 L906.00 178.87" fill="none" stroke="#f9a768" stroke-width="2.1" stroke-linecap="round"/>
+<rect x="674.00" y="303.35" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="750.00" y="295.38" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="826.00" y="267.62" width="8" height="8" rx="1" fill="#f9a768"/>
+<rect x="902.00" y="174.87" width="8" height="8" rx="1" fill="#f9a768"/>
+<path d="M678.00 307.42 L754.00 299.67 L830.00 272.53 L906.00 169.77" fill="none" stroke="#d1fb73" stroke-width="2.1" stroke-linecap="round"/>
+<path d="M678.00 302.42l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M754.00 294.67l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M830.00 267.53l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<path d="M906.00 164.77l5 5-5 5-5-5Z" fill="#d1fb73"/>
+<text x="30" y="354" fill="#aeb7c8" text-anchor="start" font-family="system-ui, sans-serif" font-size="11" font-weight="400">Horizontal axis: warm MCP processes. Less time, traffic and RAM are better. See the linked receipt for exact values and tail latency.</text>
+</svg>
