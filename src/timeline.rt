@@ -10,6 +10,7 @@ pub(crate) struct Plan {
     pub end: usize,
     pub sustain: Option<sustain::Loop>,
     pub bend: Option<pitch::Clock>,
+    pub synth_bend: Option<pitch::Clock>,
 }
 
 impl Plan {
@@ -40,7 +41,13 @@ pub(crate) fn plan_shape(
         None => input_rate,
     };
     let sustain = layer.note.as_ref().and_then(|note| note.sustain);
-    let bend = if let Some(note) = &layer.note { note.bend_clock(input_rate)? } else { None };
+    let (bend,synth_bend)=if let Some(note)=&layer.note {
+        if let Some(voice)=note.synth.as_ref() {
+            let contour=note.bend_clock(crate::voice::PHASE_RATE)?;
+            let _=voice.peak_step(script.rate,contour.as_ref())?;
+            (None,contour)
+        } else { (note.bend_clock(input_rate)?,None) }
+    } else { (None,None) };
     let (length, fade_out, source_count) = if let Some(looped) = sustain {
         if looped.end > end { return Err("sustain loop outside recording"); }
         let note = layer.note.as_ref().ok_or("missing sustained note")?;
@@ -87,7 +94,7 @@ pub(crate) fn plan_shape(
     if layer.required_end.map_or(false, |required| required != end) {
         return Err("xfade must equal the exact overlap with preceding layer");
     }
-    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend })
+    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend, synth_bend })
 }
 
 pub(crate) fn placement(layer: &recipe::Layer, plan: &Plan, index: usize) -> audio::Placement {

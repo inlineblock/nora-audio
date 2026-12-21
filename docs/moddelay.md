@@ -30,3 +30,18 @@ Preset controls `center`, `depth`, `rate`, `regen`, `mix`, and `spread` map dire
 
 Multiply the wet signal by (1 − absolute feedback) when mixing, to avoid boundless resonant gain. Feedback shapes resonance more than it changes peak level; use separate bus gain if needed. These are causal, one-tap stereo effects with linear interpolation, not a chorus hardware model, allpass phaser, anti-alias guarantee or tempo-sync feature.
 
+
+## Automate the wet mix
+
+Use a recipe curve in the same frame clock as other automation. Values
+are 0–1000 thousandths of the static wet cap. The ordinary numeric wet
+argument and preset 'mix' override stay available unchanged.
+
+    curve guitar_focus 0:0 12000:0 26400:210 54000:650 84000:0
+    effect Guitars moddelay 18000 2200 430 0 1000 90 wet_curve=guitar_focus
+
+You can also append 'wet_curve=guitar_focus' to a reusable '.nore' stage,
+then declare that named curve in each host recipe before applying the
+preset. At 0 the output matches dry, while the internal tap, phase, and
+feedback preserve their timing for a later swell. A curve that is zero
+for its whole length allocates no delay state. The final point holds.

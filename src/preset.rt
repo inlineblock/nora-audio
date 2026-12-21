@@ -60,6 +60,7 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
     let mut rack = Preset { macros: Vec::new(), stages: Vec::new() };
     let mut header = false;
     let mut curves = Vec::new();
+    let mut declared: Vec<&str> = Vec::new();
     for line in text.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         if words.is_empty() || words[0].starts_with('#') { continue; }
@@ -76,9 +77,16 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
         if rack.stages.len() >= effects::MAX_EFFECTS { return Err("too many effects in preset (maximum 16)"); }
         // Host curves are unresolved at inspection. Validate the syntax with
         // one placeholder knot; actual use always resolves the recipe curve.
-        if words[0] == "gain_curve" && words.len() >= 2
-            && !rack.stages.iter().any(|s| s.line.split_whitespace().take(2).eq(words[..2].iter().copied())) {
-            routing::add_curve(&mut curves, &["curve", words[1], "0:1000"], audio::MAX_FRAMES)?;
+        let curve = match words[0] {
+            "gain_curve" => words.get(1).copied(),
+            "moddelay" => words.get(7).and_then(|s| s.strip_prefix("wet_curve=")),
+            _ => None,
+        };
+        if let Some(name) = curve {
+            if !declared.contains(&name) {
+                routing::add_curve(&mut curves, &["curve", name, "0:1000"], audio::MAX_FRAMES)?;
+                declared.push(name);
+            }
         }
         let mut bindings = Vec::new();
         for (i, word) in words.iter().enumerate() {
@@ -158,8 +166,18 @@ impl Preset {
             format!("{{\"name\":\"{}\",\"default\":{},\"min\":{},\"max\":{}}}",
                     m.name, m.default.parse::<f64>().unwrap_or(0.0), m.min, m.max)
         }).collect();
-        format!("{{\"effect\":1,\"stages\":[{}],\"macros\":[{}],\"sources\":[{}]}}",
-                stages.join(","), macros.join(","), sources.join(","))
+        let mut wet_curves: Vec<&str> = Vec::new();
+        for stage in &self.stages {
+            let mut words = stage.line.split_whitespace();
+            if words.next() != Some("moddelay") { continue; }
+            if let Some(name) = words.nth(6).and_then(|s| s.strip_prefix("wet_curve=")) {
+                if !wet_curves.contains(&name) { wet_curves.push(name); }
+            }
+        }
+        let curves = if wet_curves.is_empty() { String::new() }
+            else { format!(",\"wet_curves\":[\"{}\"]", wet_curves.join("\",\"")) };
+        format!("{{\"effect\":1,\"stages\":[{}],\"macros\":[{}],\"sources\":[{}]{}}}",
+                stages.join(","), macros.join(","), sources.join(","), curves)
     }
 }
 

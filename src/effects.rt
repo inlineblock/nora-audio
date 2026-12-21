@@ -106,6 +106,7 @@ impl Biquad {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct GainPoint {
     pub frame: usize,
     pub gain_milli: u32,
@@ -118,13 +119,13 @@ struct GainSegment {
 }
 
 #[derive(Drop)]
-struct Automation {
+pub(crate) struct Automation {
     segments: Vec<GainSegment>,
     segment: usize,
 }
 
 impl Automation {
-    fn gain(&mut self, frame: usize) -> f64 {
+    pub(crate) fn gain(&mut self, frame: usize) -> f64 {
         while self.segment + 1 < self.segments.len()
             && self.segments[self.segment + 1].start <= frame {
             self.segment += 1;
@@ -264,14 +265,22 @@ pub fn peaking_eq(rate: u32, frequency_hz: f64, q: f64, decibels: f64) -> Result
 }
 
 pub fn gain_automation(points: &[GainPoint]) -> Result<Effect, &'static str> {
+    Ok(Effect { stage: Stage::Gain(scalar_automation(points, 4000,
+        "gain automation takes in-range frames and gain 0..4000 milli")?) })
+}
+
+// Same linear segments for gain and wet mixing. Domains are checked when
+// compiling control points, never by trusting the author-supplied macro.
+pub(crate) fn scalar_automation(points: &[GainPoint], max_milli: u32, range_error: &'static str)
+    -> Result<Automation, &'static str> {
     if points.is_empty() || points.len() > MAX_GAIN_POINTS {
         return Err("gain automation requires 1..1024 points");
     }
     let mut segments = Vec::with_capacity(points.len());
     for index in 0..points.len() {
         let point = &points[index];
-        if point.frame >= MAX_FRAMES || point.gain_milli > 4000 {
-            return Err("gain automation takes in-range frames and gain 0..4000 milli");
+        if point.frame >= MAX_FRAMES || point.gain_milli > max_milli {
+            return Err(range_error);
         }
         let level = fmul(point.gain_milli as f64, 0.001);
         let slope = if index + 1 == points.len() { 0.0 } else {
@@ -284,7 +293,7 @@ pub fn gain_automation(points: &[GainPoint]) -> Result<Effect, &'static str> {
         };
         segments.push(GainSegment { start: point.frame, level, slope });
     }
-    Ok(Effect { stage: Stage::Gain(Automation { segments, segment: 0 }) })
+    Ok(Automation { segments, segment: 0 })
 }
 
 pub struct CompressorSettings {

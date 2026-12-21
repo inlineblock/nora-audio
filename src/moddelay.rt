@@ -1,7 +1,8 @@
 // Short stereo modulated delay: one causal ring, one deterministic LFO,
 // shared by chorus and flanger racks. No frame buffers or audio-rate libm.
 use crate::acoustics::{self, Frame};
-use crate::effects::{fadd, fdiv, fmul, fsub};
+use crate::effects::{self, fadd, fdiv, fmul, fsub, Automation, GainPoint};
+use crate::audio::MAX_FRAMES;
 
 const TAU: f64 = 6.283185307179586;
 pub(crate) const MIN_DELAY_US: u32 = 125; // one sample even at 8 kHz
@@ -12,7 +13,7 @@ pub(crate) const MAX_SPREAD_DEG: u32 = 359;
 const REFRESH: u32 = 128;
 const SILENCE: Frame = (0.0, 0.0);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Drop)]
 pub(crate) struct Settings {
     pub(crate) center_us: u32,
     pub(crate) depth_us: u32,
@@ -20,6 +21,7 @@ pub(crate) struct Settings {
     pub(crate) feedback_milli: i32,
     pub(crate) wet_milli: u32,
     pub(crate) spread_deg: u32,
+    pub(crate) wet_curve: Option<Vec<GainPoint>>,
 }
 
 impl Settings {
@@ -36,6 +38,13 @@ impl Settings {
             self.wet_milli > 1000 || self.spread_deg > MAX_SPREAD_DEG {
             return Err("moddelay needs feedback -900..900, wet 0..1000, and spread 0..359 degrees");
         }
+        if let Some(points) = self.wet_curve.as_ref() {
+            if points.is_empty() || points.len() > effects::MAX_GAIN_POINTS ||
+                points.iter().any(|p| p.frame >= MAX_FRAMES || p.gain_milli > 1000) ||
+                points.windows(2).any(|pair| pair[0].frame >= pair[1].frame) {
+                return Err("moddelay wet curve requires ordered in-range frames and values 0..1000");
+            }
+        }
         // 2*pi*depth_seconds*rate_hz must be strictly below 1. 6.283186
         // rounds 2*pi upward so the check is conservative; rows are already
         // bounded, and the whole product fits u64.
@@ -43,6 +52,10 @@ impl Settings {
             return Err("moddelay depth and rate would reverse the causal read head");
         }
         Ok(())
+    }
+
+    fn active(&self) -> bool {
+        self.wet_milli != 0 && self.wet_curve.as_ref().map_or(true, |points| points.iter().any(|p| p.gain_milli != 0))
     }
 
     fn ring_len(&self, rate: u32) -> usize {
@@ -53,8 +66,19 @@ impl Settings {
 
     pub(crate) fn budget(&self, rate: u32, frames: usize) -> Result<(usize, usize), &'static str> {
         self.validate(rate)?;
-        Ok(if self.wet_milli == 0 { (0, 0) } else { (self.ring_len(rate) * 16 + 512,
-            frames.checked_mul(4).ok_or("moddelay work exceeds render budget")?) })
+        if let Some(points) = self.wet_curve.as_ref() {
+            if points.last().map_or(false, |point| point.frame >= frames) {
+                return Err("moddelay wet curve point lies outside mix");
+            }
+        }
+        if !self.active() { return Ok((0, 0)); }
+        let points = self.wet_curve.as_ref().map_or(0, |curve| curve.len());
+        // Bound live compiled segments and frame interpolation in addition
+        // to the existing delay budget. Static admission remains identical.
+        let curve_bytes = if points == 0 { 0 } else { points * 32 + 128 };
+        let work = frames.checked_mul(if points == 0 { 4 } else { 7 })
+            .and_then(|base| base.checked_add(points)).ok_or("moddelay work exceeds render budget")?;
+        Ok((self.ring_len(rate) * 16 + 512 + curve_bytes, work))
     }
 }
 
@@ -68,6 +92,9 @@ pub(crate) struct Processor {
     feedback: f64,
     dry: f64,
     wet: f64,
+    mix: f64,
+    automation: Option<Automation>,
+    frame: usize,
     phase: u32,
     cycle: u32,
     step: u32,
@@ -88,8 +115,12 @@ impl Processor {
         let spread = fmul(TAU, fdiv(settings.spread_deg as f64, 360.0));
         let feedback = fdiv(settings.feedback_milli as f64, 1000.0);
         let mix = fdiv(settings.wet_milli as f64, 1000.0);
-        // zero wet is an exact bypass and need not allocate a ring.
-        let length = if settings.wet_milli == 0 { 0 } else { settings.ring_len(rate) };
+        // The entire zero curve bypasses allocation. A zero segment in a
+        // nonzero curve must keep the delay clock, phase and feedback warm.
+        let length = if settings.active() { settings.ring_len(rate) } else { 0 };
+        let automation = if length == 0 { None } else if let Some(points) = settings.wet_curve.as_ref() {
+            Some(effects::scalar_automation(points, 1000, "moddelay wet curve values must be 0..1000")?)
+        } else { None };
         let nominal = rate as f64;
         let as_frames = |us: u32| fdiv(fmul(us as f64, nominal), 1_000_000.0);
         Ok(Processor {
@@ -97,6 +128,7 @@ impl Processor {
             center: as_frames(settings.center_us), depth: as_frames(settings.depth_us),
             peak: as_frames(settings.center_us + settings.depth_us),
             feedback, dry: fsub(1.0, mix), wet: fmul(mix, fsub(1.0, feedback.abs())),
+            mix, automation, frame: 0,
             phase: 0, cycle, step: settings.rate_mhz,
             left_sin: 0.0, left_cos: 1.0, step_sin: delta.sin(), step_cos: delta.cos(),
             spread_sin: spread.sin(), spread_cos: spread.cos(), until_reset: 0,
@@ -141,19 +173,25 @@ impl Processor {
         self.cursor = if cursor + 1 == self.ring.len() { 0 } else { cursor + 1 };
         // (1 - abs(feedback)) keeps any bounded input's wet stream bounded
         // even across transients; this is not a final bus peak limiter.
-        Ok((fadd(fmul(sample.0, self.dry), fmul(delayed.0, self.wet)),
-            fadd(fmul(sample.1, self.dry), fmul(delayed.1, self.wet))))
+        let (dry, wet) = if let Some(automation) = self.automation.as_mut() {
+            let amount = fmul(self.mix, automation.gain(self.frame).max(0.0).min(1.0));
+            self.frame += 1;
+            if amount == 0.0 { return Ok(sample); }
+            (fsub(1.0, amount), fmul(amount, fsub(1.0, self.feedback.abs())))
+        } else { (self.dry, self.wet) };
+        Ok((fadd(fmul(sample.0, dry), fmul(delayed.0, wet)),
+            fadd(fmul(sample.1, dry), fmul(delayed.1, wet))))
     }
 }
 
 pub(crate) fn selftest() -> Result<(), &'static str> {
     let chorus = Settings { center_us: 18000, depth_us: 2200, rate_mhz: 430,
-        feedback_milli: 0, wet_milli: 360, spread_deg: 90 };
+        feedback_milli: 0, wet_milli: 360, spread_deg: 90, wet_curve: None };
     assert!(chorus.budget(96000, 1000)? == (31_584, 4000));
-    let mut bad = chorus;
+    let mut bad = chorus.clone();
     bad.depth_us = 17900;
     assert!(bad.validate(96000).is_err());
-    bad = chorus;
+    bad = chorus.clone();
     bad.depth_us = 17500;
     bad.rate_mhz = MAX_RATE_MHZ;
     assert!(bad.validate(96000).is_err());
@@ -187,6 +225,18 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
     fixed.wet_milli = 0;
     let mut bypass = Processor::new(48000, &fixed)?;
     assert!(bypass.ring.is_empty() && bypass.process_frame((1.25, -1.0))? == (1.25, -1.0));
+    fixed.feedback_milli = -500;
+    fixed.wet_milli = 1000;
+    fixed.wet_curve = Some(vec![GainPoint { frame: 0, gain_milli: 0 },
+        GainPoint { frame: 150, gain_milli: 1000 }, GainPoint { frame: 300, gain_milli: 0 }]);
+    let mut warm = Processor::new(48000, &fixed)?;
+    let s = (1.0,-0.75);
+    assert!(warm.process_frame(s)? == s);
+    for _ in 1..150 { assert!(warm.process_frame(SILENCE)? == SILENCE); }
+    assert!(warm.process_frame(SILENCE)? == (0.5,-0.375));
+    fixed.wet_curve = Some(vec![GainPoint { frame: 0, gain_milli: 0 }]);
+    assert!(fixed.budget(48000, 1000)? == (0,0));
+    assert!(Processor::new(48000,&fixed)?.ring.is_empty());
     Ok(())
 }
 

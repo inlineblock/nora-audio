@@ -317,7 +317,6 @@ pub(crate) fn play(
         recipe.bend_points += curve.points();
     }
     if let Some(model) = &instrument.model {
-        if bend.is_some() { return Err("bend requires a recorded instrument take"); }
         let model_strike = model.strike(key, strike, instrument.strikes)?;
         instrument.strikes += 1;
         let gain = audio::rounded_ratio(gain.unwrap_or(1000) * strike as i64, 127);
@@ -327,7 +326,7 @@ pub(crate) fn play(
             resample: false, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
             plays: 1, seam: 0, from_previous: false, required_end: None,
             note: Some(Note { semitones: 0, duration: duration.unwrap_or(remaining).min(remaining),
-                release: 0, choke_at: None, synth: Some(model_strike), sustain: None, bend: None, bend_duration: 0 }),
+                release: 0, choke_at: None, synth: Some(model_strike), sustain: None, bend, bend_duration: duration.unwrap_or(remaining) }),
         });
         return Ok(());
     }

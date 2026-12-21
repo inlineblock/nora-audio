@@ -246,7 +246,7 @@ pub(crate) fn render_selected(
                     }
                 } else {
                     let voice = layer.note.as_ref().and_then(|n| n.synth.as_ref()).ok_or("missing score voice")?;
-                    let pcm = voice.window(script.rate, cursor, count, &check)?;
+                    let pcm = voice.window(script.rate, cursor, count, ready.plan.synth_bend.as_ref(), &check)?;
                     audio::layer_window_from(mix, ready.plan.play_frames, cursor, count, &placement, &check, |offset| {
                         let value = pcm.sample_q20(offset - cursor);
                         (value, value)

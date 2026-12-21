@@ -1,4 +1,4 @@
-# Bend the pitch of a recorded note
+# Bend the pitch of a note
 
 A bend is a list of hold percentages and cents. Start at zero percent and
 put each next point later than the last. `100` cents is one semitone.
@@ -32,9 +32,33 @@ the bend attached to that note. To change the contour, replace the
 pattern text with its current revision. Project archives carry the original
 pattern source.
 
-These are recorded-note bends, not channel-wide MIDI controllers, synth
-glides or time stretching. Use an explicit duration on a direct bent note.
+These are recorded-note bends, not channel-wide MIDI controllers
+or time stretching. Use an explicit duration on a direct bent note.
 Supported targets are −1200 to +1200 cents; Nora rejects source playback
 rates beyond 8 to 96 kHz. Omit the bend for the original playback path.
 All-zero contours also keep the same audio. Nora uses bounded source
 windows and its band-limited conversion, not per-sample tool calls.
+
+## Procedural pluck and sub voices
+
+The same contour can bend generated `voice pluck` and `voice sub`
+notes. The oscillator keeps its phase as the pitch moves. A flat zero
+contour leaves legacy output byte-identical. The voice's own envelope
+still determines how long its sound lasts: a short pluck may decay
+before a late bend point. Choose note and envelope lengths accordingly,
+and preflight the actual session. A bend that would push the voice above
+Nyquist at the mix sample rate is rejected.
+
+```text
+mix 48000 72000
+instrument Lead BassVoice.nori
+note Lead 0 48 103 duration=67200 bend=0:0,35:0,55:400,100:400
+```
+
+```text
+instrument 1
+voice sub low=24 high=96 attack_ms=15 decay_ms=1550 release_ms=100 brightness=350 variation=220 seed=89
+```
+
+Save the second block as `BassVoice.nori`. Run the generated-only check
+with `python3 tools/test_synth_bend.py ./nora`.

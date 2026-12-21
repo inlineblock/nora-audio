@@ -1,6 +1,8 @@
 // Native parameterized one-shot voices. Pure data and fixed-point sound math;
 // no loader, executable, external dependency, or random system input.
-use crate::master;
+use crate::{master,pitch};
+// Normalized phase-clock rate, not an audio resampling rate. A full octave still fits the shared clock.
+pub(crate) const PHASE_RATE: u32 = 48_000;
 pub(crate) const MAX_WORK: usize = 24_000_000;
 
 #[derive(Clone, Copy)]
@@ -72,23 +74,44 @@ impl Strike {
 
     fn harmonics(&self) -> usize { if matches!(self.model.kind, Kind::Pluck) { 8 } else { 2 } }
 
-    pub(crate) fn work(&self, frames: usize) -> usize { frames * self.harmonics() }
+    pub(crate) fn peak_step(&self,rate:u32,bend:Option<&pitch::Clock>)->Result<u64,&'static str> {
+        let full=step(self.key,rate);
+        if let Some(clock)=bend {
+            // Validate the true step before narrowing. Pitches above the
+            // sample rate can wrap in 32-bit phase and otherwise evade this.
+            let peak=(full*clock.max_rate as u64+PHASE_RATE as u64-1)/PHASE_RATE as u64;
+            if peak >= (1u64<<31) {return Err("voice bend crosses Nyquist; lower the note or raise the mix rate");}
+            Ok(peak)
+        } else {
+            // Retain established unbent oscillator admission and exact PCM.
+            Ok(full as u32 as u64)
+        }
+    }
+
+    pub(crate) fn work(&self, frames:usize, bend:Option<&pitch::Clock>) -> usize {
+        let partials=self.harmonics();
+        frames*(partials+if bend.is_some() {12+4*partials} else {0})
+    }
 
     // Generate only the live part of the voice. Preserve authored clock and
     // use the same mix placement, gate, room effects, pan and export path.
-    pub(crate) fn render(&self, rate: u32, length: usize,
+    pub(crate) fn render(&self, rate: u32, length: usize, bend: Option<&pitch::Clock>,
                          check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
-        self.window(rate, 0, length, check)
+        self.window(rate, 0, length, bend, check)
     }
 
-    pub(crate) fn window(&self, rate: u32, first: usize, length: usize,
+    pub(crate) fn window(&self, rate: u32, first: usize, length: usize, bend: Option<&pitch::Clock>,
                          check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
         if first > self.frames(rate) || length > self.frames(rate) - first { return Err("voice window exceeds note"); }
         check()?;
         let attack = millis(rate, self.model.attack_ms);
         let decay = millis(rate, self.model.decay_ms);
-        let base = step(self.key, rate);
-        let count = self.harmonics().min(((1u64 << 31) - 1) as usize / base as usize);
+        let base = step(self.key, rate) as u32;
+        // Select stable anti-aliasing once across the entire sweep, avoiding
+        // pop-in from partials crossing Nyquist while a note is active.
+        let mut fly=bend.map(|clock|clock.phase_provider(first,PHASE_RATE));
+        let max_step=self.peak_step(rate,bend)?;
+        let count=self.harmonics().min((((1u64<<31)-1)/max_step) as usize);
         let mut phase = [0u32; 8];
         let mut steps = [0u32; 8];
         let mut amplitude = [0i64; 8];
@@ -104,7 +127,7 @@ impl Strike {
             phase[k] = (jitter * self.model.variation as i64 * 8192) as u32;
             steps[k] = base * harmonic;
             // Skip directly to the exact wrapping oscillator phase; age never resets.
-            phase[k] = phase[k].wrapping_add(steps[k].wrapping_mul(first as u32));
+            if bend.is_none() {phase[k]=phase[k].wrapping_add(steps[k].wrapping_mul(first as u32));}
             ends[k] = attack + decay * 1000 / (1000 + k * (1700 - bright as usize));
             let level = if k == 0 { 6300 } else if matches!(self.model.kind, Kind::Sub) {
                 (bright as i64 * 1000) / 1000
@@ -116,6 +139,7 @@ impl Strike {
             if age % 4096 == 0 { check()?; }
             let up = (age.min(attack) * 1024 / attack) as i64;
             let mut sum = 0i64;
+            let position=fly.as_mut().map(|phase_at|phase_at(age));
             for k in 0..count {
                 if age >= ends[k] { continue; }
                 let remaining = (ends[k] - age.max(attack)) as i64;
@@ -124,8 +148,18 @@ impl Strike {
                 // Smoother low decay with faster upper harmonics; avoid
                 // oscillator aliasing by omitting partials over Nyquist.
                 let env = drop * drop;
-                sum += sine(phase[k]) * amplitude[k] * env / 32_768;
-                phase[k] = phase[k].wrapping_add(steps[k]);
+                let oscillator=if let Some((whole,sub,denom))=position {
+                    // The fixed accumulated bend times a phase step. Split
+                    // whole and fractional phase to stay exact in bounded u64.
+                    let step=steps[k];
+                    let fract=(step as u64*sub as u64+denom as u64/2)/denom as u64;
+                    phase[k].wrapping_add(step.wrapping_mul(whole as u32)).wrapping_add(fract as u32)
+                } else {
+                    let p=phase[k];
+                    phase[k]=phase[k].wrapping_add(steps[k]);
+                    p
+                };
+                sum += sine(oscillator) * amplitude[k] * env / 32_768;
             }
             samples.push(sum * up / 1024);
         }
@@ -134,10 +168,10 @@ impl Strike {
     }
 }
 
-fn step(key: u8, rate: u32) -> u32 {
+fn step(key: u8, rate: u32) -> u64 {
     const HZ_Q24: [u64; 12] = [137167144, 145323527, 153964914, 163120144, 172819773, 183096171, 193983636, 205518503, 217739269, 230686720, 244404066, 258937088];
     let freq = HZ_Q24[(key % 12) as usize] << (key / 12);
-    (((freq << 8) + rate as u64 / 2) / rate as u64) as u32
+    ((freq << 8) + rate as u64 / 2) / rate as u64
 }
 
 // Quarter-wave lookup and interpolation. Tables are source constants; every

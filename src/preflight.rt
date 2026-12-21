@@ -139,7 +139,7 @@ pub(crate) fn prepare(
         if let Some(voice) = layer.note.as_ref().and_then(|note| note.synth.as_ref()) {
             let plan = timeline::plan_shape(script, voice.frames(script.rate), script.rate, layer)
                 .map_err(|reason| Diagnostic::layer(layer.line, reason))?;
-            synth_units += voice.work(plan.play_frames);
+            synth_units += voice.work(plan.play_frames,plan.synth_bend.as_ref());
             voice_bytes_peak = voice_bytes_peak.max(plan.play_frames.min(block) * 8);
             frame_visits += plan.play_frames;
             prepared.push(stream::Prepared { source: None, plan });
