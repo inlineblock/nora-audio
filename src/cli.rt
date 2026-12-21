@@ -374,15 +374,36 @@ fn selftest() -> Result<(), &'static str> {
 }
 
 #[unconfined]
+fn inspect_instrument(name:&str, args:&[String]) -> Result<(),&'static str> {
+    let usage="expected inspect FILE.nori [--offset N] [--limit N] [--revision ID]";
+    if args.len()%2!=0 { return Err(usage); }
+    let mut offset=None;
+    let mut limit=None;
+    let mut revision=None;
+    for pair in args.chunks_exact(2) {
+        let value=pair[1].as_str();
+        match pair[0].as_str() {
+            "--offset" if offset.is_none() => offset=Some(value.parse::<usize>().map_err(|_|"expected instrument page offset")?),
+            "--limit" if limit.is_none() => limit=Some(value.parse::<usize>().map_err(|_|"expected instrument page limit")?),
+            "--revision" if revision.is_none() => revision=Some(value),
+            _=>return Err(usage),
+        }
+    }
+    let root=std::path::PathBuf::from(".");
+    let page=crate::instrument::inspect_page(root.as_path(),name,offset.unwrap_or(0),
+        limit.unwrap_or(crate::instrument::INSPECT_ZONES),revision)?;
+    say(&format!("{}\n",page));
+    Ok(())
+}
+
+#[unconfined]
 fn dispatch() -> Result<(), &'static str> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { say(SPEC); return Ok(()); }
     match args[1].as_str() {
         "spec" | "version" | "--version" | "--help" => { say(SPEC); Ok(()) }
-        "inspect" if args.len() == 3 && crate::file_open::instrument_name(&args[2]) => {
-            let bank = crate::instrument::read(std::path::PathBuf::from(".").as_path(), &args[2])?;
-            say(&format!("{}\n", bank.summary()));
-            Ok(())
+        "inspect" if args.len() >= 3 && crate::file_open::instrument_name(&args[2]) => {
+            inspect_instrument(&args[2],&args[3..])
         }
         "inspect" if args.len() == 3 && crate::preset::name(&args[2]) => {
             let rack = crate::preset::read(std::path::PathBuf::from(".").as_path(), &args[2])?;

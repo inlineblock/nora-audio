@@ -68,12 +68,14 @@ zone KEY_MIN KEY_MAX ROOT VELOCITY_MIN VELOCITY_MAX FILE [gain=N] [release=N] [c
   Write their notes in strictly increasing time order. A later hit starts a
   3 ms fade on the previous hit. At 48 kHz that is 144 intervals: the outgoing
   hit is still at full level on the next onset and silent 144 frames later.
-- Files must be regular, not symlinks. Use flat basenames up to 96 bytes that
+- Use private regular files, not symbolic or hard links. Use flat basenames up to 96 bytes that
   begin with an ASCII letter or digit and contain only ASCII letters, digits,
   hyphens, underscores or dots. Use lowercase `.nori`, `.wav` or `.flac`.
   The root is the CLI working directory or the MCP server's assets directory.
-  No paths, nested banks or remote downloads. A bank is at most 32 KiB of
-  UTF-8 with up to 256 zone lines including alternate takes.
+  No paths, nested banks or remote downloads. File-backed maps use the 16 MiB
+  source limit and the session's planning-memory budget. Declarations are
+  bounded to 4 KiB each. There is no fixed count of tracks or zones.
+  See [large maps and staged file edits](library.md#large-instruments).
 
 ## Play it
 
@@ -82,21 +84,30 @@ instrument NAME FILE.nori
 note NAME START|@CUE MIDI VELOCITY [gain=N] [pan=N] [duration=N] [bus=NAME]
 ```
 
-Declare up to 16 named instruments after the mix header. Use case-sensitive
-aliases of 1–64 ASCII letters, digits, underscores or hyphens. Start and
-duration count mix frames. A note ends at the first of its natural end, its
-optional positive duration or the mix end. There are no sustain loops.
+Declare named instruments after the mix header. Use case-sensitive aliases
+of 1–64 ASCII letters, digits, underscores or hyphens. Start and duration
+count mix frames. An ordinary recorded note ends at the first of its natural
+end, explicit duration or mix end. A [held sample zone](sample-sustain.md)
+can loop through a sustain region and play its release.
 Pan is -1000 to 1000. Note gain and final combined gain are -4000 to 4000.
 Gain defaults to 1000, pan to centered, bus to master. To layer two voices,
-put two notes at the same start frame. A recipe can contain up to 512 notes
-and layer plays together, of which at most 128 can be ordinary layer plays.
+put two notes at the same start frame. Single streaming renders and
+batch/sweep operations have different [planning budgets](stream-eval.md).
 
 ## For agents
 
 - Discover banks with `nora_assets({"kind":"instrument"})`; the default still
   lists recordings. Use `nora_inspect({"asset":"kit.nori"})` for playable keys,
-  velocity ranges, roots, choke groups and take counts. This reads the map
-  only, not the recordings or comments.
+  velocity ranges, roots, choke groups and take counts. From the asset
+  directory, use the same reader via:
+
+      /absolute/path/to/nora inspect kit.nori --limit 16
+
+  Continue with the returned page's actual offset and revision, for example
+  `nora inspect kit.nori --offset 16 --limit 16 --revision ID`. If the map
+  has changed, get a fresh first page. Both forms print the bounded map
+  data and its source revision, never the recordings or raw text. Use the
+  revision for a guarded staged `nora library replace`.
 - Call `nora_preflight` to validate the song and the selected audio headers.
   Unplayed takes need not be opened. `nora_eval` and `nora_batch` use the same
   resolver. Normal decoded-audio, asset-count, frame and filter budgets apply.

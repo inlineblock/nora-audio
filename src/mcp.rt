@@ -481,14 +481,9 @@ fn inspect_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> 
                 let offset=if args.get("offset").is_none() { 0 } else { args.frame("offset").ok_or("expected instrument page offset")? };
                 let limit=if args.get("limit").is_none() { crate::instrument::INSPECT_ZONES }
                     else { args.frame("limit").ok_or("expected instrument page limit")? };
-                let (instrument,bytes,revision)=crate::instrument::read_versioned(assets,name)?;
-                if offset!=0 || args.get("revision").is_some() {
-                    crate::library::checked_digest(args,revision)
-                        .map_err(|_| "missing or stale instrument revision; restart at offset 0")?;
-                }
-                let page=instrument.summary_page(offset,limit)?;
-                let fields=page.strip_prefix('{').and_then(|s|s.strip_suffix('}')).ok_or("invalid instrument metadata")?;
-                return Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Instrument metadata. See structuredContent for revision and zone rows.\"}}],\"structuredContent\":{{\"bytes\":{},\"revision\":\"{:016x}\",{}}},\"isError\":false}}",bytes,revision,fields));
+                let expected=args.get("revision").map(|v|v.string().unwrap_or(""));
+                let page=crate::instrument::inspect_page(assets,name,offset,limit,expected)?;
+                return Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Instrument metadata. See structuredContent for revision and zone rows.\"}}],\"structuredContent\":{},\"isError\":false}}",page));
             }
             if args.get("offset").is_some() || args.get("limit").is_some() || args.get("revision").is_some() {
                 return Err("only instrument inspection accepts zone pages");

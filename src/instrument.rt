@@ -301,15 +301,24 @@ pub(crate) fn parse_stream(input: impl Read, remaining:usize, mut observe:impl F
 }
 
 #[unconfined]
-pub(crate) fn read(assets: RefPath<'_>, name: &str) -> Result<Instrument,&'static str> {
-    read_with_budget(assets,name,MAX_BYTES)
-}
-
-#[unconfined]
 pub(crate) fn read_versioned(assets: RefPath<'_>, name:&str) -> Result<(Instrument,usize,u64),&'static str> {
     if !file_open::instrument_name(name) { return Err("expected a scoped .nori basename"); }
     crate::library::read_versioned_source(assets,name,MAX_BYTES,|file,hash|
         parse_stream(file,MAX_BYTES,|line| { *hash=crate::library::digest_more(*hash,line); Ok(()) }))
+}
+
+// CLI and MCP use the same opened-file snapshot, page bounds and revision fence.
+#[unconfined]
+pub(crate) fn inspect_page(assets:RefPath<'_>, name:&str, offset:usize, limit:usize,
+    expected:Option<&str>) -> Result<String,&'static str> {
+    let (instrument,bytes,hash)=read_versioned(assets,name)?;
+    let revision=format!("{:016x}",hash);
+    if (offset!=0 || expected.is_some()) && expected!=Some(revision.as_str()) {
+        return Err("missing or stale instrument revision; restart at offset 0");
+    }
+    let page=instrument.summary_page(offset,limit)?;
+    let fields=page.strip_prefix('{').and_then(|s|s.strip_suffix('}')).ok_or("invalid instrument metadata")?;
+    Ok(format!("{{\"bytes\":{},\"revision\":\"{}\",{}}}",bytes,revision,fields))
 }
 
 pub(crate) fn parse(text: &str) -> Result<Instrument,&'static str> {
@@ -400,10 +409,6 @@ impl Instrument {
         let next=if index==self.zones.len() { "null".to_string() } else { index.to_string() };
         Ok(format!("{{\"instrument\":1,\"dynamics\":\"{}\",\"zone_count\":{},\"zones\":[{}],\"next_offset\":{}}}",
             if self.recorded { "recorded" } else { "linear" },self.zones.len(),list,next))
-    }
-
-    pub(crate) fn summary(&self) -> String {
-        self.summary_page(0,INSPECT_ZONES).unwrap_or_else(|_| "{}".to_string())
     }
 }
 
