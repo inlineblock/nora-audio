@@ -67,32 +67,32 @@ pub(crate) fn place(instruments: &mut instrument::Bank, session: &mut recipe::Re
     let scale = session.rate as u64 * 60;
     let denominator = bpm * pattern.ticks;
     let frame = |tick: u64| ((tick * scale + denominator/2) / denominator) as usize;
-    let section_end = if let Some(s) = span {
+    let section = if let Some(s) = span {
         s.check_ppq(pattern.ticks)?;
         let limit = frame(s.end);
         if limit<=frame(s.start) || limit>session.frames-start {
             return Err("take section must span at least one frame inside the mix");
         }
-        Some(limit)
+        Some((start+frame(s.start),limit))
     } else { None };
     for (i, &(at, key, velocity, length)) in pattern.notes.iter().enumerate() {
         if let Some(s) = span { s.check_gate(at,length)?; }
         let offset = frame(at);
         let event_frames = (frame(at+length)-offset).max(1);
-        if section_end.map_or(false,|end| offset+event_frames>end) {
+        if section.map_or(false,|(_,end)| offset+event_frames>end) {
             return Err("selected take note or gate crosses its section end after frame rounding");
         }
         // Keep authored time until note planning clips playback to the mix.
         let duration = event_frames.min(audio::MAX_FRAMES);
         play_note(instruments, session, words[1], start + offset, key, velocity, duration, words.get(5).copied(), pattern.bends[i].as_ref().map(|s| s.as_str()),
-            pattern.amps[i].as_ref().map(|s| s.as_str()), line)?;
+            pattern.amps[i].as_ref().map(|s| s.as_str()), line,section.map_or(0,|(floor,_)|floor as u32))?;
     }
     Ok(pattern.notes.len())
 }
 
 pub(crate) fn play_note(instruments: &mut instrument::Bank, session: &mut recipe::Recipe,
                         name: &str, frame: usize, key: u8, velocity: u8, duration: usize,
-                        bus: Option<&str>, bend: Option<&str>, amp: Option<&str>, line: usize) -> Result<(), &'static str> {
+                        bus: Option<&str>, bend: Option<&str>, amp: Option<&str>, line: usize, section_floor:u32) -> Result<(), &'static str> {
     let when = frame.to_string();
     let midi = key.to_string();
     let strike = velocity.to_string();
@@ -102,5 +102,5 @@ pub(crate) fn play_note(instruments: &mut instrument::Bank, session: &mut recipe
     if let Some(bus) = bus { values[count] = bus; count += 1; }
     if let Some(bend) = bend { values[count] = bend; count += 1; }
     if let Some(amp) = amp { values[count] = amp; count += 1; }
-    instrument::play(instruments, session, &values[..count], line)
+    instrument::play(instruments, session, &values[..count], line,section_floor)
 }

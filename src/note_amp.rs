@@ -16,12 +16,14 @@ pub(crate) struct Authored {
 pub(crate) struct Prepared<T> {
     pub(crate) sampler: T,
     hold: usize,
+    preroll:usize,
 }
 
 impl<T> Prepared<T> {
+    pub(crate) fn set_preroll(&mut self,frames:usize) {self.preroll=frames;}
     // Note-off/choke freezes the scalar, not the existing release or PCM phase.
     pub(crate) fn gain_clock(&self, play_frame: usize) -> usize {
-        play_frame.min(self.hold)
+        play_frame.saturating_sub(self.preroll).min(self.hold)
     }
 }
 
@@ -83,6 +85,6 @@ impl Authored {
         }
         // Do not cut points beyond effective_hold: the next future knot
         // supplies the unchanged slope that arrives at a choke.
-        Ok(Prepared { sampler: compile(&points)?, hold: effective_hold })
+        Ok(Prepared { sampler: compile(&points)?, hold: effective_hold, preroll:0 })
     }
 }

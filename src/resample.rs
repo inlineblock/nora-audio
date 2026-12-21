@@ -102,15 +102,20 @@ pub(crate) fn range_output_frames(
 
 pub(crate) fn convert_count(count: usize, input: u32, output: u32) -> Result<usize, &'static str> {
     if count > MAX_FRAMES { return Err("source exceeds frame limit"); }
-    let in_rate = input as i64;
-    let out_hz = output as i64;
-    if in_rate < 8000 || in_rate > 96000 || out_hz < 8000 || out_hz > 96000 {
+    if !(8000..=96000).contains(&input) || !(8000..=96000).contains(&output) {
         return Err("invalid PCM for resampling");
     }
-    // Ceiling preserves the final partial output frame. Source ranges are
-    // cropped before resampling, and the FIR clamps at that range's edges.
-    let frames = (count as i64 * out_hz + in_rate - 1) / in_rate;
-    if frames > MAX_FRAMES as i64 { return Err("resampled clip exceeds frame limit"); }
+    convert_clock_count(count,input as u64,output as u64)
+}
+
+// Shared first output grid at or after a source-frame boundary. The clock
+// units must match; bent note starts keep their existing Q16 precision.
+pub(crate) fn convert_clock_count(count:usize,input:u64,output:u64)->Result<usize,&'static str>{
+    if count>MAX_FRAMES {return Err("source exceeds frame limit");}
+    if input==0 || output==0 {return Err("invalid PCM for resampling");}
+    let span=(count as u64).checked_mul(output).ok_or("resampled clip exceeds frame limit")?;
+    let frames=span/input+u64::from(span%input!=0);
+    if frames>MAX_FRAMES as u64 {return Err("resampled clip exceeds frame limit");}
     Ok(frames as usize)
 }
 

@@ -60,7 +60,7 @@ pub(crate) fn schedule(script: &recipe::Recipe, prepared: &[Prepared]) -> Result
             return Err("stream contains too many scheduled play events");
         }
         for play in 0..layer.plays {
-            let start = layer.start + play * ready.plan.stride;
+            let start = ready.plan.render_start + play * ready.plan.stride;
             play_order.push(Play { layer: index, index: play, start, end: start + ready.plan.play_frames });
         }
     }

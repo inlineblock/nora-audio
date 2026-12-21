@@ -1,5 +1,5 @@
 // Instruments compile to ordinary Nora layers. Only pitch and the note gate
-// need the recording's header; all other choices are fixed before rendering.
+// need the recording's header, including the clock for a marked attack.
 use crate::{audio, effects, file_open, note_amp, pitch, recipe, routing, sustain, voice};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -21,6 +21,8 @@ pub(crate) struct Note {
     choke_at: Option<usize>,
     pub(crate) synth: Option<voice::Strike>,
     pub(crate) sustain: Option<sustain::Loop>,
+    acoustic_anchor: u32,
+    section_floor: u32,
     bend: Option<pitch::Curve>,
     bend_duration: usize,
     amp: Option<note_amp::Authored>,
@@ -28,6 +30,10 @@ pub(crate) struct Note {
 
 impl Note {
     pub(crate) fn authored_span(&self)->usize { self.bend_duration }
+    pub(crate) fn acoustic_anchor(&self)->Option<(usize,usize)> {
+        if self.acoustic_anchor==0 { None }
+        else { Some((self.acoustic_anchor as usize,self.section_floor as usize)) }
+    }
     // Equal temperament, nearest Q24 rate factor for -12 through +12.
     // Use the same integer clock and anti-aliasing filter as regular layers.
     pub(crate) fn source_clock(&self, rate: u32) -> Result<u32, &'static str> {
@@ -96,6 +102,7 @@ struct Take {
     gain: i64,
     release: Option<usize>,
     sustain: Option<sustain::Loop>,
+    acoustic_anchor: u32,
 }
 
 
@@ -104,6 +111,7 @@ struct Zone {
     soft: u8, hard: u8,
     choke: usize,
     takes: Vec<Take>,
+    has_anchors:bool,
     next: usize,
 }
 
@@ -198,12 +206,15 @@ fn add_zone(bank: &mut Instrument, left: &mut usize, words: &[&str]) -> Result<(
     let mut release = None;
     let mut choke = None;
     let mut looped = None;
+    let mut anchor = None;
     for word in &words[7..] {
         let (key, value) = option(word)?;
         match key {
             "gain" if gain.is_none() => gain = Some(value.parse::<i64>().ok()
                 .filter(|n| *n >= 0 && *n <= 4000).ok_or("zone gain must be 0..4000")?),
             "release" if release.is_none() => release = Some(frames(value)?),
+            "anchor" if anchor.is_none() => anchor = Some(frames(value)
+                .map_err(|_| "acoustic anchor must be a nonnegative source frame")? as u32),
             "loop" if looped.is_none() => {
                 let mut parts = value.split(':');
                 let begin = frames(parts.next().ok_or("loop needs START:END[:CROSSFADE]")?)?;
@@ -214,7 +225,7 @@ fn add_zone(bank: &mut Instrument, left: &mut usize, words: &[&str]) -> Result<(
             }
             "choke" if choke.is_none() => choke = Some(value.parse::<usize>().ok()
                 .filter(|n| *n > 0 && *n < 128).ok_or("choke group must be 1..127")?),
-            _ => return Err("unknown or duplicate zone option; use gain, release, choke or loop"),
+            _ => return Err("unknown or duplicate zone option; use gain, release, choke, loop or anchor"),
         }
     }
     let choke = choke.unwrap_or(0);
@@ -240,8 +251,10 @@ fn add_zone(bank: &mut Instrument, left: &mut usize, words: &[&str]) -> Result<(
     // Charge up-front for live paths, entries and conservative Vec spare
     // capacity rather than treating 257 short rows like 257 loaded samples.
     spend(left,2*core::mem::size_of::<Take>()+2*words[6].len())?;
-    let take=Take { path:words[6].to_string(),gain:gain.unwrap_or(1000),release,sustain:looped };
+    let acoustic_anchor=anchor.unwrap_or(0);
+    let take=Take { path:words[6].to_string(),gain:gain.unwrap_or(1000),release,sustain:looped,acoustic_anchor };
     if let Some(at)=alternate {
+        bank.zones[at].has_anchors|=acoustic_anchor!=0;
         bank.zones[at].takes.push(take);
         return Ok(());
     }
@@ -252,7 +265,7 @@ fn add_zone(bank: &mut Instrument, left: &mut usize, words: &[&str]) -> Result<(
         let slot=key_partition(&bank.keys[key],&bank.zones,soft);
         bank.keys[key].insert(slot,index);
     }
-    bank.zones.push(Zone { lo,hi,root,soft,hard,choke,takes:vec![take],next:0 });
+    bank.zones.push(Zone { lo,hi,root,soft,hard,choke,takes:vec![take],has_anchors:acoustic_anchor!=0,next:0 });
     Ok(())
 }
 
@@ -448,6 +461,20 @@ impl Instrument {
         }
         if !first_loop { out.push(']'); }
         if more { out.push_str(",\"loops_truncated\":true"); }
+        if zone.has_anchors {
+            let mut first=true;
+            let mut truncated=false;
+            for (i,take) in zone.takes.iter().enumerate() {
+                if take.acoustic_anchor==0 { continue; }
+                let field=format!("[{},{}]",i,take.acoustic_anchor);
+                if out.len()+field.len()+64>LINE_BYTES { truncated=true; break; }
+                out.push_str(if first { ",\"anchors\":[" } else { "," });
+                first=false;
+                out.push_str(&field);
+            }
+            if !first { out.push(']'); }
+            if truncated { out.push_str(",\"anchors_truncated\":true"); }
+        }
         out.push('}');
         out
     }
@@ -477,7 +504,7 @@ impl Instrument {
 }
 
 pub(crate) fn play(
-    bank: &mut Bank, recipe: &mut recipe::Recipe, words: &[&str], line: usize,
+    bank: &mut Bank, recipe: &mut recipe::Recipe, words: &[&str], line: usize, section_floor:u32,
 ) -> Result<(), &'static str> {
     if words.len() < 5 { return Err("expected note NAME START MIDI VELOCITY"); }
     let instrument=bank.instruments.get_mut(words[1]).ok_or("define an instrument before playing it")?;
@@ -536,11 +563,11 @@ pub(crate) fn play(
         let remaining = recipe.frames - start;
         recipe.layers.push(recipe::Layer {
             line, path: String::new(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
-            transition_source_rate: None,
+            transition_source_rate: None, anchor: None,
             resample: false, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
             plays: 1, seam: 0, from_previous: false, required_end: None,
             note: Some(Note { semitones: 0, duration: duration.unwrap_or(remaining).min(remaining),
-                release: 0, choke_at: None, synth: Some(model_strike), sustain: None, bend, bend_duration: duration.unwrap_or(remaining), amp }),
+                release: 0, choke_at: None, synth: Some(model_strike), sustain: None, acoustic_anchor:0, section_floor:0, bend, bend_duration: duration.unwrap_or(remaining), amp }),
         });
         return Ok(());
     }
@@ -568,13 +595,14 @@ pub(crate) fn play(
         choke_at: None,
         synth: None,
         sustain: take.sustain,
+        acoustic_anchor:take.acoustic_anchor, section_floor,
         bend,
         bend_duration: duration.unwrap_or(remaining),
         amp,
     };
     recipe.layers.push(recipe::Layer {
         line, path: take.path.to_string(), bus: bus.unwrap_or(0), start, gain, pan: pan.unwrap_or(0),
-        transition_source_rate: None,
+        transition_source_rate: None, anchor: None,
         resample: true, source_in: 0, source_out: None, fade_in: 0, fade_out: 0,
         plays: 1, seam: 0, from_previous: false, required_end: None, note: Some(note),
     });

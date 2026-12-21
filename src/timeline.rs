@@ -7,6 +7,7 @@ pub(crate) struct Plan {
     fade_out: usize,
     pub play_frames: usize,
     pub stride: usize,
+    pub render_start:usize,
     pub end: usize,
     pub sustain: Option<sustain::Loop>,
     pub bend: Option<pitch::Clock>,
@@ -43,6 +44,9 @@ fn plan_shape_lifted(
     if layer.transition_source_rate.map_or(false, |declared| declared!=input_rate) {
         return Err("recorded transition rate does not match the opened source");
     }
+    if layer.anchor.as_ref().map_or(false,|anchor|anchor.rate!=input_rate) {
+        return Err("anchor source rate does not match the opened source");
+    }
     let available = script.frames-layer.start;
     let synth_envelope = if let Some(note) = layer.note.as_ref() {
         if let Some(voice) = note.synth.as_ref() {
@@ -62,7 +66,7 @@ fn plan_shape_lifted(
         None => input_rate,
     };
     let sustain = layer.note.as_ref().and_then(|note| note.sustain);
-    let (bend,synth_bend,granular)=if let Some(note)=&layer.note {
+    let (mut bend,synth_bend,granular)=if let Some(note)=&layer.note {
         if let Some(voice)=note.synth.as_ref() {
             if let Some(wavetable_source::Request::Granular(spec))=voice.prepared_source(){
                 let source=grain_shape.ok_or("missing admitted granular recording")?;
@@ -78,14 +82,35 @@ fn plan_shape_lifted(
             }
         } else { (note.bend_clock(input_rate)?,None,None) }
     } else { (None,None,None) };
+    let mut preroll=0;
+    let mut render_start=layer.start;
+    if let Some((anchor,floor))=layer.note.as_ref().and_then(|note|note.acoustic_anchor()){
+        if layer.source_in!=0 || layer.source_out.is_some() {
+            return Err("anchored sampled notes keep their authored source window");
+        }
+        if anchor>=end {return Err("acoustic anchor lies outside the sampled take");}
+        preroll=if let Some(clock)=&mut bend {clock.anchor_start(anchor,script.rate)?}
+            else {resample::convert_count(anchor,input_rate,script.rate)?};
+        let at_anchor=bend.as_ref().map_or_else(
+            ||(preroll as u64*input_rate as u64/script.rate as u64) as usize,
+            |clock|clock.sample(preroll,script.rate));
+        if at_anchor>=end {return Err("acoustic anchor has no playable frame at note arrival");}
+        if sustain.map_or(false,|looped|at_anchor>=looped.end-looped.blend) {
+            return Err("acoustic anchor must precede the first sustain loop seam");
+        }
+        render_start=layer.start.checked_sub(preroll)
+            .ok_or("acoustic anchor needs more mix pre-roll before the note")?;
+        if render_start<floor {return Err("acoustic anchor needs more pre-roll inside the selected section");}
+    }
     let (length, fade_out, source_count) = if let Some(envelope) = &synth_envelope {
         // The oscillator releases from the authored gate; don't double-fade.
         (envelope.frames(),0,envelope.frames())
     } else if let Some(looped) = sustain {
         if looped.end > end { return Err("sustain loop outside recording"); }
         let note = layer.note.as_ref().ok_or("missing sustained note")?;
-        let (length, fade) = note.held_gate(script.frames - layer.start, script.rate);
-        if length == 0 { return Err("empty sustained note"); }
+        let (held, fade) = note.held_gate(available, script.rate);
+        if held == 0 { return Err("empty sustained note"); }
+        let length=preroll+held;
         // The virtual timeline extends through the last FIR tap. No
         // truncated gate or note boundary clamps the meaning of a tap.
         let virtual_count = if let Some(clock) = &bend { clock.sample(length - 1, script.rate) + 206 }
@@ -94,10 +119,14 @@ fn plan_shape_lifted(
         (length, fade, virtual_count)
     } else {
         let natural = if let Some(clock) = &bend {
-            clock.one_shot_frames(count, script.rate, script.frames - layer.start + 1)
+            clock.one_shot_frames(count, script.rate, script.frames - render_start + 1)
         } else { resample::convert_count(count, input_rate, script.rate)? };
         let (length, fade) = match &layer.note {
-            Some(note) => note.gate(natural, script.rate),
+            Some(note) => {
+                if preroll!=0 && natural<=preroll {return Err("acoustic anchor has no playable frame at note arrival");}
+                let (held,fade)=note.gate(natural-preroll,script.rate);
+                (preroll+held,fade)
+            },
             None => (natural, layer.fade_out),
         };
         (length, fade, count)
@@ -117,22 +146,39 @@ fn plan_shape_lifted(
         || (layer.plays > 2 && layer.seam > length / 2) {
         return Err("loop seams and fades cannot overlap within a play");
     }
+    if let Some(anchor)=layer.anchor.as_ref() {
+        if anchor.frame as usize>=end { return Err("anchor must lie inside the source range"); }
+        let lead=anchor.lead(layer.source_in,script.rate)?;
+        if lead>=length { return Err("anchor has no rendered sample inside the layer"); }
+        if layer.start.checked_add(lead)!=Some(anchor.target as usize) {
+            return Err("layer start and crop no longer align to anchor");
+        }
+        let first=lead.checked_sub(anchor.before as usize)
+            .ok_or("protected anchor span crosses a crop, fade or crossfade")?;
+        let stop=lead+anchor.after as usize;
+        // Existing join endpoints are still part of the defined crossfade.
+        if first<incoming || stop>length-outgoing {
+            return Err("protected anchor span crosses a crop, fade or crossfade");
+        }
+    }
     let stride = length - layer.seam;
     // A play has at least one frame and every additional play advances by stride.
-    if exceeds_span(layer.start, length, script.frames)
-        || layer.plays - 1 > (script.frames - layer.start - length) / stride {
+    if exceeds_span(render_start, length, script.frames)
+        || layer.plays - 1 > (script.frames - render_start - length) / stride {
         return Err("layer plays do not fit mix duration");
     }
-    let end = layer.start + length + (layer.plays - 1) * stride;
+    let end = render_start + length + (layer.plays - 1) * stride;
     if layer.required_end.map_or(false, |required| required != end) {
         return Err("xfade must equal the exact overlap with preceding layer");
     }
     let amp = if let Some(note) = &layer.note {
         let hold=if let Some(envelope)=&synth_envelope {envelope.note_off()}
-            else if sustain.is_some() {length-fade_out} else {length};
-        note.amp_clock(hold)?
+            else if sustain.is_some() {length-preroll-fade_out} else {length-preroll};
+        let mut amp=note.amp_clock(hold)?;
+        if let Some(curve)=&mut amp {curve.set_preroll(preroll);}
+        amp
     } else { None };
-    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, end, sustain, bend, synth_bend, synth_envelope, granular, amp })
+    Ok(Plan { source_count, input_rate, fade_out, play_frames: length, stride, render_start, end, sustain, bend, synth_bend, synth_envelope, granular, amp })
 }
 
 pub(crate) fn voice_shape(script:&recipe::Recipe,layer:&recipe::Layer,voice:&crate::voice::Strike,
@@ -185,7 +231,7 @@ pub(crate) fn voice_window(
 pub(crate) fn placement<'a>(layer: &recipe::Layer, plan: &'a Plan, index: usize) -> audio::Placement<'a> {
     let crossfade = if layer.seam == 0 { 0 } else { layer.seam - 1 };
     audio::Placement {
-        start: layer.start + index * plan.stride,
+        start: plan.render_start + index * plan.stride,
         gain: layer.gain,
         pan: layer.pan,
         fade_in: if index == 0 { layer.fade_in } else { crossfade },

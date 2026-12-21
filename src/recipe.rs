@@ -13,6 +13,23 @@ pub struct Cue {
     pub frame: usize,
 }
 
+// An authored source frame aligned to an ordinary frame/cue. Keep the
+// target so later dense sweep mutations cannot silently detach the anchor.
+pub(crate) struct LayerAnchor {
+    pub(crate) frame: u32,
+    pub(crate) target: u32,
+    pub(crate) rate: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+impl LayerAnchor {
+    pub(crate) fn lead(&self, first: usize, output_rate: u32) -> Result<usize, &'static str> {
+        let offset=(self.frame as usize).checked_sub(first).ok_or("anchor must lie inside the source range")?;
+        crate::resample::convert_count(offset,self.rate,output_rate)
+    }
+}
+
 
 pub struct Layer {
     pub(crate) line: usize,
@@ -20,6 +37,7 @@ pub struct Layer {
     pub(crate) note: Option<instrument::Note>,
     // An explicit recorded pair was placed by its source-frame arrival.
     pub(crate) transition_source_rate: Option<u32>,
+    pub(crate) anchor: Option<LayerAnchor>,
     pub(crate) bus: usize,
     pub start: usize,
     pub gain: i64,
@@ -309,10 +327,33 @@ fn join_previous(recipe: &mut Recipe, next: &mut Layer, overlap: usize) -> Resul
     Ok(())
 }
 
+fn parse_layer_anchor(
+    marker:&str, protect:Option<&str>, target:usize, rate:u32,
+) -> Result<LayerAnchor,&'static str> {
+    let (frame, source_rate)=match marker.split_once(':') {
+        Some((frame, source_rate)) => (
+            frame, source_rate.parse::<u32>().map_err(|_|"invalid anchor source rate")?),
+        None => (marker,rate),
+    };
+    if !(8000..=96000).contains(&source_rate) { return Err("invalid anchor source rate"); }
+    let frame=frame.parse::<u32>().map_err(|_|"invalid anchor source frame")?;
+    if frame as usize>=MAX_FRAMES { return Err("invalid anchor source frame"); }
+    let (before,after)=if let Some(protect)=protect {
+        let (before,after)=protect.split_once(':').ok_or("expected protect=PRE:POST")?;
+        let before=before.parse::<u32>().map_err(|_|"invalid protect span")?;
+        let after=after.parse::<u32>().map_err(|_|"invalid protect span")?;
+        if before as usize>MAX_FRAMES || after==0 || after as usize>MAX_FRAMES {
+            return Err("invalid protect span");
+        }
+        (before,after)
+    } else { (0,1) };
+    Ok(LayerAnchor {frame,target:target as u32,rate:source_rate,before,after})
+}
+
 fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, after_pending_note: bool,
     max_plays: usize, transition_source_rate: Option<u32>) -> Result<usize, &'static str> {
     if words.len() < 6 { return Err("expected layer PATH START GAIN PAN FADE [options]"); }
-    let start = start_frame(recipe, words[2])?;
+    let target = start_frame(recipe, words[2])?;
     let gain = words[3].parse::<i64>().map_err(|_| "invalid gain")?;
     let pan = words[4].parse::<i64>().map_err(|_| "invalid pan")?;
     if gain < -4000 || gain > 4000 || pan < -1000 || pan > 1000 {
@@ -326,6 +367,8 @@ fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, afte
     let mut seam = None;
     let mut xfade = None;
     let mut bus = None;
+    let mut anchor = None;
+    let mut protect = None;
     for option in &words[6..] {
         if *option == "resample" {
             if resample { return Err("duplicate resample option"); }
@@ -341,13 +384,23 @@ fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, afte
             bus = Some(routing::find(&recipe.buses, name).ok_or("define a layer's bus before using it")?);
             continue;
         }
+        if key=="anchor" || key=="protect" {
+            let (option,empty,duplicate)=if key=="anchor" {
+                (&mut anchor,"expected anchor=SOURCE_FRAME[:SOURCE_RATE]","duplicate layer anchor")
+            } else { (&mut protect,"expected protect=PRE:POST","duplicate layer protect") };
+            if option.is_some() { return Err(duplicate); }
+            let value=parts.next().ok_or(empty)?;
+            if value.is_empty() || parts.next().is_some() { return Err(empty); }
+            *option=Some(value);
+            continue;
+        }
         let target = match key {
             "in" => &mut source_in,
             "out" => &mut source_out,
             "plays" => &mut plays,
             "seam" => &mut seam,
             "xfade" => &mut xfade,
-            _ => return Err("expected in=N, out=N, plays=N, seam=N, xfade=N, bus=NAME or resample"),
+            _ => return Err("expected in=N, out=N, plays=N, seam=N, xfade=N, anchor=FRAME[:RATE], protect=PRE:POST, bus=NAME or resample"),
         };
         if target.is_some() { return Err("duplicate layer option"); }
         let value = parts.next().ok_or("expected option=N")?.parse::<usize>().map_err(|_| "expected nonnegative option value")?;
@@ -363,10 +416,23 @@ fn add_layer(recipe: &mut Recipe, words: &[&str], used: usize, line: usize, afte
                    else { "expected positive plays within schedule memory budget" });
     }
     if seam == 1 || (seam != 0 && plays == 1) { return Err("seam needs repeated plays and at least two overlapping frames"); }
+    let (start,anchor)=if let Some(marker)=anchor {
+        if plays!=1 { return Err("anchor requires one layer play"); }
+        let mark=parse_layer_anchor(marker,protect,target,recipe.rate)?;
+        if source_out.map_or(false,|end|mark.frame as usize>=end) {
+            return Err("anchor must lie inside the source range");
+        }
+        let lead=mark.lead(source_in,recipe.rate)?;
+        let start=target.checked_sub(lead).ok_or("anchor places the layer before frame zero")?;
+        (start,Some(mark))
+    } else {
+        if protect.is_some() { return Err("protect requires a layer anchor"); }
+        (target,None)
+    };
     let mut layer = Layer {
         line, path: words[1].to_string(), bus: bus.unwrap_or(0), start, gain, pan, resample, source_in, source_out,
         fade_in, fade_out, plays, seam, from_previous: false, required_end: None, note: None,
-        transition_source_rate,
+        transition_source_rate, anchor,
     };
     if let Some(overlap) = xfade {
         if after_pending_note { return Err("xfade requires a preceding audio layer, not a note"); }
@@ -404,6 +470,13 @@ impl Diagnostic {
                 | "expected start frame or @NAME" | "start frame outside mix" => "start",
             "invalid fade-in" | "invalid fade-out" | "expected FADE or FADE_IN:FADE_OUT"
                 | "fades overlap or exceed clip length" | "expected fade" => "fade",
+            "expected anchor=SOURCE_FRAME[:SOURCE_RATE]" | "duplicate layer anchor"
+                | "invalid anchor source rate" | "invalid anchor source frame" | "anchor requires one layer play"
+                | "anchor source rate does not match the opened source" | "anchor must lie inside the source range"
+                | "anchor has no rendered sample inside the layer" | "anchor places the layer before frame zero"
+                | "layer start and crop no longer align to anchor" => "anchor",
+            "expected protect=PRE:POST" | "invalid protect span" | "duplicate layer protect"
+                | "protect requires a layer anchor" | "protected anchor span crosses a crop, fade or crossfade" => "protect",
             "source out must be greater than in" | "source range outside recording or empty" => "in/out",
             "sample-rate mismatch; add resample to the layer" | "resampled clip exceeds frame limit" => "resample",
             "xfade must equal the exact overlap with preceding layer"
@@ -495,7 +568,7 @@ fn parse_limited(source: &str, assets: &Path, max_plays: usize, max_events: usiz
                 }
             }
             "note" if header => {
-                instrument::play(&mut instruments, &mut recipe, &words, number + 1)?;
+                instrument::play(&mut instruments, &mut recipe, &words, number + 1,0)?;
                 score.bind(words[1], false)?;
                 after_pending_note = false;
                 notes += 1;

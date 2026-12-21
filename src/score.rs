@@ -18,6 +18,7 @@ struct Event<'a> {
     name: &'a str,
     bus: Option<&'a str>,
     when: usize,
+    section_floor:u32,
     duration: usize,
     key: u8,
     velocity: u8,
@@ -160,26 +161,28 @@ impl<'a> Score<'a> {
         };
         let pattern = &self.patterns[index].1;
         if pattern.notes.len() > remaining { return Err("pattern exceeds remaining event budget"); }
-        let section_end_frame = if let Some(s) = span {
+        let section = if let Some(s) = span {
             s.check_ppq(pattern.ticks)?;
             let frame = self.frame(at,s.end,s.ppq,session.rate);
-            if frame<=self.frame(at,s.start,s.ppq,session.rate) || frame>session.frames as u64 {
+            let floor = self.frame(at,s.start,s.ppq,session.rate);
+            if frame<=floor || frame>session.frames as u64 {
                 return Err("take section must span at least one frame inside the mix");
             }
-            Some(frame)
+            Some((floor as u32,frame))
         } else { None };
         for (row, &(offset, key, velocity, length)) in pattern.notes.iter().enumerate() {
             if let Some(s) = span { s.check_gate(offset,length)?; }
             let when = self.frame(at, offset, pattern.ticks, session.rate);
             if when >= session.frames as u64 { return Err("start frame outside mix"); }
             let end = self.frame(at, offset + length, pattern.ticks, session.rate);
-            if section_end_frame.map_or(false, |boundary| when+(end-when).max(1)>boundary) {
+            if section.map_or(false, |(_,boundary)| when+(end-when).max(1)>boundary) {
                 return Err("selected take note or gate crosses its section end after frame rounding");
             }
             // Keep authored time until note planning clips playback to the mix.
             let duration = (end - when).max(1).min(crate::audio::MAX_FRAMES as u64) as usize;
             self.events.push(Event { line, name: words[1], bus: words.get(4).copied(),
-                when: when as usize, duration, key, velocity, bend_pattern: index, bend_row: row });
+                when: when as usize, section_floor:section.map_or(0,|(floor,_)|floor),
+                duration, key, velocity, bend_pattern: index, bend_row: row });
         }
         Ok(pattern.notes.len())
     }
@@ -197,7 +200,7 @@ impl<'a> Score<'a> {
                 event.duration, event.bus,
                 self.patterns[event.bend_pattern].1.bends[event.bend_row].as_ref().map(|x| x.as_str()),
                 self.patterns[event.bend_pattern].1.amps[event.bend_row].as_ref().map(|x| x.as_str()),
-                event.line)
+                event.line,event.section_floor)
                 .map_err(|reason| recipe::Diagnostic::new(event.line, "pattern", reason))?;
         }
         Ok(())

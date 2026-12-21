@@ -85,6 +85,8 @@ pub(crate) struct Clock {
     hold: usize,
     held_at: u64,
     held_rate: u64,
+    preroll:usize,
+    preroll_elapsed:u64,
 }
 
 fn target(base: u32, cents: i16) -> u64 {
@@ -163,7 +165,7 @@ impl Clock {
         // Use the whole authored peak to keep the FIR *before* a choke the
         // same as an otherwise identical note that was never choked.
         for knot in &knots { max_rate = max_rate.max(knot.rate); }
-        Ok(Self { knots, hold, held_at, held_rate, max_rate: ((max_rate + CLOCK - 1) / CLOCK) as u32 })
+        Ok(Self { knots, hold, held_at, held_rate, max_rate: ((max_rate + CLOCK - 1) / CLOCK) as u32, preroll:0, preroll_elapsed:0 })
     }
 
     fn active(&self, frame: usize) -> usize {
@@ -181,18 +183,33 @@ impl Clock {
         }
     }
 
+    pub(crate) fn anchor_start(&mut self,source_frame:usize,output:u32)->Result<usize,&'static str>{
+        let initial=self.knots[0].rate;
+        let preroll=crate::resample::convert_clock_count(source_frame,initial,output as u64*CLOCK)?;
+        self.preroll_elapsed=initial.checked_mul(preroll as u64).ok_or("acoustic anchor clock overflow")?;
+        self.preroll=preroll;
+        Ok(preroll)
+    }
+
+    fn play_at(&self, frame:usize, elapsed:usize, index:usize)->u64{
+        if frame<self.preroll {self.knots[0].rate*frame as u64}
+        else {self.preroll_elapsed+self.at(elapsed,index)}
+    }
+
     pub(crate) fn sample(&self, frame: usize, output: u32) -> usize {
-        (self.at(frame, self.active(frame)) / (output as u64 * CLOCK)) as usize
+        let elapsed=frame.saturating_sub(self.preroll);
+        (self.play_at(frame,elapsed,self.active(elapsed)) / (output as u64 * CLOCK)) as usize
     }
 
     pub(crate) fn phase_provider(&self, cursor: usize, output: u32) -> impl FnMut(usize) -> (i64, i64, i64) + '_ {
-        let mut index = self.active(cursor);
+        let mut index = self.active(cursor.saturating_sub(self.preroll));
         let denom = output as u64 * CLOCK;
         move |frame| {
-            while self.knots.get(index + 1).map_or(false, |next| next.frame <= frame) {
+            let elapsed=frame.saturating_sub(self.preroll);
+            while self.knots.get(index + 1).map_or(false, |next| next.frame <= elapsed) {
                 index += 1;
             }
-            let at = self.at(frame, index);
+            let at = self.play_at(frame,elapsed,index);
             ((at / denom) as i64, (at % denom) as i64, denom as i64)
         }
     }
