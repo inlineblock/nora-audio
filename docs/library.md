@@ -72,11 +72,14 @@ File-backed .nori maps scale with how many key/velocity intervals and
 takes you add. Nora uses a bounded session planning budget and capped
 declaration length rather than fixed counts of tracks, zones, or takes.
 
-To browse a large map, use nora_inspect with its asset name and an offset
-and limit (at most 64 zones). Continue at next_offset when it is not null.
-Inspecting metadata does not load any recordings. If a map is too large
-for a whole-text MCP request, put the scoped file in the asset root or
-import it from an indexed archive.
+To browse a large map, use `nora_inspect` with the instrument asset name
+and a limit (at most 64 zones). Continue with the returned `next_offset`
+and `revision`; if the source changed, start again at offset 0.
+The same revision works with guarded `nora_library replace` without
+first exporting or returning an oversized map. Inspect reads the map,
+not its recordings. If the edited map is too large for a whole-text MCP
+request, put the scoped file in the asset root or import it from an
+indexed archive.
 
 ## Patterns and sessions
 
@@ -158,10 +161,11 @@ bounds, the returned `next_offset` as `offset`, and the exact page
 {"action":"patch_events","name":"Pocket.norn","revision":"0123456789abcdef","edits":[{"index":0,"velocity":100},{"index":5,"duration":480}]}
 ```
 
-A patch updates fields on at most 32 existing notes. Tick, key, velocity,
-and duration are supported. Add or remove notes with whole-file
-`replace`. Every field and final note order is checked before publishing
-anything, so a bad edit changes nothing. Untouched tokens, comments, and
+A patch can update, insert or delete notes in a single guarded revision.
+Existing notes can update tick, key, velocity and duration. Inserts can
+carry bend and amplitude contours. [Use original indices and see the
+ordering and bounds](typed-note-crud.md). Every field and final note
+order is checked before publishing anything, so a bad edit changes nothing. Untouched tokens, comments, and
 line endings stay byte-for-byte unchanged. Refresh the revision before
 retrying a stale edit. A matching no-op keeps the same revision. Patch
 requires the same host `--writable-assets` opt-in as replacement.

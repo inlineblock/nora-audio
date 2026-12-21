@@ -28,11 +28,14 @@ is not verified.
 - Compose with reusable note patterns, tempo maps, procedural voices and sample
   instruments with held sustains and pitch bends. [Build a held additive voice](docs/held-harmonic.md)
   or [shape a single note](docs/note-amplitude.md) without changing the other notes on its bus.
-  [Check the root of a recorded sample](docs/sample-root.md) before mapping its notes.
+  [Build a two-operator FM patch](docs/held-fm.md) or
+  [check the root of a recorded sample](docs/sample-root.md) before mapping its notes.
 - Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
   and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
 - [Route post-rack sends](docs/sends.md) to a shared return without printing an intermediate file.
-- [Browse large instrument maps](docs/library.md#large-instruments) and [carry exact retained credits](docs/indexed-archives.md#carry-source-credits-into-a-new-archive) into a new project.
+- [Edit selected notes without resending a whole pattern](docs/typed-note-crud.md) and
+  [read a large instrument map by revision](docs/library.md#large-instruments).
+- [Carry exact retained credits](docs/indexed-archives.md#carry-source-credits-into-a-new-archive) into a new project.
 - [Bring selected resources and their dependencies into an existing project](docs/indexed-archives.md#reuse-selected-resources-in-an-open-project).
 - Render a full mix through bounded streamed MCP eval. Nora reads PCM16,
   PCM24 and float32 WAV plus native mono/stereo 16-/24-bit FLAC. Full renders,
@@ -44,7 +47,7 @@ is not verified.
 - Export [selected stem WAVs](docs/stem-export.md) from one unchanged song graph,
   including post-effect buses and live sidechains.
 - Build guitar and room effects from the same rack used for render, audition and
-  parameter sweeps. [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md).
+  parameter sweeps. [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md) · [Phaser](docs/phaser.md).
 
 The source build scripts do not download or install toolchains. Apple Silicon
 instructions produce a local executable, not a notarized Mac download.

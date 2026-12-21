@@ -1,0 +1,2 @@
+instrument 1
+voice fm low=36 high=84 ratio_milli=1500 index_milli=1200 attack_ms=9 decay_ms=125 sustain_milli=640 release_ms=145

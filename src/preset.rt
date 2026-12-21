@@ -38,6 +38,11 @@ fn number(text: &str) -> Result<f64, &'static str> {
     text.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or("effect macros require finite numbers")
 }
 
+fn stage_wet_curve<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let index = match words.next()? { "moddelay" => 6, "phaser" => 5, _ => return None };
+    words.nth(index).and_then(|s| s.strip_prefix("wet_curve="))
+}
+
 fn control(macros: &mut Vec<Control>, words: &[&str]) -> Result<(), &'static str> {
     if words.len() != 5 { return Err("expected macro NAME DEFAULT MIN MAX"); }
     let key = words[1];
@@ -79,8 +84,7 @@ pub(crate) fn parse(text: &str) -> Result<Preset, &'static str> {
         // one placeholder knot; actual use always resolves the recipe curve.
         let curve = match words[0] {
             "gain_curve" => words.get(1).copied(),
-            "moddelay" => words.get(7).and_then(|s| s.strip_prefix("wet_curve=")),
-            _ => None,
+            _ => stage_wet_curve(words.iter().copied()),
         };
         if let Some(name) = curve {
             if !declared.contains(&name) {
@@ -168,9 +172,7 @@ impl Preset {
         }).collect();
         let mut wet_curves: Vec<&str> = Vec::new();
         for stage in &self.stages {
-            let mut words = stage.line.split_whitespace();
-            if words.next() != Some("moddelay") { continue; }
-            if let Some(name) = words.nth(6).and_then(|s| s.strip_prefix("wet_curve=")) {
+            if let Some(name) = stage_wet_curve(stage.line.split_whitespace()) {
                 if !wet_curves.contains(&name) { wet_curves.push(name); }
             }
         }

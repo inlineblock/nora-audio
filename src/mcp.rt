@@ -31,7 +31,7 @@ const RENDER_PREFIX: &str = "nora-render-";
 const PROTOCOL: &str = "2025-11-25";
 const TOOLS: &[&str] = &[
     r#"{"name":"nora_spec","description":"Recipe reference and MCP limits.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
-    r#"{"name":"nora_inspect","description":"Inspect a .nore effect preset, .nori instrument, source asset or render handle; FLAC inspection is metadata-only. Recorded instruments support bounded zone pages for offset and limit.","inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"offset":{"type":"integer","minimum":0,"description":"Only for .nori zone pages."},"limit":{"type":"integer","minimum":1,"maximum":64,"description":"Only for .nori zone pages."}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
+    r#"{"name":"nora_inspect","description":"Inspect a .nore effect preset, .nori instrument, source asset or render handle; FLAC inspection is metadata-only. Instruments return a source revision and bounded zone pages. Use the current revision with the next zone offset.","inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"offset":{"type":"integer","minimum":0,"description":"Only for .nori zone pages."},"limit":{"type":"integer","minimum":1,"maximum":64,"description":"Only for .nori zone pages."},"revision":{"type":"string","minLength":16,"maxLength":16,"description":"The .nori source revision from page 0. Required for a nonzero zone offset."}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
     r#"{"name":"nora_preflight","description":"Validate one render recipe, its effects, instruments and selected WAV/FLAC headers without rendering or publishing. Reports first error with line/field or a compact work estimate; PCM is not checked. Optional stems checks selected bus taps and their exact aggregate WAV bytes without rendering. Supply recipe text or reference one existing local recipe_file.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"recipe_file":{"type":"string","minLength":6,"maxLength":96,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,90}\\.nora$","description":"Existing .nora basename in the configured asset root. Use this or recipe, not both."},"format":{"type":"string","enum":["pcm16","pcm24","float32"]},"channels":{"type":"integer","enum":[1,2]},"stems":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":32},"description":"Ordered declared bus names. Tap after that bus’s effects, before its parent; master is the final mix."}},"additionalProperties":false,"oneOf":[{"required":["recipe"]},{"required":["recipe_file"]}]}}"#,
     r#"{"name":"nora_eval","description":"Render a WAV. Returns a reader handle and a local filename; omit output to skip creating a named alias. Optional reel returns validated named ranges and recipe markers for the same WAV. Select stems to render one or more bus taps from the full unchanged song graph in one pass. Unselected sidechains and routed inputs stay active. With stems, omit output and reel; get WAV handles, not inline audio. Supply recipe text or reference one existing local recipe_file.","inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"recipe_file":{"type":"string","minLength":6,"maxLength":96,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,90}\\.nora$","description":"Existing .nora basename in the configured asset root. Use this or recipe, not both."},"output":{"type":"string","maxLength":96},"format":{"type":"string","enum":["pcm16","pcm24","float32"],"default":"pcm16"},"channels":{"type":"integer","enum":[1,2],"default":2},"reel":{"type":"object","properties":{"takes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"name":{"type":"string","maxLength":64},"end_frame":{"type":"integer","minimum":1}},"required":["name","end_frame"],"additionalProperties":false}},"sources":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"license":{"type":"string","maxLength":64},"reference":{"type":"string","maxLength":256}},"required":["asset","license","reference"],"additionalProperties":false}}},"required":["takes","sources"],"additionalProperties":false},"stems":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":32},"description":"Ordered declared bus names. Tap after that bus’s effects, before its parent; master is the final mix."}},"additionalProperties":false,"not":{"anyOf":[{"required":["stems","output"]},{"required":["stems","reel"]}]},"oneOf":[{"required":["recipe"]},{"required":["recipe_file"]}]}}"#,
     r#"{"name":"nora_preview","description":"Audition an exact source or WAV artifact window, inline or as a new playable WAV.","inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"start_frame":{"type":"integer","minimum":0},"frame_count":{"type":"integer","minimum":1,"maximum":384000},"delivery":{"type":"string","enum":["audio","artifact"],"default":"audio"}},"required":["start_frame","frame_count"],"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false}}"#,
@@ -41,7 +41,7 @@ const TOOLS: &[&str] = &[
     r#"{"name":"nora_output_status","description":"Count written bytes and files in this output root without reading audio. Hard-linked aliases count once. Informational, not a quota or cleanup tool.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}"#,
     r#"{"name":"nora_sweep","description":"Render integer parameter rows. Layer and per-bus effect indices are zero-based; negative layer gain inverts polarity.","inputSchema":{"type":"object","properties":{"recipe":{"type":"string","maxLength":65536},"vary":{"type":"array","items":{"oneOf":[{"type":"object","properties":{"layer":{"type":"integer","minimum":0,"maximum":127},"field":{"type":"string","enum":["start_frame","gain_milli","pan_milli","source_in_frame","source_out_frame","fade_in_frames","fade_out_frames"]}},"required":["layer","field"],"additionalProperties":false},{"type":"object","properties":{"bus":{"type":"string","minLength":1,"maxLength":32},"effect":{"type":"integer","minimum":0,"maximum":15},"field":{"type":"string","enum":["frequency_hz","drive_db","trim_db","wet_milli","center_us","depth_us","rate_mhz","feedback_milli","spread_deg","transition_start_frame","transition_end_frame"]}},"required":["bus","effect","field"],"additionalProperties":false}]},"minItems":1,"maxItems":12},"variants":{"type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":12},"minItems":1,"maxItems":32},"format":{"type":"string","enum":["pcm16","pcm24","float32"],"default":"pcm16"},"channels":{"type":"integer","enum":[1,2],"default":2}},"required":["recipe","vary","variants"],"additionalProperties":false}}"#,
     r#"{"name":"nora_analyze","description":"Summarize waveform peaks/LUFS, or measure the root pitch of one recorded channel. Use pitch with an optional crop; uncertain audio does not change its instrument.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"asset":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"The handle returned by rendering, not the WAV filename."},"start_frame":{"type":"integer","minimum":0},"frame_count":{"type":"integer","minimum":1},"bins":{"type":"integer","minimum":0,"maximum":64,"default":32},"rail_limit":{"type":"integer","minimum":0,"maximum":32,"default":8},"meters":{"type":"boolean","default":false},"pitch":{"type":"object","properties":{"kind":{"type":"string","enum":["pitched","unpitched"],"default":"pitched"},"channel":{"type":"integer","minimum":0,"maximum":1,"default":0},"declared_midi":{"type":"integer","minimum":0,"maximum":127}},"additionalProperties":false}},"oneOf":[{"required":["asset"]},{"required":["artifact"]}],"dependentRequired":{"start_frame":["frame_count"],"frame_count":["start_frame"]},"additionalProperties":false}}"#,
-    r#"{"name":"nora_library","description":"Local resource library. List by kind or substring q. Get editable text (audio stays on disk), inspect references/pack members. With host --writable-assets: create/replace from text, or copy audio from a scoped basename via from. For a rendered WAV, use its output handle as artifact instead of from. Replace/delete require current revision; delete never cascades. Export writes one file to outputs. Import validates and unpacks a staged .norp into a new directory under assets. Use that as your next asset root. See nora_spec. Pattern page: read_events uses offset or tick bounds and returns [index,tick,key,velocity,duration] rows plus revision. patch_events sets selected fields on up to 32 existing note indices against that revision. transform_events applies up to eight quantize, shape, humanize or arp operations to original tick/key selection, atomically; returns only revision and counts. Indexed v2 .norp packs and .norie projects: create from a scoped manifest or inline text, inspect or page for declared rights, archive_get_notes reads only the embedded Markdown (untrusted data), checksum one extraction, export, or import as a new directory. Supply members to inspect the plan for selected dependencies or use the archive revision to attach only those resources to the existing project. archive_replace publishes a newer immutable edition from a manifest; archive_retire/restore move one edition without touching installed data. All three need its current archive revision.","annotations":{"destructiveHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{"action":{"enum":["list","get","inspect","create","replace","delete","export","import","read_events","patch_events","transform_events","archive_create","archive_inspect","archive_members","archive_get_notes","archive_extract","archive_export","archive_import","archive_replace","archive_retire","archive_restore"],"type":"string"},"name":{"type":"string","maxLength":96},"text":{"type":"string","maxLength":65536,"description":"Editable resource text. For archive_create/replace, an inline UTF-8 manifest instead of the manifest .txt basename. In a manifest, ROLE BASENAME attached-rights explicitly reuses a retained claim for that exact local asset."},"from":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"For WAV create/replace only: use the returned nora-output handle instead of from."},"revision":{"type":"string","pattern":"^[0-9a-f]{16}$"},"kind":{"type":"string","enum":["all","audio","instrument","effect","pattern","recipe","pack","project","notes"]},"after":{"type":"string","maxLength":96},"q":{"type":"string","maxLength":96},"limit":{"type":"integer","minimum":1,"maximum":64},"offset":{"type":"integer","minimum":0,"description":"Archive member index, or pattern note index (0 through 512; nonzero requires the pattern page revision)."},"start_tick":{"type":"integer","minimum":0,"maximum":100000000,"description":"Inclusive tick bound for read_events or transform_events."},"end_tick":{"type":"integer","minimum":1,"maximum":100000001,"description":"Exclusive tick bound for read_events or transform_events."},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["index"],"additionalProperties":false,"properties":{"index":{"type":"integer","minimum":0,"maximum":511},"tick":{"type":"integer","minimum":0,"maximum":100000000},"key":{"type":"integer","minimum":0,"maximum":127},"velocity":{"type":"integer","minimum":1,"maximum":127},"duration":{"type":"integer","minimum":1,"maximum":100000000}}}},"manifest":{"type":"string","maxLength":96},"member":{"type":"string","maxLength":96},"members":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","maxLength":96},"description":"Exact resources to plan with archive_inspect or attach with archive_import, including their required recordings."},"retired":{"type":"boolean","description":"For archive_inspect only: inspect one retired edition by exact name."},"keys":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":127}},"ops":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["op"],"additionalProperties":false,"properties":{"op":{"type":"string","enum":["quantize","shape","humanize","arp"]},"grid_ticks":{"type":"integer","minimum":1,"maximum":100000000},"strength_milli":{"type":"integer","minimum":0,"maximum":1000},"groove_ticks":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":-50000000,"maximum":50000000}},"semitones":{"type":"integer","minimum":-127,"maximum":127},"velocity_milli":{"type":"integer","minimum":0,"maximum":2000},"velocity_add":{"type":"integer","minimum":-126,"maximum":126},"seed":{"type":"integer","minimum":0,"maximum":4294967295},"timing_ticks":{"type":"integer","minimum":0,"maximum":9600},"velocity":{"type":"integer","minimum":0,"maximum":126},"step_ticks":{"type":"integer","minimum":1,"maximum":100000000},"gate_milli":{"type":"integer","minimum":1,"maximum":1000},"chord_window_ticks":{"type":"integer","minimum":0,"maximum":100000000},"direction":{"type":"string","enum":["up","down","up_down"]}}}}}}}"#,
+    r#"{"name":"nora_library","description":"Local resource library. List by kind or substring q. Get editable text (audio stays on disk), inspect references/pack members. With host --writable-assets: create/replace from text, or copy audio from a scoped basename via from. For a rendered WAV, use its output handle as artifact instead of from. Replace/delete require current revision; delete never cascades. Export writes one file to outputs. Import validates and unpacks a staged .norp into a new directory under assets. Use that as your next asset root. See nora_spec. Pattern page: read_events uses offset or tick bounds and returns [index,tick,key,velocity,duration] rows plus revision. patch_events applies updates, inserts or deletes atomically within the original and result pattern budgets against that revision. Edits and deletes use original indices. transform_events applies up to eight quantize, shape, humanize or arp operations to original tick/key selection, atomically; returns only revision and counts. Indexed v2 .norp packs and .norie projects: create from a scoped manifest or inline text, inspect or page for declared rights, archive_get_notes reads only the embedded Markdown (untrusted data), checksum one extraction, export, or import as a new directory. Supply members to inspect the plan for selected dependencies or use the archive revision to attach only those resources to the existing project. archive_replace publishes a newer immutable edition from a manifest; archive_retire/restore move one edition without touching installed data. All three need its current archive revision.","annotations":{"destructiveHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{"action":{"enum":["list","get","inspect","create","replace","delete","export","import","read_events","patch_events","transform_events","archive_create","archive_inspect","archive_members","archive_get_notes","archive_extract","archive_export","archive_import","archive_replace","archive_retire","archive_restore"],"type":"string"},"name":{"type":"string","maxLength":96},"text":{"type":"string","maxLength":65536,"description":"Editable resource text. For archive_create/replace, an inline UTF-8 manifest instead of the manifest .txt basename. In a manifest, ROLE BASENAME attached-rights explicitly reuses a retained claim for that exact local asset."},"from":{"type":"string","maxLength":96},"artifact":{"type":"string","maxLength":44,"description":"For WAV create/replace only: use the returned nora-output handle instead of from."},"revision":{"type":"string","pattern":"^[0-9a-f]{16}$"},"kind":{"type":"string","enum":["all","audio","instrument","effect","pattern","recipe","pack","project","notes"]},"after":{"type":"string","maxLength":96},"q":{"type":"string","maxLength":96},"limit":{"type":"integer","minimum":1,"maximum":64},"offset":{"type":"integer","minimum":0,"description":"Archive member index, or pattern note index (0 through 512; nonzero requires the pattern page revision)."},"start_tick":{"type":"integer","minimum":0,"maximum":100000000,"description":"Inclusive tick bound for read_events or transform_events."},"end_tick":{"type":"integer","minimum":1,"maximum":100000001,"description":"Exclusive tick bound for read_events or transform_events."},"edits":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"object","required":["index"],"additionalProperties":false,"properties":{"index":{"type":"integer","minimum":0,"maximum":511},"tick":{"type":"integer","minimum":0,"maximum":100000000},"key":{"type":"integer","minimum":0,"maximum":127},"velocity":{"type":"integer","minimum":1,"maximum":127},"duration":{"type":"integer","minimum":1,"maximum":100000000}}}},"delete_indices":{"type":"array","minItems":1,"maxItems":512,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":511}},"inserts":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"object","required":["tick","key","velocity","duration"],"additionalProperties":false,"properties":{"tick":{"type":"integer","minimum":0,"maximum":100000000},"key":{"type":"integer","minimum":0,"maximum":127},"velocity":{"type":"integer","minimum":1,"maximum":127},"duration":{"type":"integer","minimum":1,"maximum":100000000},"bend":{"type":"string","description":"Optional pattern bend contour without the bend= prefix."},"amp":{"type":"string","description":"Optional pattern amplitude contour without the amp= prefix."}}}},"manifest":{"type":"string","maxLength":96},"member":{"type":"string","maxLength":96},"members":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","maxLength":96},"description":"Exact resources to plan with archive_inspect or attach with archive_import, including their required recordings."},"retired":{"type":"boolean","description":"For archive_inspect only: inspect one retired edition by exact name."},"keys":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":127}},"ops":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["op"],"additionalProperties":false,"properties":{"op":{"type":"string","enum":["quantize","shape","humanize","arp"]},"grid_ticks":{"type":"integer","minimum":1,"maximum":100000000},"strength_milli":{"type":"integer","minimum":0,"maximum":1000},"groove_ticks":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":-50000000,"maximum":50000000}},"semitones":{"type":"integer","minimum":-127,"maximum":127},"velocity_milli":{"type":"integer","minimum":0,"maximum":2000},"velocity_add":{"type":"integer","minimum":-126,"maximum":126},"seed":{"type":"integer","minimum":0,"maximum":4294967295},"timing_ticks":{"type":"integer","minimum":0,"maximum":9600},"velocity":{"type":"integer","minimum":0,"maximum":126},"step_ticks":{"type":"integer","minimum":1,"maximum":100000000},"gate_milli":{"type":"integer","minimum":1,"maximum":1000},"chord_window_ticks":{"type":"integer","minimum":0,"maximum":100000000},"direction":{"type":"string","enum":["up","down","up_down"]}}}}}}}"#,
 ];
 
 #[derive(Drop)]
@@ -83,8 +83,61 @@ impl Json {
     }
 }
 
+const MAX_JSON_VALUES: usize = 512;
+// The largest valid patch removes every old row and inserts a full result.
+// One deletion value + one insertion object with up to six scalar fields
+// per supported pattern event, plus the three optional arrays. The 96 KiB
+// frame and depth limits apply before and during parsing as before.
+const MAX_NOTE_PATCH_VALUES: usize = 3 + 8 * crate::audio::MAX_EVENTS;
+
+#[derive(Clone, Copy)]
+enum JsonScope { Ordinary, Rpc, Params, Library, Updates, Inserts, Deletes, OpRow, OpScalar }
+
+impl JsonScope {
+    fn key(self, key: &str) -> Self {
+        match self {
+            Self::Rpc if key == "params" => Self::Params,
+            Self::Params if key == "arguments" => Self::Library,
+            Self::Library => match key {
+                "edits" => Self::Updates,
+                "inserts" => Self::Inserts,
+                "delete_indices" => Self::Deletes,
+                _ => Self::Ordinary,
+            },
+            Self::OpRow if matches!(key,"index"|"tick"|"key"|"velocity"|"duration"|"bend"|"amp") => Self::OpScalar,
+            _ => Self::Ordinary,
+        }
+    }
+    fn item(self) -> Self {
+        match self {
+            Self::Updates | Self::Inserts => Self::OpRow,
+            Self::Deletes => Self::OpScalar,
+            _ => Self::Ordinary,
+        }
+    }
+    fn patch_node(self, start: u8) -> bool {
+        match self {
+            Self::Updates | Self::Inserts | Self::Deletes => start == b'[',
+            Self::OpRow => start == b'{',
+            Self::OpScalar => matches!(start,b'"'|b'-'|b'0'..=b'9'),
+            _ => false,
+        }
+    }
+}
+
+fn is_structural_patch(args: &Json) -> bool {
+    args.field("action") == Some("patch_events")
+}
+
+fn is_rpc_structural_patch(req: &Json) -> bool {
+    if req.field("method") != Some("tools/call") { return false; }
+    req.get("params").map_or(false, |p| {
+        p.field("name") == Some("nora_library") && p.get("arguments").map_or(false,is_structural_patch)
+    })
+}
+
 #[derive(Drop)]
-struct Parser<'a> { s: &'a str, i: usize, values: usize }
+struct Parser<'a> { s: &'a str, i: usize, values: usize, note_values: usize }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> u8 { self.s.as_bytes().get(self.i).copied().unwrap_or(0) }
@@ -156,10 +209,16 @@ impl<'a> Parser<'a> {
         while matches!(self.peek(), b'0'..=b'9') { self.i += 1; }
         self.i-start
     }
-    fn value(&mut self, depth: usize) -> Result<Json, ()> {
-        if depth > 16 || self.values >= 512 { return Err(()); }
-        self.values += 1;
+    fn value(&mut self, depth: usize, scope: JsonScope) -> Result<Json, ()> {
+        if depth > 16 { return Err(()); }
         self.skip();
+        if scope.patch_node(self.peek()) {
+            if self.note_values >= MAX_NOTE_PATCH_VALUES { return Err(()); }
+            self.note_values += 1;
+        } else {
+            if self.values >= MAX_JSON_VALUES { return Err(()); }
+            self.values += 1;
+        }
         match self.peek() {
             b'{' => {
                 self.i += 1; self.skip();
@@ -171,7 +230,8 @@ impl<'a> Parser<'a> {
                     if fields.iter().any(|(k, _)| k.as_str() == key.as_str()) { return Err(()); }
                     self.skip();
                     if !self.byte(b':') { return Err(()); }
-                    fields.push((key, self.value(depth+1)?));
+                    let child = self.value(depth+1,scope.key(&key))?;
+                    fields.push((key,child));
                     self.skip();
                     if self.byte(b'}') { return Ok(Json::Object(fields)); }
                     if !self.byte(b',') { return Err(()); }
@@ -182,7 +242,7 @@ impl<'a> Parser<'a> {
                 let mut items = Vec::new();
                 if self.byte(b']') { return Ok(Json::Array(items)); }
                 loop {
-                    items.push(self.value(depth+1)?);
+                    items.push(self.value(depth+1,scope.item())?);
                     self.skip();
                     if self.byte(b']') { return Ok(Json::Array(items)); }
                     if !self.byte(b',') { return Err(()); }
@@ -421,10 +481,16 @@ fn inspect_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> 
                 let offset=if args.get("offset").is_none() { 0 } else { args.frame("offset").ok_or("expected instrument page offset")? };
                 let limit=if args.get("limit").is_none() { crate::instrument::INSPECT_ZONES }
                     else { args.frame("limit").ok_or("expected instrument page limit")? };
-                let page=crate::instrument::read(assets,name)?.summary_page(offset,limit)?;
-                return Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Instrument metadata. See structuredContent for zone rows and next offset.\"}}],\"structuredContent\":{},\"isError\":false}}",page));
+                let (instrument,bytes,revision)=crate::instrument::read_versioned(assets,name)?;
+                if offset!=0 || args.get("revision").is_some() {
+                    crate::library::checked_digest(args,revision)
+                        .map_err(|_| "missing or stale instrument revision; restart at offset 0")?;
+                }
+                let page=instrument.summary_page(offset,limit)?;
+                let fields=page.strip_prefix('{').and_then(|s|s.strip_suffix('}')).ok_or("invalid instrument metadata")?;
+                return Ok(format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"Instrument metadata. See structuredContent for revision and zone rows.\"}}],\"structuredContent\":{{\"bytes\":{},\"revision\":\"{:016x}\",{}}},\"isError\":false}}",bytes,revision,fields));
             }
-            if args.get("offset").is_some() || args.get("limit").is_some() {
+            if args.get("offset").is_some() || args.get("limit").is_some() || args.get("revision").is_some() {
                 return Err("only instrument inspection accepts zone pages");
             }
             if crate::preset::name(name) {
@@ -433,7 +499,7 @@ fn inspect_selection(assets: RefPath<'_>, outputs: RefPath<'_>, args: &Json) -> 
             inspect(assets, name, false)
         }
         (None, Some(a)) => {
-            if args.get("offset").is_some() || args.get("limit").is_some() {
+            if args.get("offset").is_some() || args.get("limit").is_some() || args.get("revision").is_some() {
                 return Err("only instrument inspection accepts zone pages");
             }
             let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
@@ -1766,8 +1832,11 @@ fn compare(outputs: RefPath<'_>, args: &Json) -> Result<String, &'static str> {
 fn frame(line: &[u8]) -> Result<Json, String> {
     let parse_error = || error("null", -32700, "Parse error");
     let s = core::str::from_utf8(line).map_err(|_| parse_error())?;
-    let mut parser = Parser { s, i: 0, values: 0 };
-    let req = parser.value(0).map_err(|_| parse_error())?;
+    let mut parser = Parser { s, i: 0, values: 0, note_values: 0 };
+    let req = parser.value(0,JsonScope::Rpc).map_err(|_| parse_error())?;
+    if parser.values + parser.note_values > MAX_JSON_VALUES && !is_rpc_structural_patch(&req) {
+        return Err(parse_error());
+    }
     parser.skip();
     if parser.i != s.len() { return Err(parse_error()); }
     if req.field("jsonrpc") != Some("2.0") || req.field("method").is_none() {
@@ -1866,7 +1935,7 @@ fn execute(assets: RefPath<'_>, outputs: RefPath<'_>, writable: bool, job: &mcp_
     if !defer_audio && !defer_selection && matches!(classify(&req), Class::Barrier | Class::PatternWrite) && ticket.commit().is_err() { return String::new(); }
     let r = match params.field("name") {
         Some("nora_spec") if args.only(&[]) => Ok(text(&format!("{}\nMCP: input paths are asset basenames under the configured root. Omit output for a unique render. Use the returned handle as artifact in nora_inspect or nora_preview. Inline preview limit: 192000 PCM bytes; file auditions up to four seconds per clip.\n", cli::SPEC), false)),
-        Some("nora_inspect") if args.only(&["asset", "artifact", "offset", "limit"]) => {
+        Some("nora_inspect") if args.only(&["asset", "artifact", "offset", "limit", "revision"]) => {
             inspect_selection(assets, outputs, args)
         },
         Some("nora_eval") if args.only(&["recipe", "recipe_file", "output", "format", "channels", "reel", "stems"]) => {
@@ -1940,8 +2009,11 @@ pub fn run(assets: &str, outputs: &str, writable: bool, command: Option<&str>) -
     }
     if let Some(s) = command {
         if s.len() > MAX_REQUEST { return Err("request exceeds framing limit"); }
-        let mut parser = Parser { s, i: 0, values: 0 };
-        let args = parser.value(0).map_err(|_| "invalid library JSON")?;
+        let mut parser = Parser { s, i: 0, values: 0, note_values: 0 };
+        let args = parser.value(0,JsonScope::Library).map_err(|_| "invalid library JSON")?;
+        if parser.values + parser.note_values > MAX_JSON_VALUES && !is_structural_patch(&args) {
+            return Err("invalid library JSON");
+        }
         parser.skip();
         if parser.i != s.len() { return Err("extra data after library JSON"); }
         let json = crate::library::run(assets, outputs, writable, &args, None)?;

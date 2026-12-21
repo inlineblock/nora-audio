@@ -7,13 +7,19 @@ pub(crate) const PHASE_RATE: u32 = 48_000;
 pub(crate) const MAX_WORK: usize = 24_000_000;
 
 #[derive(Clone, Copy)]
-enum Kind { Pluck, Sub, Harmonic }
+enum Kind { Pluck, Sub, Harmonic, Fm }
+
+#[derive(Clone, Drop)]
+enum HeldOscillator {
+    Additive(Arc<held_profile::Profile>),
+    Fm(held_profile::Operator),
+}
 
 #[derive(Clone, Drop)]
 pub(crate) struct Model {
     kind: Kind, low: u8, high: u8, attack_ms: u32, decay_ms: u32, release_ms: u32,
     brightness: u32, variation: u32, seed: u32,
-    profile: Option<Arc<held_profile::Profile>>,
+    oscillator: Option<HeldOscillator>,
     sustain_milli: u32,
 }
 
@@ -28,19 +34,24 @@ impl Model {
             Some(&"pluck") => Kind::Pluck,
             Some(&"sub") => Kind::Sub,
             Some(&"harmonic") => Kind::Harmonic,
-            _ => return Err("voice must be pluck, sub or harmonic"),
+            Some(&"fm") => Kind::Fm,
+            _ => return Err("voice must be pluck, sub, harmonic or fm"),
         };
-        let held = matches!(kind, Kind::Harmonic);
+        let fm = matches!(kind, Kind::Fm);
+        let additive = matches!(kind, Kind::Harmonic);
+        let held = fm || additive;
+        let mut ratio_milli = 1000;
+        let mut index_milli = 0;
         let mut model = Self { kind, low: 24, high: 84, attack_ms: if held { 14 } else { 3 },
             decay_ms: if held { 90 } else { 750 }, release_ms: if held { 120 } else { 20 },
             brightness: 500, variation: if held { 0 } else { 120 }, seed: 1,
-            profile: None, sustain_milli: 720 };
+            oscillator: None, sustain_milli: 720 };
         let mut set: u32 = 0;
         for word in &words[2..] {
             let (name, value) = word.split_once('=').ok_or("expected voice key=value")?;
-            if held && name == "partials" {
-                if model.profile.is_some() { return Err("duplicate voice parameter"); }
-                model.profile = Some(Arc::new(held_profile::Profile::read(value)?));
+            if additive && name == "partials" {
+                if model.oscillator.is_some() { return Err("duplicate voice parameter"); }
+                model.oscillator = Some(HeldOscillator::Additive(Arc::new(held_profile::Profile::read(value)?)));
                 continue;
             }
             let n = value.parse::<u32>().map_err(|_| "voice values must be unsigned integers")?;
@@ -52,6 +63,8 @@ impl Model {
                 "release_ms" if (held && n > 0) || (2..=240).contains(&n) => { model.release_ms = n; 16 },
                 "brightness" if !held && n <= 1000 => { model.brightness = n; 32 },
                 "sustain_milli" if held && n <= 1000 => { model.sustain_milli = n; 256 },
+                "ratio_milli" if fm && n > 0 && n <= u16::MAX as u32 => { ratio_milli = n as u16; 512 },
+                "index_milli" if fm && n <= u16::MAX as u32 => { index_milli = n as u16; 1024 },
                 "variation" if n <= 1000 => { model.variation = n; 64 },
                 "seed" => { model.seed = n; 128 },
                 _ => return Err("unknown voice parameter or value outside range"),
@@ -60,7 +73,8 @@ impl Model {
             set |= field;
         }
         if model.low > model.high { return Err("voice low exceeds high"); }
-        if held && model.profile.is_none() { return Err("harmonic voice needs partials=HARMONIC:WEIGHT"); }
+        if additive && model.oscillator.is_none() { return Err("harmonic voice needs partials=HARMONIC:WEIGHT"); }
+        if fm { model.oscillator = Some(HeldOscillator::Fm(held_profile::Operator::new(ratio_milli,index_milli)?)); }
         Ok(model)
     }
 
@@ -70,14 +84,22 @@ impl Model {
     }
 
     pub(crate) fn retained_profile_bytes(&self) -> usize {
-        self.profile.as_ref().map_or(0, |profile| profile.bytes() + 4 * core::mem::size_of::<usize>())
+        match &self.oscillator {
+            Some(HeldOscillator::Additive(profile)) => profile.bytes() + 4 * core::mem::size_of::<usize>(),
+            _ => 0, // FM operator data is inline in the Model; it makes no heap allocation.
+        }
     }
 
     pub(crate) fn summary(&self) -> String {
-        if let Some(profile) = &self.profile {
+        if let Some(HeldOscillator::Additive(profile)) = &self.oscillator {
             return format!("{{\"instrument\":1,\"voice\":\"harmonic\",\"keys\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"sustain_milli\":{},\"release_ms\":{},\"partial_count\":{},\"profile_bytes\":{},\"variation\":{},\"seed\":{}}}",
                 self.low, self.high, self.attack_ms, self.decay_ms, self.sustain_milli, self.release_ms,
                 profile.count(), profile.bytes(), self.variation, self.seed);
+        }
+        if let Some(HeldOscillator::Fm(patch)) = &self.oscillator {
+            return format!("{{\"instrument\":1,\"voice\":\"fm\",\"keys\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"sustain_milli\":{},\"release_ms\":{},\"ratio_milli\":{},\"index_milli\":{},\"sideband_order\":{},\"variation\":{},\"seed\":{}}}",
+                self.low,self.high,self.attack_ms,self.decay_ms,self.sustain_milli,self.release_ms,
+                patch.ratio_milli,patch.index_milli,patch.band_order(),self.variation,self.seed);
         }
         let kind = if matches!(self.kind, Kind::Pluck) { "pluck" } else { "sub" };
         format!("{{\"instrument\":1,\"voice\":\"{}\",\"keys\":[{},{}],\"attack_ms\":{},\"decay_ms\":{},\"release_ms\":{},\"brightness\":{},\"variation\":{},\"seed\":{}}}",
@@ -90,13 +112,13 @@ fn millis(rate: u32, ms: u32) -> usize { (rate as usize * ms as usize + 500) / 1
 
 impl Strike {
     pub(crate) fn frames(&self, rate: u32) -> usize {
-        if self.model.profile.is_some() { return 1; } // The held plan supplies the actual extent.
+        if self.model.oscillator.is_some() { return 1; } // The held plan supplies the actual extent.
         millis(rate, self.model.attack_ms + self.model.decay_ms)
     }
 
     pub(crate) fn held(&self, rate: u32, note_off: usize,
                       available: usize) -> Result<Option<held_profile::Envelope>, &'static str> {
-        if self.model.profile.is_none() { return Ok(None); }
+        if self.model.oscillator.is_none() { return Ok(None); }
         Ok(Some(held_profile::Envelope::prepare(rate, self.model.attack_ms, self.model.decay_ms,
             self.model.sustain_milli, self.model.release_ms, note_off, available)?))
     }
@@ -120,9 +142,12 @@ impl Strike {
     }
 
     pub(crate) fn work(&self, rate: u32, frames: usize, bend: Option<&pitch::Clock>) -> Result<usize, &'static str> {
-        if let Some(profile) = &self.model.profile {
-            let active = profile.active(self.peak_step(rate, bend)?)?.len();
-            let cost = 8 + active * if bend.is_some() { 12 } else { 6 };
+        if let Some(kind) = &self.model.oscillator {
+            let peak = self.peak_step(rate,bend)?;
+            let cost = match kind {
+                HeldOscillator::Additive(profile) => 8 + profile.active(peak)?.len() * if bend.is_some() { 12 } else { 6 },
+                HeldOscillator::Fm(patch) => { patch.admit(peak)?; if bend.is_some() { 36 } else { 24 } }
+            };
             return frames.checked_mul(cost).ok_or("held voice work estimate exceeds integer range");
         }
         let partials=self.harmonics();
@@ -140,9 +165,9 @@ impl Strike {
     pub(crate) fn window(&self, rate: u32, first: usize, length: usize, bend: Option<&pitch::Clock>,
                          held: Option<&held_profile::Envelope>,
                          check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
-        if let Some(profile) = &self.model.profile {
+        if let Some(kind) = &self.model.oscillator {
             let envelope = held.ok_or("missing held voice plan")?;
-            return self.harmonic_window(rate, first, length, bend, envelope, profile, check);
+            return self.held_window(rate, first, length, bend, envelope, kind, check);
         }
         if first > self.frames(rate) || length > self.frames(rate) - first { return Err("voice window exceeds note"); }
         check()?;
@@ -209,41 +234,56 @@ impl Strike {
         Ok(master::pcm24_source_q20(rate, 1, samples))
     }
 
-    fn harmonic_window(&self, rate: u32, first: usize, length: usize, bend: Option<&pitch::Clock>,
-                       envelope: &held_profile::Envelope, profile: &held_profile::Profile,
-                       check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
+    fn held_window(&self, rate: u32, first: usize, length: usize, bend: Option<&pitch::Clock>,
+                   envelope: &held_profile::Envelope, kind: &HeldOscillator,
+                   check: &impl Fn() -> Result<(), &'static str>) -> Result<master::SourceAudio, &'static str> {
         if first > envelope.frames() || length > envelope.frames() - first { return Err("held voice window exceeds note"); }
         check()?;
-        let partials = profile.active(self.peak_step(rate,bend)?)?;
-        // Sine is in signed PCM16 units and the envelope is Q20.
-        // Dividing by weight alone keeps the mixer’s Q20 PCM scale.
-        let normalization = profile.normalization() as i64;
-        let base = step(self.key,rate) as u32;
+        let peak = self.peak_step(rate,bend)?;
+        let base = step(self.key,rate);
         let seed = self.model.seed ^ (self.key as u32).wrapping_mul(747796405)
             ^ self.ordinal.wrapping_mul(2891336453);
+        let jitter = |index: u32| {
+            if self.model.variation == 0 { return 0; }
+            let entropy = (seed ^ index.wrapping_mul(2246822519)).wrapping_mul(1664525).wrapping_add(1013904223);
+            let centered = (entropy >> 24) as i64 - 128;
+            (centered * self.model.variation as i64 * 8192) as u32
+        };
+        let carrier = jitter(1);
+        let modulator = jitter(2);
+        let (partials,normalization,fm) = match kind {
+            HeldOscillator::Additive(profile) => (profile.active(peak)?, profile.normalization() as i64, None),
+            HeldOscillator::Fm(operator) => {
+                operator.admit(peak)?;
+                (&[][..],1,Some((*operator,operator.mod_step(base) as u32)))
+            }
+        };
         let mut pitch = bend.map(|clock| clock.phase_provider(first,PHASE_RATE));
         let mut samples = Vec::with_capacity(length);
         for age in first..first+length {
             if age % 4096 == 0 { check()?; }
             let envelope_level = envelope.at(age);
             let position = pitch.as_mut().map(|clock| clock(age));
-            let mut sum = 0i64;
-            for partial in partials {
-                let index = partial.index as u32;
-                let step = base.wrapping_mul(index);
-                let start = if self.model.variation == 0 { 0 } else {
-                    let entropy = (seed ^ index.wrapping_mul(2246822519)).wrapping_mul(1664525).wrapping_add(1013904223);
-                    let jitter = (entropy >> 24) as i64 - 128;
-                    (jitter * self.model.variation as i64 * 8192) as u32
-                };
-                let phase = if let Some((whole,sub,denom)) = position {
-                    let fraction = (step as u64 * sub as u64 + denom as u64 / 2) / denom as u64;
-                    start.wrapping_add(step.wrapping_mul(whole as u32)).wrapping_add(fraction as u32)
-                } else { start.wrapping_add(step.wrapping_mul(age as u32)) };
-                sum += sine(phase) * partial.weight as i64;
-            }
-            // Sum absolute authored weights, not just audible ones, for
-            // consistent level under note transposition. Keep mix headroom.
+            let phase = |step:u32, start:u32| {
+                if let Some((whole,sub,denom)) = position {
+                    let fract = (step as u64 * sub as u64 + denom as u64/2) / denom as u64;
+                    start.wrapping_add(step.wrapping_mul(whole as u32)).wrapping_add(fract as u32)
+                } else { start.wrapping_add(step.wrapping_mul(age as u32)) }
+            };
+            let sum = if let Some((operator,mod_step)) = fm {
+                let off = if operator.index_milli == 0 { 0 }
+                    else { operator.deviation(sine(phase(mod_step,modulator))) };
+                sine(phase(base as u32,carrier).wrapping_add(off))
+            } else {
+                let mut sum = 0i64;
+                for partial in partials {
+                    let index = partial.index as u32;
+                    sum += sine(phase((base as u32).wrapping_mul(index),jitter(index))) * partial.weight as i64;
+                }
+                sum
+            };
+            // PCM16 sine × Q20 envelope, divided by authored absolute
+            // weights to keep additive level stable across its key range.
             samples.push((sum * envelope_level as i64 / normalization) * 3 / 5);
         }
         check()?;

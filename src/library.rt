@@ -21,7 +21,7 @@ type Check<T> = Result<T, &'static str>;
 // validate codec, declarations and all dependencies regardless of checksum.
 const CONTENT_INIT: u64 = 14695981039346656037u64;
 
-fn digest_more(mut hash: u64, data: &[u8]) -> u64 {
+pub(crate) fn digest_more(mut hash: u64, data: &[u8]) -> u64 {
     for b in data { hash = (hash ^ *b as u64).wrapping_mul(1099511628211); }
     hash
 }
@@ -68,6 +68,27 @@ fn open_resource(root: RefPath<'_>, name: &str, cap: usize, artifact: bool) -> C
     if audio_stamp(&info,artifact)?!=identity { return Err("resource changed before processing"); }
     if info.len()==0 || info.len()>cap as u64 { return Err("empty, linked or oversized library resource"); }
     Ok((file,info.len()))
+}
+
+// Decode a bounded text snapshot without allocating byte-sized JSON or a
+// second parser. Match the same revision used by replace/delete on the
+// same raw UTF-8 bytes, not a normalized view of declarations.
+#[unconfined]
+pub(crate) fn read_versioned_source<T>(root: RefPath<'_>, name: &str, cap: usize,
+    read: impl FnOnce(&mut std::fs::File, &mut u64) -> Check<T>) -> Check<(T, usize, u64)> {
+    let (mut file,bytes)=open_resource(root,name,cap,false)?;
+    let opened=file.metadata().map_err(|_| "cannot inspect opened source")?;
+    let before=audio_stamp(&opened,false)?;
+    if before[2]!=bytes { return Err("source changed before inspection"); }
+    let mut revision=CONTENT_INIT;
+    let value=read(&mut file,&mut revision)?;
+    let after=file.metadata().map_err(|_| "cannot recheck opened source")?;
+    let path=std::fs::symlink_metadata(root.join(name).as_path()).map_err(|_| "source changed during inspection")?;
+    if audio_stamp(&after,false)?!=before || audio_stamp(&path,false)?!=before ||
+        file.stream_position().map_err(|_| "cannot recheck read extent")?!=bytes {
+        return Err("source changed during inspection; start again");
+    }
+    Ok((value,bytes as usize,revision))
 }
 
 #[unconfined]
@@ -359,7 +380,7 @@ fn describe(name: &str, bytes: &[u8], get: bool) -> Check<String> {
 fn checked_revision(args: &Json, bytes: &[u8]) -> Check<()> {
     checked_digest(args,digest(bytes))
 }
-fn checked_digest(args: &Json, hash: u64) -> Check<()> {
+pub(crate) fn checked_digest(args: &Json, hash: u64) -> Check<()> {
     let revision = format!("{:016x}", hash);
     if args.field("revision") != Some(revision.as_str()) { return Err("missing or stale revision; read the resource again"); }
     Ok(())
@@ -410,15 +431,18 @@ fn read_events(root: RefPath<'_>, name: &str, args: &Json) -> Check<String> {
 struct Edit { index: usize, values: [Option<usize>; 4] }
 
 fn edits(args: &Json, count: usize) -> Check<Vec<Edit>> {
+    if args.get("edits").is_none() { return Ok(Vec::new()); }
     let rows = match args.get("edits") {
-        Some(Json::Array(rows)) if !rows.is_empty() && rows.len() <= 32 => rows,
-        _ => return Err("edits must contain 1..32 event edits"),
+        Some(Json::Array(rows)) if !rows.is_empty() && rows.len() <= count => rows,
+        _ => return Err("edits must address at least one and no more than the original event count"),
     };
+    let mut seen = vec![false; count];
     let mut result: Vec<Edit> = Vec::with_capacity(rows.len());
     for row in rows {
         if !row.only(&["index","tick","key","velocity","duration"]) { return Err("unexpected event edit field"); }
         let index = bounded(row,"index",0,count - 1)?;
-        if result.iter().any(|e| e.index == index) { return Err("duplicate event edit index"); }
+        if seen[index] { return Err("duplicate event edit index"); }
+        seen[index] = true;
         let mut values = [None; 4];
         for (i,(field,lo,hi)) in [("tick",0,100_000_000),("key",0,127),("velocity",1,127),("duration",1,100_000_000)].iter().enumerate() {
             if row.get(field).is_some() { values[i] = Some(bounded(row,field,*lo,*hi)?); }
@@ -460,19 +484,120 @@ fn edit_text(text: &str, edits: &[Edit]) -> Check<String> {
     Ok(out)
 }
 
+fn patch_deletes(args: &Json, count: usize) -> Check<Vec<usize>> {
+    let Some(value) = args.get("delete_indices") else { return Ok(Vec::new()); };
+    let Json::Array(rows) = value else { return Err("delete_indices must contain original event indexes"); };
+    if rows.is_empty() || rows.len() > count { return Err("delete index count exceeds original event count"); }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Json::Number(value) = row else { return Err("delete requires an original event index"); };
+        out.push(value.parse::<usize>().ok().filter(|i| *i < count).ok_or("delete requires an original event index")?);
+    }
+    out.sort_unstable();
+    if out.windows(2).any(|w| w[0] == w[1]) { return Err("duplicate delete index"); }
+    Ok(out)
+}
+
+#[derive(Drop)]
+struct InsertNote { tick: usize, line: String }
+
+fn patch_inserts(args: &Json) -> Check<Vec<InsertNote>> {
+    let Some(value) = args.get("inserts") else { return Ok(Vec::new()); };
+    let Json::Array(rows) = value else { return Err("inserts must contain note rows"); };
+    if rows.is_empty() || rows.len() > crate::audio::MAX_EVENTS { return Err("inserts exceed the pattern event limit"); }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !row.only(&["tick","key","velocity","duration","bend","amp"]) { return Err("unexpected note insert field"); }
+        let tick = bounded(row,"tick",0,100_000_000)?;
+        let key = bounded(row,"key",0,127)?;
+        let velocity = bounded(row,"velocity",1,127)?;
+        let duration = bounded(row,"duration",1,100_000_000)?;
+        let mut line = format!("note {} {} {} {}", tick,key,velocity,duration);
+        if row.get("bend").is_some() {
+            let curve = row.field("bend").ok_or("insert bend must be a contour string")?;
+            let _ = crate::pitch::Curve::read(curve)?;
+            line.push_str(" bend=");
+            line.push_str(curve);
+        }
+        if row.get("amp").is_some() {
+            let contour = row.field("amp").ok_or("insert amp must be a contour string")?;
+            let _ = crate::note_amp::Authored::read(contour, crate::pitch::progress)?;
+            line.push_str(" amp=");
+            line.push_str(contour);
+        }
+        out.push(InsertNote {tick,line});
+    }
+    // Stable: equal-time inserted notes retain caller order.
+    out.sort_by_key(|row| row.tick);
+    Ok(out)
+}
+
+fn append_insert(out: &mut String, note: &InsertNote, eol: &str) {
+    if !out.is_empty() && !out.ends_with('\n') { out.push_str(eol); }
+    out.push_str(&note.line);
+    out.push_str(eol);
+}
+
+fn patch_structure(text: &str, deleted: &[usize], inserted: &[InsertNote]) -> Check<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut next = 0;
+    let eol = if text.find('\n').map_or(false, |at| at > 0 && text.as_bytes()[at-1] == b'\r') {
+        "\r\n"
+    } else { "\n" };
+    for line in text.split_inclusive('\n') {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("note") {
+            let was = index;
+            index += 1;
+            if deleted.binary_search(&was).is_ok() { continue; }
+            let tick = words.next().and_then(|word| word.parse::<usize>().ok()).ok_or("invalid event tick")?;
+            // Existing notes precede new ones at equal times. Surviving text,
+            // expression fields and existing relative order stay untouched.
+            while let Some(note) = inserted.get(next).filter(|row| row.tick < tick) {
+                append_insert(&mut out,note,eol);
+                next += 1;
+            }
+        }
+        out.push_str(line);
+    }
+    for note in &inserted[next..] { append_insert(&mut out,note,eol); }
+    Ok(out)
+}
+
 #[unconfined]
 fn patch_events(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &Json) -> Check<String> {
-    if !file_open::scoped_name(name, ".norn") || !args.only(&["action","name","revision","edits"]) {
-        return Err("patch_events requires a .norn file, revision and edits");
+    if !file_open::scoped_name(name, ".norn") ||
+       !args.only(&["action","name","revision","edits","delete_indices","inserts"]) {
+        return Err("patch_events requires a .norn file, revision and typed note operations");
     }
-    let current = read(root, name, TEXT)?;
-    checked_revision(args, &current)?;
+    let current = read(root,name,TEXT)?;
+    checked_revision(args,&current)?;
     let text = source(&current)?;
     let original = crate::pattern::parse(text)?;
-    let edits = edits(args, original.notes.len())?;
-    let next = edit_text(text, &edits)?;
-    publish_pattern(root, scratch, name, &current, &next)?;
-    receipt(name, next.as_bytes(), &format!(",\"edited\":{}", edits.len()))
+    let count = original.notes.len();
+    let edits = edits(args,count)?;
+    let deleted = patch_deletes(args,count)?;
+    let inserted = patch_inserts(args)?;
+    let total = edits.len() + deleted.len() + inserted.len();
+    if total == 0 { return Err("patch_events requires at least one note operation"); }
+    if edits.iter().any(|row| deleted.binary_search(&row.index).is_ok()) {
+        return Err("cannot edit and delete the same original event");
+    }
+    let expected = count - deleted.len() + inserted.len();
+    if expected == 0 || expected > crate::audio::MAX_EVENTS {
+        return Err("patched pattern exceeds event budget or is empty");
+    }
+    let edited = if edits.is_empty() { String::new() } else { edit_text(text,&edits)? };
+    let updated = if edits.is_empty() { text } else { &edited };
+    let structural = !deleted.is_empty() || !inserted.is_empty();
+    let staged = if structural { patch_structure(updated,&deleted,&inserted)? } else { String::new() };
+    let next = if structural { &staged } else { updated };
+    publish_pattern(root,scratch,name,&current,next)?;
+    let extra = if structural {
+        format!(",\"edited\":{},\"deleted\":{},\"inserted\":{}",edits.len(),deleted.len(),inserted.len())
+    } else { format!(",\"edited\":{}",edits.len()) };
+    receipt(name,next.as_bytes(),&extra)
 }
 
 // Both typed mutations publish through the same existing staged rename.

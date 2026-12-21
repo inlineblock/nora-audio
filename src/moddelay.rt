@@ -82,19 +82,10 @@ impl Settings {
     }
 }
 
+// Integer-phase clock shared by this delay and the phaser. The sampler
+// can call it across any render block size without restarting phase.
 #[derive(Drop)]
-pub(crate) struct Processor {
-    ring: Vec<Frame>,
-    cursor: usize,
-    center: f64,
-    depth: f64,
-    peak: f64,
-    feedback: f64,
-    dry: f64,
-    wet: f64,
-    mix: f64,
-    automation: Option<Automation>,
-    frame: usize,
+pub(crate) struct Oscillator {
     phase: u32,
     cycle: u32,
     step: u32,
@@ -107,36 +98,19 @@ pub(crate) struct Processor {
     until_reset: u32,
 }
 
-impl Processor {
-    pub(crate) fn new(rate: u32, settings: &Settings) -> Result<Processor, &'static str> {
-        settings.validate(rate)?;
+impl Oscillator {
+    pub(crate) fn new(rate: u32, rate_mhz: u32, spread_deg: u32) -> Self {
         let cycle = rate * 1000;
-        let delta = fmul(TAU, fdiv(settings.rate_mhz as f64, cycle as f64));
-        let spread = fmul(TAU, fdiv(settings.spread_deg as f64, 360.0));
-        let feedback = fdiv(settings.feedback_milli as f64, 1000.0);
-        let mix = fdiv(settings.wet_milli as f64, 1000.0);
-        // The entire zero curve bypasses allocation. A zero segment in a
-        // nonzero curve must keep the delay clock, phase and feedback warm.
-        let length = if settings.active() { settings.ring_len(rate) } else { 0 };
-        let automation = if length == 0 { None } else if let Some(points) = settings.wet_curve.as_ref() {
-            Some(effects::scalar_automation(points, 1000, "moddelay wet curve values must be 0..1000")?)
-        } else { None };
-        let nominal = rate as f64;
-        let as_frames = |us: u32| fdiv(fmul(us as f64, nominal), 1_000_000.0);
-        Ok(Processor {
-            ring: vec![SILENCE; length], cursor: 0,
-            center: as_frames(settings.center_us), depth: as_frames(settings.depth_us),
-            peak: as_frames(settings.center_us + settings.depth_us),
-            feedback, dry: fsub(1.0, mix), wet: fmul(mix, fsub(1.0, feedback.abs())),
-            mix, automation, frame: 0,
-            phase: 0, cycle, step: settings.rate_mhz,
+        let delta = fmul(TAU, fdiv(rate_mhz as f64, cycle as f64));
+        let spread = fmul(TAU, fdiv(spread_deg as f64, 360.0));
+        Self {
+            phase: 0, cycle, step: rate_mhz,
             left_sin: 0.0, left_cos: 1.0, step_sin: delta.sin(), step_cos: delta.cos(),
             spread_sin: spread.sin(), spread_cos: spread.cos(), until_reset: 0,
-        })
+        }
     }
 
-    fn taps(&mut self) -> (f64, f64) {
-        if self.depth == 0.0 { return (self.center, self.center); }
+    pub(crate) fn next(&mut self) -> (f64,f64) {
         if self.until_reset == 0 {
             // Re-anchor against an exact sample-clock phase, every 128
             // frames regardless of renderer block size. This bounds drift
@@ -153,6 +127,52 @@ impl Processor {
         self.phase += self.step;
         if self.phase >= self.cycle { self.phase -= self.cycle; }
         self.until_reset -= 1;
+        (left,right)
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Processor {
+    ring: Vec<Frame>,
+    cursor: usize,
+    center: f64,
+    depth: f64,
+    peak: f64,
+    feedback: f64,
+    dry: f64,
+    wet: f64,
+    mix: f64,
+    automation: Option<Automation>,
+    frame: usize,
+    clock: Oscillator,
+}
+
+impl Processor {
+    pub(crate) fn new(rate: u32, settings: &Settings) -> Result<Processor, &'static str> {
+        settings.validate(rate)?;
+        let feedback = fdiv(settings.feedback_milli as f64, 1000.0);
+        let mix = fdiv(settings.wet_milli as f64, 1000.0);
+        // The entire zero curve bypasses allocation. A zero segment in a
+        // nonzero curve must keep the delay clock, phase and feedback warm.
+        let length = if settings.active() { settings.ring_len(rate) } else { 0 };
+        let automation = if length == 0 { None } else if let Some(points) = settings.wet_curve.as_ref() {
+            Some(effects::scalar_automation(points, 1000, "moddelay wet curve values must be 0..1000")?)
+        } else { None };
+        let nominal = rate as f64;
+        let as_frames = |us: u32| fdiv(fmul(us as f64, nominal), 1_000_000.0);
+        Ok(Processor {
+            ring: vec![SILENCE; length], cursor: 0,
+            center: as_frames(settings.center_us), depth: as_frames(settings.depth_us),
+            peak: as_frames(settings.center_us + settings.depth_us),
+            feedback, dry: fsub(1.0, mix), wet: fmul(mix, fsub(1.0, feedback.abs())),
+            mix, automation, frame: 0,
+            clock: Oscillator::new(rate,settings.rate_mhz,settings.spread_deg),
+        })
+    }
+
+    fn taps(&mut self) -> (f64, f64) {
+        if self.depth == 0.0 { return (self.center, self.center); }
+        let (left,right) = self.clock.next();
         let position = |signal: f64| fadd(self.center, fmul(signal, self.depth)).max(1.0).min(self.peak);
         (position(left), position(right))
     }

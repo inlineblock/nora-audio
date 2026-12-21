@@ -12,9 +12,9 @@ import wave
 exe=Path(os.environ["NORA"]).resolve()
 
 def sha(p):
-    digest=hashlib.sha256()
-    with p.open("rb") as f:
-        for block in iter(lambda:f.read(128*1024),b""):
+    digest = hashlib.sha256()
+    with p.open("rb") as stream:
+        for block in iter(lambda: stream.read(128 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
 
@@ -70,8 +70,13 @@ with tempfile.TemporaryDirectory(prefix="nora-instrument-capacity-") as td:
     assert pg["zone_count"]==257 and len(pg["zones"])==8 and pg["next_offset"]==8
     full_count=0
     fetched=[]
+    revision=None
     while full_count<352:
-        page,nbytes=rpc(assets,out,"inspect",dict(asset="Piano.nori",offset=full_count,limit=64))
+        opts=dict(asset="Piano.nori",offset=full_count,limit=64)
+        if revision is not None:opts["revision"]=revision
+        page,nbytes=rpc(assets,out,"inspect",opts)
+        if revision is None:revision=page["revision"]
+        assert page["revision"]==revision and page["bytes"]==len(full.encode())
         assert page["zone_count"]==352 and nbytes<17*1024
         fetched+=page["zones"]
         full_count+=len(page["zones"])
@@ -92,7 +97,8 @@ with tempfile.TemporaryDirectory(prefix="nora-instrument-capacity-") as td:
         "".join(f"zone 64 64 64 {v} {v} {files[v%4]}\n" for v in range(127,0,-1))+
         f"zone 127 127 127 127 127 {files[3]}\n")
     (assets/sparse_name).write_text(sparse)
-    pgs,sz=rpc(assets,out,"inspect",dict(asset=sparse_name,offset=127,limit=64))
+    head,_=rpc(assets,out,"inspect",dict(asset=sparse_name,limit=1))
+    pgs,sz=rpc(assets,out,"inspect",dict(asset=sparse_name,offset=127,limit=64,revision=head["revision"]))
     assert pgs["zone_count"]==129 and len(pgs["zones"])==2 and pgs["next_offset"] is None
     assert pgs["zones"][-1]["keys"]==[127,127] and sz<2048
     parts="mix 48000 10000\ninstrument S SparseBounds.nori\n"

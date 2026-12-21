@@ -87,7 +87,7 @@ struct FilterMemory {
 
 const REST: FilterMemory = FilterMemory { z1: 0.0, z2: 0.0 };
 
-struct Biquad {
+pub(crate) struct Biquad {
     sample_rate: u32,
     b: [f64; 3],
     a: [f64; 2],
@@ -95,6 +95,16 @@ struct Biquad {
 }
 
 impl Biquad {
+    pub(crate) fn first_allpass(sample_rate: u32) -> Self {
+        Self { sample_rate, b: [0.0,1.0,0.0], a: [0.0,0.0], memories: [REST; 2] }
+    }
+
+    pub(crate) fn capture_allpass(&mut self, channel: usize, input: f64, pole: f64) -> f64 {
+        self.a[0] = pole;
+        self.b[0] = pole;
+        self.capture(channel,input)
+    }
+
     fn capture(&mut self, channel: usize, input: f64) -> f64 {
         let memory = &mut self.memories[channel];
         let output = fadd(fmul(input, self.b[0]), memory.z1);

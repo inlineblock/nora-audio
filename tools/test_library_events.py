@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix="nora-event-check-") as tmp:
                      ([{"index":0,"velocity":100},{"index":0,"key":49}], "duplicate"),
                      ([{"index":0,"velocity":100},{"index":1,"tick":800}], "time order"),
                      ([{"index":0,"arbitrary":100}],"unexpected"),
-                     ([{"index":0,"velocity":100}]*33,"1..32")]:
+                     ([{"index":0,"velocity":100}]*33,"original event count")]:
         bad(call(root,outputs,action="patch_events",name="One.norn",revision=rev,edits=rows),err)
         assert (root/"One.norn").read_bytes()==exact
     (root/"Link.norn").symlink_to(root/"One.norn")

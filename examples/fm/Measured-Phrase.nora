@@ -1,0 +1,5 @@
+mix 48000 108000
+instrument bell Glass-Mallet.nori
+note bell 0 60 100 duration=48000
+note bell 30600 65 74 duration=25000
+note bell 60400 67 96 duration=36000 bend=0:0,40:0,75:-115,100:-115
