@@ -46,11 +46,10 @@ audio frame stream is decoded per load; crop controls are not compressed seeks.
 Verify with NORA=/path/to/nora python3 tools/test_flac.py and tools/test_mcp_flac.py. FFmpeg is used only
 to encode independent reference fixtures and check manually authored frames.
 No FFmpeg, libFLAC or decompression subprocess runs in production.
-Portable projections are not compiled native Rattle.
 
 Local inputs are opened nonblocking before inspecting the returned descriptor;
 a named pipe cannot make the reader block awaiting a writer. The CLI accepts a
 link to a regular file; scoped MCP paths continue to reject links during open.
 The kernel flag values are selected using the standard library target
-OS and architecture, including macOS projections without any flag rewrites.
-Native Rattle itself still targets x86-64 Linux.
+OS and architecture. Supported native builds use the same source-level flag
+selection on Linux x86-64 and Apple Silicon.

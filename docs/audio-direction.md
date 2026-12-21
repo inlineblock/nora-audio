@@ -13,7 +13,7 @@ with provenance, licensing, source hash and channel layout.
   and export to a game engine.
 - Compressed preview/delivery: MP3, AAC and Opus as supported by the recipient.
   Provide compact playable previews instead of embedding PCM bytes in JSON.
-- Implement codecs natively in Rattle or explicitly separate an optional
+- Implement codecs in the Rust engine or explicitly separate an optional
   interchange boundary. No pretending an unimplemented codec is supported.
   Never silently replace the original with a lossy transcode.
 
@@ -44,8 +44,8 @@ operations, with concise structured results and scoped assets:
 - Stereo balance distinct from equal-power mono panning; later distance,
   occlusion, impulse responses/reverb, spatial audio.
 - Audio graph parsing/compilation once, bounded-block rendering, reuse decoded
-  clips and filter coefficients, deterministic cache keys, SIMD wherever
-  Rattle supports it, no per-sample allocation/JSON.
+  clips and filter coefficients, deterministic cache keys, measured opportunities for SIMD, and no
+  per-sample allocation or JSON.
 - Marker-aligned auditions must match slices of full renders: filter state,
   reverb tails and preroll are real requirements, not approximations.
 

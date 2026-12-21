@@ -86,11 +86,10 @@ Run the contract test with NORA=/path/to/compiled/nora python3
 tools/test_mcp.py, and NORA=/path/to/compiled/nora python3
 tools/test_mcp_preview.py. The preview contract checks 12 concurrent jobs,
 including competing aliases, exact returned PCM, restart, scope, and limit
-guards. The Python harness is test-only; protocol and DSP production source
-are Rattle. These checks passed in a portable Rust compatibility projection;
-native Rattle compilation and real MCP client audio playback remain unverified.
-The combined projection also passed blind A/B onset detection (125 ms) and a
-32-variant render sharing one 11.52 MB recording. Binary audio belongs in MCP
+guards. The Python harness is test-only; the protocol and DSP are implemented
+in the native Rust executable. The earlier test receipt also recorded blind
+A/B onset detection (125 ms) and a 32-variant render sharing one 11.52 MB
+recording. Client audio playback still depends on the MCP host. Binary audio belongs in MCP
 audio content blocks, not text or a JSON metadata field.
 
 ## Check a recipe without rendering

@@ -42,4 +42,5 @@ A reused `.norp` indexed pack shares the same wire format. Pattern page edits
 carry the read revision; archive snapshots and imports share the resource
 library's exclusive-writer handshake with active pattern edits.
 
-The portable builds compile a Rust projection of the checked-in Rattle source. They do not validate direct Rattle compilation.
+Linux and Apple Silicon builds compile the checked-in Rust source directly.
+They use the same streaming plan and renderer.

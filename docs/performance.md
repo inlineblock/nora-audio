@@ -44,7 +44,7 @@ Rust compatibility harness was rebuilt with optimization and overflow checks.
 For this check only, Rattle annotations were stripped, finite arithmetic and
 casts were mapped to Rust f64 operations, RefPath mapped to &Path, and the
 Linux no-follow/nonblocking flags mapped to their macOS equivalents. The
-repository contains no Rust implementation. Both production paths remain Rattle.
+repository at that historical checkpoint still kept its production source in Rattle.
 
 All PCM/selftest assertions, MCP initialization/discovery/inspect/eval,
 exact WAV readback, overwrite protection, symlink and traversal rejection,
@@ -62,7 +62,7 @@ of the combined Rattle source passed selftest, SRC, exact crop/loop/crossfade,
 fractional-mix and SRC-headroom witnesses, scoped MCP audio, 12 concurrent
 publishes, 32-variant batch and cache/IO guard tests. The step response reached
 40,437 PCM units internally and half gain yielded 20,218 without clipping.
-Native Rattle has not yet been compiled.
+Direct Rattle compilation was not tested for that historical receipt.
 
 Matched warm MCP benchmark (seven alternating pairs, Mac, 32 × 1.5 s
 48 kHz stereo previews trimmed from one 60 s recording):

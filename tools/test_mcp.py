@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box Nora MCP integration. Set NORA to the freshly built Rattle binary."""
+"""Black-box Nora MCP integration. Set NORA to the freshly built Nora executable."""
 import json
 import os
 from pathlib import Path

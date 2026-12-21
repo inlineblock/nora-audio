@@ -127,7 +127,7 @@ def run(binary,root,require_named=False):
     reference_only=binary_digest==REFERENCE_ELF
     facts={"reference_source":REFERENCE_SOURCE,"binary_sha256":binary_digest,
            "matches_reference_elf":reference_only,
-           "scope":"Stdio MCP on original synthetic notes; no direct Rattle or hardware performance claim",
+           "scope":"Stdio MCP on original synthetic notes; not a hardware performance benchmark",
            "practical_failures":{}}
     with session(binary,assets,output,False,"fresh-read-only",trace) as c:
         tools=result(c.method("tools/list","discover"))["tools"]

@@ -28,9 +28,11 @@ def main():
     report = json.loads(args.report.read_text())
     engines = report["engines"]
     ffmpeg = engines["ffmpeg"]["cases"]
-    nora = engines["nora_portable_projection"]["cases"]
+    historical = "nora_native_rust" not in engines
+    nora = engines["nora_portable_projection" if historical else "nora_native_rust"]["cases"]
+    nora_label = "Nora historical projection" if historical else "Nora native Rust"
     fig, axes = plt.subplots(1, 2, figsize=(13, 5), layout="constrained")
-    fig.suptitle("Nora on Linux · portable projection", fontsize=19, fontweight="bold")
+    fig.suptitle(nora_label + " · Linux", fontsize=19, fontweight="bold")
     metrics = (
         ("Median elapsed time", median_elapsed_ms, "Milliseconds"),
         ("Median peak process RAM", median_peak_mib, "MiB"),
@@ -40,7 +42,7 @@ def main():
         grouped_bars(
             ax, LABELS, [metric(ffmpeg[c]) for c in CASES],
             [metric(nora[c]) for c in CASES],
-            unit + " · lower is better", "FFmpeg", "Nora portable",
+            unit + " · lower is better", "FFmpeg", nora_label,
             lambda value: f"{value:.2f}",
         )
     args.output.parent.mkdir(parents=True, exist_ok=True)

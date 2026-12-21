@@ -1,9 +1,9 @@
 # Apple Silicon Metal experiments (benchmark only)
 
 These are two controlled tests on an Apple M4 Max (arm64, macOS 26.6.2,
-Apple Swift 6.4.4, SDK 27.3). The shipped Nora implementation and its DSP
-remain Rattle. None of the Swift, Metal shading language, Python, or Rust
-projection below is linked into Nora or called by its CLI/MCP server.
+Apple Swift 6.4.4, SDK 27.3). The recorded comparisons are historical.
+The Swift, Metal shading language, Python coordinator, and benchmark host
+below are not linked into production Nora or called by its CLI/MCP server.
 
 ## Short editing, bulk variants, direct FIR
 
@@ -84,13 +84,13 @@ Float64, or PCM24 bit-equivalence. See [raw tail results](results/m4max-york-tai
   by 3.69× fresh and 5.17× with the IR already resident. Smaller cases
   did not show that advantage. Do not use those ratios to sell a streaming
   accelerator or native Nora speed.
-- [Upstream Rattle](https://github.com/anthropics/rattle) targets x86-64 Linux,
-  and Nora declares that target. A true all-Rattle Metal backend would require
-  verified Darwin/ARM64 host support, Metal bindings and a GPU kernel
-  code-generation route. A companion Swift/MSL backend would relax the
-  all-Rattle production constraint and is not part of this work.
+- Production Nora uses the native CPU renderer. A Metal backend is not a
+  feature of this checkout; these standalone benchmark harnesses do not add one.
 
 ## Reproduce
+
+The current harness copies the canonical Rust modules without transforming
+source. Do not assume a new run reproduces the historical numbers below.
 
 Requirements: Apple Silicon with access to its Metal GPU, Xcode tools,
 Python, and for the full tail comparison, FFmpeg, Rust, NumPy and SciPy.

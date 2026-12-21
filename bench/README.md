@@ -15,10 +15,10 @@ a tiny C launch helper in the temporary benchmark directory; use an installed
 `cc` or set `CC`. This is benchmark tooling, not part of Nora.
 
 ```sh
-python3 bench/compare.py --portable ./nora --json nora-bench.json
+python3 bench/compare.py --nora ./nora --json nora-bench.json
 python3 bench/compare.py --table-from nora-bench.json
 # Optional: use the first 2 seconds of your private 48 kHz PCM16 stereo clip.
-python3 bench/compare.py --portable ./nora --recording /path/to/recording.wav
+python3 bench/compare.py --nora ./nora --recording /path/to/recording.wav
 ```
 
 The generated fixtures are deterministic, include no licensed content, and

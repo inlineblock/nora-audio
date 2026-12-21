@@ -12,7 +12,7 @@ nora eval tackle.nora --out tackle-preview.wav
 nora eval tackle.nora --out tackle-game.wav --channels 1
 nora eval tackle.nora --out tackle-master.wav --format pcm24
 nora eval tackle.nora --out tackle-headroom.wav --format float32 --channels 1
-python3 tools/test_masters.py --nora bazel-bin/nora --ffmpeg /path/to/ffmpeg
+python3 tools/test_masters.py --nora ./nora --ffmpeg /path/to/ffmpeg
 ```
 
 - **PCM24** exports signed packed samples with one final round/clip. It

@@ -203,7 +203,7 @@ export function parse(source) {
 }
 
 function transition(points,dir,a,b) {
-  // Same fixed-point smooth step applied at the knots as routing.rt.
+  // Same fixed-point smooth step applied at the knots as routing.rs.
   const q=1048576;
   return points.map(([f,g])=>{
     const t=Math.max(0,Math.min(q,Math.floor((f-a)*q/(b-a))));

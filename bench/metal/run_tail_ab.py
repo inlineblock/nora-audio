@@ -111,7 +111,7 @@ def main():
     dry[12311:50291] = 0.0
     report = {
         "architecture":platform.machine(),"macos":platform.mac_ver()[0],"numpy":np.__version__,
-        "scipy":scipy.__version__,"rattle_status":"portable CPU source projection only",
+        "scipy":scipy.__version__,"nora_cpu_path":"separate harness using exact Nora Rust modules",
         "preprocessing":"Same exact normalized stereo measured samples, no taper or renormalization. GPU and SciPy architecture runs quantize input and IR to float32 before FFT.",
         "impulse_wav_sha256":ir_hash,"dry_stereo_f64_sha256":digest(dry.tobytes()),
         "sample_rate":48000,"dry_frames":len(dry),"repeats":args.repeats,"cases":[],

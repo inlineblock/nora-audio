@@ -30,9 +30,8 @@ explicit note duration shortens a voice and fades the end, not the attack.
 
 Only one voice row is allowed in a generator instrument; do not mix a voice
 with recorded zones. Existing recorded maps are unchanged. Use another
-instrument alias to layer a synth and a sampled note. Direct native Rattle
-compilation is not established; use the existing portable projection to
-verify on a supported host.
+instrument alias to layer a synth and a sampled note. Verify it with a
+native Nora build on a supported Linux or Apple Silicon host.
 
 | Setting | Range | Default |
 |---|---|---|

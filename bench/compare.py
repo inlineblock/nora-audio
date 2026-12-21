@@ -580,8 +580,7 @@ ENCODER = None
 def main():
     global ENCODER, RSS_LAUNCHER
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--nora", type=Path, help="compiled native Rattle binary")
-    p.add_argument("--portable", type=Path, help="portable projection, explicitly not Nora performance")
+    p.add_argument("--nora", type=Path, help="compiled Nora Rust executable")
     p.add_argument("--recording", type=Path, help="local stereo 48 kHz PCM16 WAV; not copied into report")
     p.add_argument("--seconds", type=int, default=2, choices=range(1, 6))
     p.add_argument("--repeats", type=int, default=3, choices=range(1, 8))
@@ -597,8 +596,6 @@ def main():
     if args.table_from:
         print(as_markdown(json.loads(args.table_from.read_text())))
         return
-    if args.nora and args.portable and args.nora.resolve() == args.portable.resolve():
-        p.error("native and portable paths must be distinct")
     # tiktoken may download encoding tables. Only try when the caller asks.
     if args.count_tokens:
         try:
@@ -608,9 +605,7 @@ def main():
             pass
     installed = {name: shutil.which(name) for name in TOOLS}
     if args.nora:
-        installed["nora_native_rattle"] = str(args.nora.resolve())
-    if args.portable:
-        installed["nora_portable_projection"] = str(args.portable.resolve())
+        installed["nora_native_rust"] = str(args.nora.resolve())
     if hasattr(os, "sched_getaffinity"):
         cpus = len(os.sched_getaffinity(0))
     else:
@@ -621,7 +616,7 @@ def main():
                 context_unit=ENCODER.name if ENCODER else "UTF-8 bytes and characters, not tokens",
                 engines={}, unavailable=[name for name, path in installed.items() if not path])
     if not args.nora:
-        info["unavailable"].append("nora_native_rattle (binary not provided)")
+        info["unavailable"].append("nora_native_rust (binary not provided)")
     with tempfile.TemporaryDirectory(prefix="nora-bench-") as root:
         directory = Path(root).resolve()
         if sys.platform == "linux":

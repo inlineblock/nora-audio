@@ -1,4 +1,20 @@
 {
+  "canonical_source": {
+    "source_language": "Rust (edition 2021)",
+    "entrypoint": "src/main.rs",
+    "native_modules": 47,
+    "build": "Direct rustc, standard library only. No Cargo dependency graph or source adapter.",
+    "scope": "Current source layout. Historical records preserve their original source/build evidence; the last two records describe separately verified direct-source builds.",
+    "supported_build_targets": [
+      "x86_64-unknown-linux-musl",
+      "aarch64-apple-darwin"
+    ],
+    "non_runtime_tools": [
+      "Python fixtures and benchmarks",
+      "optional reference codecs",
+      "separate Studio and Metal tooling"
+    ]
+  },
   "public_reference": {
     "app_manifest": "No Nora Cargo.toml or Cargo.lock in inspected tree.",
     "native_units": 47,
@@ -282,6 +298,116 @@
         "selftest_exit": 0,
         "generated_source_admission_exit": 0,
         "generated_source_admission_stdout_sha256": "e6fb82d673bc94932dbb8e8625548d4fbb4f8e18c5f227198ae9df4a6dc5ae96"
+      }
+    },
+    {
+      "target": "x86_64-unknown-linux-musl",
+      "evidence_kind": "Source-built direct Rust on Linux x86-64. Not an installed, signed, or published release package.",
+      "runtime_inputs": {
+        "canonical_runtime_sources": 47,
+        "compiled_source_tree_before_inventory_note": "ea735ec08e102062a297ab3f5ac846d0ec68785a",
+        "source_layout": "Direct src/*.rs; no generated source projection.",
+        "compiler_input_seal_sha256": "e3ff3a926ad679629d20e36eafc40d1bde5bc1c4b4e96ac5daa9014904e49044",
+        "wrapper": "tools/portable/build.sh"
+      },
+      "artifact": {
+        "sha256": "c151484748c3c3de042ff0a123af57790602a85194182c23bdbdea5d14932c75",
+        "bytes": 3244048
+      },
+      "build": {
+        "compiler": "rustc 1.88.0",
+        "linker": "rust-lld from the installed compiler distribution",
+        "one_link": true,
+        "automatic_install": false
+      },
+      "elf_observed": {
+        "static_pie": true,
+        "dt_needed": [],
+        "pt_interp": null,
+        "dt_rpath": null,
+        "dt_runpath": null,
+        "gnu_stack_executable": false,
+        "gnu_relro": true,
+        "bind_now": true
+      },
+      "same_build_link": {
+        "map_sha256": "f1ae20ea41dbab765a26fc1d589ecdf2dd75a35174421d3fef6ddf5330abf109",
+        "why_extract_sha256": "8b376cc247ac939475a9195df912e678d27befeb7dbd08a6ffe9f52a14a74961",
+        "archive_families": [
+          "libaddr2line.rlib",
+          "libadler2.rlib",
+          "liballoc.rlib",
+          "libc.a",
+          "libcompiler_builtins.rlib",
+          "libcore.rlib",
+          "libgimli.rlib",
+          "libmemchr.rlib",
+          "libminiz_oxide.rlib",
+          "libobject.rlib",
+          "libpanic_unwind.rlib",
+          "librustc_demangle.rlib",
+          "libstd.rlib",
+          "libunwind.a"
+        ],
+        "positive_direct_startup_objects": [
+          "crtbeginS.o",
+          "crti.o",
+          "crtn.o",
+          "rcrt1.o"
+        ],
+        "physical_archive_members_selected": 327,
+        "physical_archive_members_with_attributed_retained_sections": 190,
+        "audited_families_and_member_sets_match_hardening_build": true,
+        "scope": "Same observed selected/retained family and member sets, not a complete SBOM or offered-input inventory."
+      },
+      "notice_reconciliation": {
+        "notice_source_text_hashes_verified": 24,
+        "reviewed_notice_ledger_sha256": "11381832aca309d83087d5878763791eed498e2c575cc21b482dcf180575f9a3",
+        "reviewed_notice_summary_sha256": "75bfa567440633d7e97ee74b552652b83ff01f2c2fea7bbb6549527fdcae55b4",
+        "scope": "The same reviewed notices apply to these observed components. No claim about an assembled download."
+      },
+      "verification": {
+        "generated_and_scoped_inherited_cases_passed": 39,
+        "distinct_public_cold_edition_renders_passed": 2,
+        "excluded_inherited_cases": 49,
+        "regenerated_public_wav_sha256": "6dd6de2a360d4767e7f2723fce781700d428e2a602436072f94f39aad82a4637",
+        "no_clobber_confirmed": true
+      }
+    },
+    {
+      "target": "aarch64-apple-darwin",
+      "evidence_kind": "Source-built direct Rust on a local Apple Silicon macOS test host. No distributed or notarized Mac binary.",
+      "runtime_inputs": {
+        "canonical_runtime_sources": 47,
+        "compiled_source_tree_before_inventory_note": "ea735ec08e102062a297ab3f5ac846d0ec68785a",
+        "source_layout": "Direct src/*.rs; no generated source projection.",
+        "checked_input_ledger_sha256": "018869327ac84cc96dfd291d37cb561a79632aedf65fdc51db28b02469c093c3",
+        "wrapper": "tools/portable/build_macos.sh"
+      },
+      "artifact": {
+        "sha256": "40e15971c19c346a28f57e72b1a760ba0b6aab6723c76671507ba3552dc9cdb6",
+        "bytes": 2605792
+      },
+      "build": {
+        "compiler": "rustc 1.99.1 as observed on the source-build host",
+        "linker": "Apple SDK/linker",
+        "automatic_install": false
+      },
+      "macho_observed": {
+        "direct_dylib_paths": [
+          "/usr/lib/libSystem.B.dylib"
+        ],
+        "local_ad_hoc_verified": true,
+        "publisher_signature_verified": false,
+        "notarization_verified": false,
+        "static_archive_member_audit": false
+      },
+      "verification": {
+        "selftest_exit": 0,
+        "generated_source_admission_exit": 0,
+        "public_cold_replay_exit": 0,
+        "regenerated_public_wav_sha256": "6dd6de2a360d4767e7f2723fce781700d428e2a602436072f94f39aad82a4637",
+        "no_clobber_confirmed": true
       }
     }
   ]

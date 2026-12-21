@@ -52,7 +52,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     engines = report["engines"]
     ffmpeg = engines["ffmpeg"]["cases"]
-    portable = engines["nora_portable_projection"]
+    historical = "nora_native_rust" not in engines
+    portable = engines["nora_portable_projection" if historical else "nora_native_rust"]
+    nora_label = "Nora portable projection (historical)" if historical else "Nora native Rust"
     expressions = report["authored_request_expressions_not_measured"]
 
     plt.rcParams.update({"font.size": 11, "font.family": "DejaVu Sans",
@@ -86,7 +88,7 @@ def main():
     plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(8.4, 4.4), layout="constrained")
-    fig.suptitle("Equivalent audio work · portable benchmark", fontsize=19, fontweight="bold")
+    fig.suptitle("Equivalent audio work · measured benchmark", fontsize=19, fontweight="bold")
     ax.set_title("Apple Silicon · 1-second inputs · 3 repeat runs · quality gates passed",
                  fontsize=10, pad=15, color=BASELINE)
     grouped_bars(
@@ -94,7 +96,7 @@ def main():
         [ffmpeg[c]["repeated_fresh_process_median_ms"] for c in CASES],
         [portable["cases"][c]["repeated_fresh_process_median_ms"] for c in CASES],
         "Median elapsed milliseconds · lower is better",
-        "FFmpeg (SWR resample)", "Nora portable projection (not native Rattle)",
+        "FFmpeg (SWR resample)", nora_label,
         lambda v: f"{v:.2f}")
     fig.savefig(args.output / "matched-timing.png", dpi=160)
     plt.close(fig)
@@ -113,7 +115,7 @@ def main():
         [peak_mib(ffmpeg[c]) for c in CASES],
         [peak_mib(portable["cases"][c]) for c in CASES],
         "Peak resident memory (MiB) · lower is better",
-        "FFmpeg (SWR resample)", "Nora portable projection (not native Rattle)",
+        "FFmpeg (SWR resample)", nora_label,
         lambda v: f"{v:.2f}")
     fig.savefig(args.output / "matched-memory.png", dpi=160)
     plt.close(fig)

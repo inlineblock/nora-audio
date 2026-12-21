@@ -1,5 +1,4 @@
-// Benchmark host only. The convolver module is a portable projection of
-// Nora's Rattle source, not a native Rattle executable.
+// Benchmark host only. Uses exact Nora Rust modules, not the Nora CLI executable.
 mod acoustics;
 mod audio;
 mod effects;

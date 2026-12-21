@@ -1,9 +1,8 @@
 # Nora
 
 An agent-first, headless audio studio for building, editing and rendering
-repeatable sound and music projects. Nora is authored in Rattle; the supported
-preview is an optimized Rust projection. Direct Rattle compiler performance
-is not verified.
+repeatable sound and music projects. Nora’s native engine is written in Rust,
+with builds for Linux x86-64 and Apple Silicon.
 
 ## Start here
 
@@ -101,15 +100,15 @@ than 32 separate calls, with byte-identical PCM.
 
 ![Matched peak resident memory comparison](bench/results/figures/matched-memory.png)
 
-The portable projection also uses **80–83% less peak process RAM** (2.84–3.22 MiB
+The historical Rust projection also used **80–83% less peak process RAM** (2.84–3.22 MiB
 versus 16.05–17.11 MiB); these are individual-process peaks, not total system or
 parallel worker memory. On a separate 20-second, eight-bus portable render,
 lazy allocation and last-use release reduced peak RSS from 139.73 to 66.41 MiB
 (52.5%) with identical output and 8.2% lower median elapsed time. See the
 [graph memory benchmark](docs/performance.md).
 
-The timing and memory graphs are of a **portable source projection**, not native Rattle
-performance. Token counts use `o200k_base` and exclude billing, full prompt
+These timing and memory graphs describe the earlier Rust projection at the
+measured source revision, not a fresh benchmark of this checkout. Token counts use `o200k_base` and exclude billing, full prompt
 context and binary audio. See the [benchmark methods and raw results](bench/README.md).
 
 On an independent **x86-64 Linux** cloud run, the exact source at `71745e7`
@@ -119,13 +118,13 @@ versus FFmpeg's 155.05–190.31 ms, and repeated median peak process RAM
 was 3.90–3.93 MiB versus 35.06–35.54 MiB. All audio quality gates passed.
 The Linux RSS launcher isolates each child from the Python harness's inherited
 memory high-water mark. [Raw Linux result](bench/results/linux/71745e7-x86_64.json).
-This is a platform-specific portable measurement, not native Rattle performance.
+This is a platform-specific historical measurement.
 
 ![Matched Linux elapsed-time and peak RAM comparison](bench/results/linux/71745e7-x86_64.svg)
 
 An [independent Apple Metal experiment](bench/metal/README.md) compares CPU and GPU
 with identical samples: short mixes stay on CPU, while long offline convolution
-can benefit from Metal. These are Swift/Metal benchmark results, not native Rattle.
+can benefit from Metal. These are separate Swift/Metal benchmarks, not measurements of the Nora runtime.
 
 ![M4 Max direct DSP CPU and Metal comparison](bench/metal/results/m4max-dsp.svg)
 
@@ -157,7 +156,7 @@ Build current source or unpack the historical Linux x86-64 binary beside its mat
     python3 examples/make_demo.py
     ./nora eval examples/demo.nora --out demo-v1.wav --channels 1
 
-The executable needs no Python, FFmpeg, Rust compiler or Rattle toolchain at runtime. Python generates the demo input only. [Install, verify and build](docs/install.md).
+The executable needs no Python, FFmpeg, or Rust compiler at runtime. Python generates the demo input only. [Install, verify and build](docs/install.md).
 
 The first slice reads real WAV recordings, arranges them on an exact sample clock,
 balances stereo, applies gain and fades, sums into wide accumulators and emits a
@@ -175,7 +174,7 @@ Outputs must be new files, so iteration cannot accidentally erase source recordi
 
 ## Direction
 
-- Rattle-authored DSP, parsing, rendering, batch orchestration, analysis and MCP.
+- Rust DSP, parsing, rendering, batch orchestration, analysis and MCP.
 - Source-controlled, editable recipes and repeatable A/B runs.
 - Recorded Foley, crowd, ambience and voices; procedural techniques augment reality,
   not replace it with synthetic noises.
@@ -192,7 +191,7 @@ See [performance contract and first portable comparison](docs/performance.md),
 
 See [the reproducible comparison suite](bench/README.md),
 [sample-clock editing](docs/timeline.md), and [render cache](docs/render-cache.md).
-Nora's Rattle production source implements Q20 mixing, bandlimited source-rate
+Nora's native Rust engine implements Q20 mixing, bandlimited source-rate
 conversion, edits/loops/crossfades, reusable render sessions, immutable artifacts,
 bounded sample-exact MCP audio previews and level-matched A/B plus batch
 rendering. Scoped asset discovery, typed parameter sweeps, warm Q20 conversion
@@ -206,7 +205,7 @@ sweeps and seekable four-second deferred WAV auditions. Inline preview
 size remains capped. Measured convolution, fractional delay and spatial panning
 are integrated into recipe buses with portable numerical tests.
 Independent processes can render the same input recordings without
-overwriting one another. The current runtime and benchmark receipts use the Rust projection; they do not claim direct Rattle compiler validation.
+overwriting one another. The current build compiles the checked-in Rust source directly. Benchmark receipts identify the executables and source revisions actually measured.
 
 See [MCP discovery and sweeps](docs/mcp-discovery-sweeps.md), [meters](docs/analysis.md),
 [effect primitives](docs/effects.md), and [bus routing](docs/bus-graph.md).
