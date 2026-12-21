@@ -51,11 +51,15 @@ A .nora is editable source. An indexed .norie can carry it, the resources,
 notes and the exact rendered WAV. Use these nora_library actions on a build
 that advertises both named recipes and inline archive manifests:
 
-1. After nora_eval returns a handle, call
+1. Use a render of the version you are sharing. If you edited the pattern
+   or changed any other input after your last render, call nora_preflight
+   and nora_eval again with {"recipe_file":"Session.nora"}. Keep the inputs
+   unchanged through packaging. If nothing changed, reuse the existing render.
+2. Use structuredContent.handle from that render:
    `{"action":"create","name":"Master.wav","artifact":"<returned handle>"}`
-   to copy that WAV into the asset root. Do not pass its output basename or
-   a host path. The published render stays untouched.
-2. Call archive_create with the target project filename and manifest text.
+   This copies the WAV into the asset root. Do not pass its filename or a
+   host path. The published render stays untouched.
+3. Call archive_create with the target project filename and manifest text.
    For the assets in the preceding example:
 
        {"action":"archive_create","name":"Session.norie","text":"project 2 Session 1.0.0 Session.nora master=Master.wav\ninstrument Ember.nori\npattern Guide.norn\nmaster Master.wav CC0-1.0 Original generated quickstart performance | creator=Nora quickstart fixture\nsong Session.nora\n"}
@@ -64,9 +68,11 @@ that advertises both named recipes and inline archive manifests:
    origin for audio you include, never copy the example's credit as yours. To include project notes, create the Markdown resource and
    declare it in the manifest. List member rows by ASCII-folded basename.
    Use either inline text or a scoped manifest file, not both.
-3. Send the complete indexed archive. A recipient can import it into a fresh
-   asset root and start another server scoped to the installed directory.
-   Run nora_eval with the installed Session.nora to reproduce the mix.
+4. Before sharing a Nora-generated master, run the
+   [cold master check](verify-generated-master.md). Packaging accepts supplied
+   audio and does not check whether it matches the current score. Share the
+   complete indexed archive; the recipient can import it into a fresh asset
+   root and render the installed Session.nora by name.
 
 The [archive API](indexed-archives.md) documents the manifest and versioning.
 The [full project round trip](clock-study-quickstart.md) provides an original
