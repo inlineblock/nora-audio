@@ -1,0 +1,288 @@
+{
+  "public_reference": {
+    "app_manifest": "No Nora Cargo.toml or Cargo.lock in inspected tree.",
+    "native_units": 47,
+    "project_build": {
+      "native_code": "No Rust Cargo crate graph, first-party C/C++ application glue or downloaded project dependencies in the audited portable build.",
+      "native_media": "In-tree RIFF/WAV, FLAC ingest, and indexed Nora container readers; no FFmpeg, SoX or hosted service needed by this engine.",
+      "optional_only": [
+        "Direct Rattle/Bazel uses an external compatible local Rattle checkout and its standard library; not in the validated portable build.",
+        "FFmpeg and SoX are reference/benchmark tools. Optional tooling may use other packages.",
+        "Studio uses a separate browser/JavaScript path; scoped out."
+      ],
+      "projection": "tools/portable/project_linux.py; checked-in 24-line Python standard-library adapter; produces Rust source",
+      "rust_edition": "2021",
+      "source_language": "Rattle-form .rt"
+    },
+    "repository": "https://github.com/inlineblock/nora-audio",
+    "source_commit": "ccc8b96faa7e92ee7241eb0259a76686728887ce",
+    "source_tree": "151599379d2ddc463e3a101315eaca86aee2e6bd"
+  },
+  "schema_version": 1,
+  "scope": "Observed native dependency inventory; not a complete SBOM, signing attestation, vulnerability certification, or packaging commitment.",
+  "source_links": {
+    "nora_build": "https://github.com/inlineblock/nora-audio/blob/ccc8b96faa7e92ee7241eb0259a76686728887ce/docs/install.md",
+    "nora_notices": "https://github.com/inlineblock/nora-audio/blob/ccc8b96faa7e92ee7241eb0259a76686728887ce/docs/third-party-notices-release-check.md",
+    "rust_musl_build": "https://github.com/rust-lang/rust/blob/1.88.0/src/ci/docker/scripts/musl.sh",
+    "rust_signatures": "https://forge.rust-lang.org/infra/other-installation-methods.html",
+    "rust_std_lock": "https://github.com/rust-lang/rust/blob/1.88.0/library/Cargo.lock",
+    "rust_std_manifest": "https://github.com/rust-lang/rust/blob/1.88.0/library/std/Cargo.toml"
+  },
+  "targets": [
+    {
+      "artifact": {
+        "bytes": 3239136,
+        "sha256": "6ad67e956c2ed6f6ff6b329438faaa799af37120b2a96362a2402ac07eeac733"
+      },
+      "build": {
+        "compiler": "rustc 1.88.0",
+        "crt_static": true,
+        "host_only_shared_libraries_observed": [
+          "libLLVM.so.20.1-rust-1.88.0-stable",
+          "librustc_driver-277627f6f3b9f29c.so",
+          "libc.so.6",
+          "libdl.so.2",
+          "librt.so.1",
+          "libpthread.so.0",
+          "libm.so.6",
+          "libz.so.1",
+          "libgcc_s.so.1",
+          "ld-linux-x86-64.so.2"
+        ],
+        "link_self_contained": true,
+        "linker": "rust-lld supplied by the compiler distribution",
+        "overflow_checks": true
+      },
+      "component_attribution": {
+        "status": "No same-build link extraction map available for this evidence record. Verified exact compiler/sysroot path in the build receipt; do not copy the d7 retained-member list to this artifact."
+      },
+      "elf_observed": {
+        "bind_now": true,
+        "dt_needed": [],
+        "dt_rpath": null,
+        "dt_runpath": null,
+        "gnu_relro": true,
+        "gnu_stack_executable": false,
+        "pt_interp": null,
+        "static_pie": true
+      },
+      "evidence_kind": "Public ccc8b96f runtime-equivalent Linux build; not a packaged or signed release claim.",
+      "runtime_inputs": {
+        "public_rt_files_equal": 47,
+        "rust_projection_seal": "All 47 generated Rust files match the exact build seal.",
+        "rust_projection_seal_sha256": "2a62d54ae56e31aa86a3ac7525a8577fe687ddb3b8486bca7d4e1e0aa4a6e42c"
+      },
+      "source_commit": "ccc8b96faa7e92ee7241eb0259a76686728887ce",
+      "target": "x86_64-unknown-linux-musl"
+    },
+    {
+      "artifact": {
+        "bytes": 3236592,
+        "sha256": "587e9ba56f4e07ac4803d8eeecac7c24b19d342c68ba8f94f942a5aafacf3f02"
+      },
+      "elf_observed": {
+        "bind_now": true,
+        "dt_needed": [],
+        "dt_rpath": null,
+        "dt_runpath": null,
+        "gnu_relro": true,
+        "gnu_stack_executable": false,
+        "pt_interp": null,
+        "static_pie": true
+      },
+      "evidence_kind": "Older independently installed internal d7e3714b candidate. Not the ccc8 build or the historical v0.1.0 download.",
+      "installed_build_link": {
+        "archive_families": [
+          "std",
+          "core",
+          "alloc",
+          "panic_unwind",
+          "libunwind",
+          "compiler_builtins",
+          "musl libc.a",
+          "addr2line",
+          "adler2",
+          "gimli",
+          "object",
+          "memchr",
+          "miniz_oxide",
+          "rustc-demangle"
+        ],
+        "link_scope": "Same-invocation recorded archive extraction and retained link map; not the complete offered linker argv or security assurance.",
+        "map_sha256": "c375b69558ac413804c64d36ef74a0fae2b0e3bf24309351a9309f2dbb507147",
+        "notice_source_text_hashes_verified": 24,
+        "package_manifest_entries_verified": 30,
+        "package_provenance_signature": "Not verified by this audit.",
+        "physical_archive_members_with_attributed_retained_sections": 190,
+        "rust_std_component_sha256_recorded_in_package": "0c42b63c18a6343851e0f27aeb5cff73146c86fc95bc4e2bf51b726c4311249e",
+        "standalone_objects": [
+          "musl self-contained startup objects",
+          "GCC 9.4.0 startup objects in map; teardown observed via ELF source symbol, not an independent offered-object path claim"
+        ],
+        "upstream_std_metadata_not_separate_retained_archive_families": {
+          "backtrace": "In-tree Rust std source inclusion; upstream revision in notice ledger; not a standalone archive here.",
+          "cfg_if": "1.0.0",
+          "hashbrown": "0.15.3",
+          "libc_rust_bindings": "0.2.172"
+        },
+        "versions_with_source_evidence": {
+          "addr2line": "0.24.2",
+          "adler2": "2.0.0",
+          "compiler_builtins": "0.1.158",
+          "gimli": "0.31.1",
+          "llvm_libunwind_revision": "c1118fdbb3024157df7f4cfe765f2b0b4339e8a2",
+          "memchr": "2.7.4",
+          "miniz_oxide": "0.8.8",
+          "musl": "1.2.3 plus upstream Rust target backport for CVE-2025-26519",
+          "object": "0.36.7",
+          "rust": "1.88.0",
+          "rustc_demangle": "0.1.24"
+        },
+        "why_extract_archive_members": 327,
+        "why_extract_sha256": "ad048e0f291ae32fba1a0e82fa31e6829d0d9a4a5c81e2c35e9938d7d5539b38"
+      },
+      "source_commit": "d7e3714bb36aab0174df3fabd47533bc77924f84",
+      "source_tree": "d8abbc9a48da2516a272c473ffc7eaac5d197995",
+      "target": "x86_64-unknown-linux-musl"
+    },
+    {
+      "artifact": null,
+      "build": {
+        "projection": "tools/portable/project_linux.py",
+        "requirements": [
+          "macOS Apple Silicon",
+          "installed arm64 rustc (exact compiler version not pinned by the wrapper)",
+          "Python 3 standard library tools",
+          "Apple platform linker/SDK"
+        ],
+        "wrapper": "tools/portable/build_macos.sh"
+      },
+      "evidence_kind": "Public ccc8b96f build-wrapper source only; no per-artifact Mach-O link/dependency or signing claim.",
+      "linked_components": null,
+      "publisher_signing_verified": null,
+      "source_commit": "ccc8b96faa7e92ee7241eb0259a76686728887ce",
+      "target": "aarch64-apple-darwin"
+    },
+    {
+      "target": "x86_64-unknown-linux-musl",
+      "evidence_kind": "Exact integrated hardening build. Observed native link and focused verification; not an installed or signed public release.",
+      "runtime_inputs": {
+        "base_public_source_commit": "ccc8b96faa7e92ee7241eb0259a76686728887ce",
+        "base_public_source_tree": "151599379d2ddc463e3a101315eaca86aee2e6bd",
+        "exact_runtime_units": 47,
+        "changed_runtime_sha256": {
+          "src/archive.rt": "6b136e35cee4dcac24ea71c59724eca8d17a7d9ef06d5d77789cc0b8b8edb417",
+          "src/cli.rt": "97d7ff5fe819d24de8014473f6f3a5219958059a95eaf7359a941cd1d387be20",
+          "src/file_open.rt": "55d06991c59aa85a1c93e664c37aeb27222172daf13ea0f584864755bfd8a0eb",
+          "src/instrument.rt": "e11ba3abdd5227090b0756b1b3099c185b0ed97694c16f4a5dae2a10980ed1fa",
+          "src/library.rt": "16d9696ef0bd8e084e8ab67a67f58a07c7967c68f73c55fcaaf0c56083a51d23",
+          "src/mcp.rt": "6e919034b19f6498faf601d5f7f5c698f692200fbae513a234fdee512e366701"
+        },
+        "compiler_input_projection_seal_sha256": "ba98ea9e7c4676acb75db3ba73e97dd7b0daa0c741000a25209748d9f5710599",
+        "base_projection_units_unchanged": 41
+      },
+      "artifact": {
+        "sha256": "99d303cfb5d6dda585dbff1a1d8c938bb0e5cfcd598f3909f4a9a902a5a2b891",
+        "bytes": 3243968
+      },
+      "build": {
+        "compiler": "rustc 1.88.0",
+        "linker": "rust-lld supplied by the pinned compiler distribution",
+        "crt_static": true,
+        "link_self_contained": true,
+        "overflow_checks": true
+      },
+      "elf_observed": {
+        "static_pie": true,
+        "dt_needed": [],
+        "pt_interp": null,
+        "dt_rpath": null,
+        "dt_runpath": null,
+        "gnu_stack_executable": false,
+        "gnu_relro": true,
+        "bind_now": true
+      },
+      "same_build_link": {
+        "map_sha256": "3911a27735fc114ad724bd40de80d5224dc4da945ebe94016e79c7427ab8ea97",
+        "why_extract_sha256": "83b73715c2b3b4a88b3cab5e459d2b7424c4cc8dc536a7f864498caed3739067",
+        "archive_families": [
+          "libaddr2line.rlib",
+          "libadler2.rlib",
+          "liballoc.rlib",
+          "libc.a",
+          "libcompiler_builtins.rlib",
+          "libcore.rlib",
+          "libgimli.rlib",
+          "libmemchr.rlib",
+          "libminiz_oxide.rlib",
+          "libobject.rlib",
+          "libpanic_unwind.rlib",
+          "librustc_demangle.rlib",
+          "libstd.rlib",
+          "libunwind.a"
+        ],
+        "positive_direct_startup_objects": [
+          "crtbeginS.o",
+          "crti.o",
+          "crtn.o",
+          "rcrt1.o"
+        ],
+        "physical_archive_members_selected": 327,
+        "physical_archive_members_with_attributed_retained_sections": 190,
+        "audit_counts": {
+          "distinct_extraction_member_labels": 325,
+          "distinct_positive_map_member_labels": 188,
+          "physical_method": "Repeated musl member basenames are disambiguated by archive symbol-index offsets and corresponding positive symbol sections."
+        },
+        "audited_families_and_member_sets_match_older_d7_record": true,
+        "link_scope": "Only extraction and positively attributed retained sections are counted. This is not the full set offered to the linker or a complete SBOM."
+      },
+      "notice_reconciliation": {
+        "notice_source_text_hashes_verified": 24,
+        "reviewed_notice_ledger_sha256": "11381832aca309d83087d5878763791eed498e2c575cc21b482dcf180575f9a3",
+        "reviewed_notice_summary_sha256": "75bfa567440633d7e97ee74b552652b83ff01f2c2fea7bbb6549527fdcae55b4",
+        "status": "The known notice byte set covers the same observed families. No assertion that a future published archive contains this set, is signed, or has complete legal or security certification."
+      }
+    },
+    {
+      "target": "aarch64-apple-darwin",
+      "evidence_kind": "Exact integrated hardening on an Apple Silicon source-build host. No downloadable Mac artifact, notarization, verified sandbox, or publisher signature.",
+      "runtime_inputs": {
+        "base_public_source_commit": "ccc8b96faa7e92ee7241eb0259a76686728887ce",
+        "base_public_source_tree": "151599379d2ddc463e3a101315eaca86aee2e6bd",
+        "exact_runtime_units": 47,
+        "changed_runtime_sha256": {
+          "src/archive.rt": "6b136e35cee4dcac24ea71c59724eca8d17a7d9ef06d5d77789cc0b8b8edb417",
+          "src/cli.rt": "97d7ff5fe819d24de8014473f6f3a5219958059a95eaf7359a941cd1d387be20",
+          "src/file_open.rt": "55d06991c59aa85a1c93e664c37aeb27222172daf13ea0f584864755bfd8a0eb",
+          "src/instrument.rt": "e11ba3abdd5227090b0756b1b3099c185b0ed97694c16f4a5dae2a10980ed1fa",
+          "src/library.rt": "16d9696ef0bd8e084e8ab67a67f58a07c7967c68f73c55fcaaf0c56083a51d23",
+          "src/mcp.rt": "6e919034b19f6498faf601d5f7f5c698f692200fbae513a234fdee512e366701"
+        },
+        "checked_source_capsule_sha256": "548ba3aedaf112438893ea917f9aed540f2a1e893ec5a1b95af9e7ff0824cbd8"
+      },
+      "artifact": {
+        "sha256": "84b7ef908af97f0f9df8588342a533f0216ba51d545cbab8dd223276f82f70bc",
+        "bytes": 2605776
+      },
+      "build": {
+        "compiler": "rustc 1.99.1 as observed on the source-build host",
+        "linker": "Apple SDK/linker invoked by the local Rust source build"
+      },
+      "macho_observed": {
+        "direct_dylib_paths": [
+          "/usr/lib/libSystem.B.dylib"
+        ],
+        "local_ad_hoc_signature": true,
+        "publisher_signature_verified": false,
+        "notarization_verified": false,
+        "static_archive_member_audit": false
+      },
+      "focused_native_verification": {
+        "selftest_exit": 0,
+        "generated_source_admission_exit": 0,
+        "generated_source_admission_stdout_sha256": "e6fb82d673bc94932dbb8e8625548d4fbb4f8e18c5f227198ae9df4a6dc5ae96"
+      }
+    }
+  ]
+}

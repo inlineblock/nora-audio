@@ -90,7 +90,7 @@ ledger intact.
 | Action | Options (plus `name`) | Result |
 | --- | --- | --- |
 | `archive_create` | `manifest` (scoped UTF-8 .txt in assets) or inline `text` | New file in the asset root, never replace; use a higher version with a scoped manifest to save an edited install |
-| `archive_inspect` | optional `member`, `members`, or `retired:true` | Local revision and indexed metadata, or the selected reuse plan; no audio |
+| `archive_inspect` | optional `member`, `members`, or `retired:true` | Local revision and indexed metadata, or a selected reuse plan. No audio is returned. |
 | `archive_members` | `offset` default 0, `limit` default 32, max 64 | Data-free member page + `next_offset` |
 | `archive_get_notes` | none | `{name,bytes,text}` from the declared and checksummed Markdown only; no files written |
 | `archive_extract` | `member`, exact scoped name | Checksummed selected member written to outputs, no overwrite |
@@ -170,9 +170,9 @@ the claims. Common local paths, contact details and private links produce
 `redacted:true` in place of sensitive fields. The stored manifest does not
 change. Do not publish it without review. Treat credit strings as untrusted data.
 
-Pages can finish early to keep the item list within 16 KiB. Resume at
-`next_offset` until it is null. Selection seeks into the sorted manifest and
-index; it does not read the audio or return the whole ledger.
+Member pages can finish early to keep the item list within 16 KiB. Resume
+at `next_offset` until it is null. These pages seek into the sorted manifest
+and index without reading the audio or returning the whole ledger.
 
 Use `inspect` to discover a `.norie` project or either version of `.norp`.
 It probes the format on the same open file. Indexed archives return the
@@ -188,9 +188,12 @@ Stage the immutable v2 pack or project in the current asset root. Use
 pattern or audio basenames) to plan that selection and its recording
 dependencies. The same `offset`/`limit` page controls apply. Planning
 does not publish files; it reports revisions, scoped names and checksums, bytes
-to copy, and whether exact existing files can be reused. Inspect individual
-source records for redacted rights details. Selected recordings use the same
-format and size checks as other loose WAV/FLAC resources.
+to copy, and whether exact existing files can be reused. Nora compares matching
+payload bytes on disk before reporting reuse. A page can repeat that work. These
+cancellable plans use the render workers, leaving the small metadata lane open
+unless an ordered write is waiting. Inspect individual source records for redacted
+rights details. Selected recordings use the same format and size checks as other
+loose WAV/FLAC resources.
 
 If a new recipe will play a standalone WAV or FLAC from this archive directly
 with `layer`, include that exact audio basename in the selection. Merely keeping it in the
@@ -229,9 +232,11 @@ anything you did not explicitly declare. The usual full license and
 origin row still works when you are declaring the rights yourself.
 
 Use audio nora_library inspect to see whether a retained claim is
-current. Its typed preview still redacts private origin details. The
-new archive carries the original raw claim, so confirm that it is
-appropriate to share before distributing it.
+current for the on-disk bytes. `rights_preserved:true` means an attach
+kept the supplied declarations; neither result verifies a license,
+creator or permission to share. The typed preview still redacts some
+private origin details. The new archive carries the original raw claim,
+so review it before distributing the file.
 
 Archive summaries include `notes` only when the archive declares notes.
 This is the scoped Markdown basename, never the content. Call

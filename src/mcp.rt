@@ -1,5 +1,5 @@
 use crate::{analysis, audio, cli, flac, master, recipe, wave};
-use crate::file_open::{flac_name, source_name, wav_name};
+use crate::file_open::{self, flac_name, source_name, wav_name};
 use crate::audio::SampleSource;
 use crate::mcp_queue::{self, Class, Queue, Submit, Ticket};
 use std::sync::mpsc;
@@ -27,7 +27,6 @@ const MAX_PREVIEW_PCM: usize = 192_000;
 const MAX_ARTIFACT_SECONDS: usize = 4;
 const ANALYSIS_BLOCK_FRAMES: usize = 8192;
 const HANDLE_PREFIX: &str = "nora-output:";
-const RENDER_PREFIX: &str = "nora-render-";
 const PROTOCOL: &str = "2025-11-25";
 const EVAL_FIELDS: &[&str] = &["recipe", "recipe_file", "output", "format", "channels", "reel", "stems"];
 const PREVIEW_FIELDS: &[&str] = &["asset", "artifact", "start_frame", "frame_count", "delivery"];
@@ -465,7 +464,7 @@ fn inspect(dir: RefPath<'_>, asset: &str, passive: bool) -> Result<String, &'sta
     }
 }
 
-fn render_basename(job: &str) -> String { format!("{}{}.wav", RENDER_PREFIX, job) }
+fn render_basename(job: &str) -> String { format!("{}{}.wav", file_open::RENDER_PREFIX, job) }
 
 pub(crate) fn artifact_name(handle: &str) -> Result<String, &'static str> {
     let job = handle.strip_prefix(HANDLE_PREFIX).ok_or("expected a Nora artifact handle")?;
@@ -473,6 +472,20 @@ pub(crate) fn artifact_name(handle: &str) -> Result<String, &'static str> {
         return Err("invalid Nora artifact handle");
     }
     Ok(render_basename(job))
+}
+
+// Pure policy regression: use the actual handle-to-file mapping without
+// publishing or loading an artifact, including case-insensitive filesystems.
+pub(crate) fn selftest_output_namespace() -> Result<(), &'static str> {
+    let name = artifact_name(&format!("{}{}", HANDLE_PREFIX, "0".repeat(32)))?;
+    if file_open::check_non_mint_output(&name).is_ok() ||
+        file_open::check_non_mint_output(&name.to_ascii_uppercase()).is_ok() {
+        return Err("artifact names must be reserved for minting");
+    }
+    file_open::check_non_mint_output("NormalTake.wav")?;
+    file_open::check_non_mint_output("Pack.norp")?;
+    file_open::check_non_mint_output("nora-render-notes.norp")?;
+    Ok(())
 }
 
 #[unconfined]
@@ -686,9 +699,7 @@ fn reel_manifest(spec: &Json, script: &recipe::Recipe) -> Result<String, &'stati
 fn evaluate(assets: RefPath<'_>, outputs: RefPath<'_>, src: &str, alias: Option<&str>, options: &cli::ExportOptions, reel: Option<&Json>, ticket: &Ticket) -> Result<String, &'static str> {
     if let Some(name) = alias {
         if !wav_name(name) { return Err("output must be a portable WAV basename"); }
-        if name.get(..RENDER_PREFIX.len()).map_or(false, |p| p.eq_ignore_ascii_case(RENDER_PREFIX)) {
-            return Err("output uses a reserved render prefix");
-        }
+        file_open::check_non_mint_output(name)?;
     }
     if src.len() > MAX_RECIPE { return Err("recipe exceeds byte limit"); }
     let script = recipe::parse_stream(src, assets).map_err(|error| error.reason)?;
@@ -1831,6 +1842,11 @@ fn classify(req: &Json) -> Class {
     let Some(params) = req.get("params") else { return Class::Metadata; };
     match params.field("name") {
         Some("nora_library") if params.get("arguments").map_or(false, crate::library::pattern_write) => Class::PatternWrite,
+        // Reuse planning can compare complete existing recordings. It keeps its read-only
+        // archive and cancellation rules, but does not occupy the small metadata lane.
+        Some("nora_library") if params.get("arguments").map_or(false, |args| {
+            args.field("action") == Some("archive_inspect") && args.get("members").is_some()
+        }) => Class::Render,
         Some("nora_library") if params.get("arguments").map_or(false, library_metadata) => Class::Metadata,
         Some("nora_preflight" | "nora_spec" | "nora_assets") => Class::Metadata,
         Some("nora_inspect") if params.get("arguments").and_then(|a| a.get("artifact")).is_none() => Class::Metadata,
@@ -1838,6 +1854,30 @@ fn classify(req: &Json) -> Class {
         Some("nora_eval" | "nora_batch" | "nora_sweep" | "nora_analyze") => Class::Render,
         _ => Class::Barrier,
     }
+}
+
+// Pure routing contract, invoked by the existing native selftest only.
+pub(crate) fn selftest_archive_queue_classes() -> Result<(), &'static str> {
+    let cases = [
+        (r#"{"action":"archive_inspect","name":"Study.norp","members":["Hit.wav"],"limit":1}"#, Class::Render),
+        (r#"{"action":"archive_inspect","name":"Study.norp"}"#, Class::Metadata),
+        (r#"{"action":"archive_inspect","name":"Study.norp","member":"Hit.wav"}"#, Class::Metadata),
+        (r#"{"action":"archive_members","name":"Study.norp","limit":1}"#, Class::Metadata),
+        (r#"{"action":"archive_get_notes","name":"Study.norp"}"#, Class::Metadata),
+        (r#"{"action":"list","kind":"pack","limit":1}"#, Class::Metadata),
+        (r#"{"action":"archive_import","name":"Study.norp","members":["Hit.wav"],"revision":"0123456789abcdef"}"#, Class::Barrier),
+        (r#"{"action":"archive_import","name":"Study.norp"}"#, Class::Barrier),
+        (r#"{"action":"archive_retire","name":"Study.norp","revision":"0123456789abcdef"}"#, Class::Barrier),
+        (r#"{"action":"patch_events","name":"Beat.norn","revision":"0123456789abcdef","edits":[{"index":0,"velocity":88}]}"#, Class::PatternWrite),
+    ];
+    for (arguments, expected) in cases {
+        let mut request = String::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nora_library","arguments":"#);
+        request.push_str(arguments);
+        request.push_str("}}");
+        let input = frame(request.as_bytes()).map_err(|_| "archive queue selftest request failed to parse")?;
+        if classify(&input) != expected { return Err("archive queue selftest class mismatch"); }
+    }
+    Ok(())
 }
 
 #[unconfined]

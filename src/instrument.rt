@@ -312,7 +312,8 @@ impl Parser {
 }
 
 #[unconfined]
-fn read_with_budget(assets: RefPath<'_>, name: &str, remaining: usize) -> Result<Instrument,&'static str> {
+fn read_with_budget(assets: RefPath<'_>, name: &str, remaining: usize,
+                    remaining_source: &mut usize) -> Result<Instrument,&'static str> {
     if !file_open::instrument_name(name) { return Err("expected a scoped .nori basename"); }
     let file=std::fs::OpenOptions::new().read(true).custom_flags(file_open::read_flags(false)?)
         .open(assets.join(name).as_path()).map_err(|_|"cannot open instrument file")?;
@@ -320,7 +321,20 @@ fn read_with_budget(assets: RefPath<'_>, name: &str, remaining: usize) -> Result
     if !metadata.file_type().is_file() || metadata.len()>MAX_BYTES as u64 {
         return Err("instrument must be a regular file within the planning metadata budget");
     }
-    parse_stream(file,remaining,|_| Ok(()))
+    if metadata.len() > *remaining_source as u64 {
+        return Err("instrument declarations exceed cumulative source byte limit");
+    }
+    // Retained map allocation and raw text work are separate. Count every
+    // streamed byte (including comments) even when a name is reused by
+    // independent aliases. One lookahead detects a concurrently grown input.
+    let cap = *remaining_source;
+    parse_stream(file.take(cap as u64 + 1),remaining,|raw| {
+        if raw.len() > *remaining_source {
+            return Err("instrument declarations exceed cumulative source byte limit");
+        }
+        *remaining_source -= raw.len();
+        Ok(())
+    })
 }
 
 pub(crate) fn parse_stream(input: impl Read, remaining:usize, mut observe:impl FnMut(&[u8])->Result<(),&'static str>) -> Result<Instrument,&'static str> {
@@ -371,10 +385,13 @@ pub(crate) fn parse(text: &str) -> Result<Instrument,&'static str> {
 pub(crate) struct Bank {
     instruments:BTreeMap<String,Instrument>,
     remaining:usize,
+    remaining_source:usize,
 }
 
 impl Bank {
-    pub(crate) fn new() -> Self { Self { instruments:BTreeMap::new(),remaining:MAX_BYTES } }
+    pub(crate) fn new() -> Self {
+        Self { instruments:BTreeMap::new(),remaining:MAX_BYTES,remaining_source:MAX_BYTES }
+    }
     pub(crate) fn contains(&self,name:&str) -> bool { self.instruments.contains_key(name) }
     pub(crate) fn transition(&self, alias:&str, from:&str, to:&str) -> Result<&RecordedTransition,&'static str> {
         let instrument=self.instruments.get(alias).ok_or("define the transition instrument alias before use")?;
@@ -393,7 +410,7 @@ pub(crate) fn define(bank:&mut Bank, words:&[&str], assets: RefPath<'_>) -> Resu
     if bank.contains(alias) { return Err("duplicate instrument name"); }
     let mut remaining=bank.remaining;
     spend(&mut remaining,2*alias.len()+2*core::mem::size_of::<String>()+128)?;
-    let instrument=read_with_budget(assets,words[2],remaining)?;
+    let instrument=read_with_budget(assets,words[2],remaining,&mut bank.remaining_source)?;
     spend(&mut remaining,instrument.metadata_bytes)?;
     bank.instruments.insert(alias.to_string(),instrument);
     bank.remaining=remaining;

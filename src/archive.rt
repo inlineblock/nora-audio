@@ -780,6 +780,7 @@ fn archive_create(root: RefPath<'_>, scratch: RefPath<'_>, name: &str, args: &Js
 
 #[unconfined]
 fn publish_file(outputs: RefPath<'_>, name: &str, build: impl FnOnce(&mut File) -> Check<()>) -> Check<()> {
+    file_open::check_non_mint_output(name)?;
     let filename = format!(".nora-archive-{}",mcp::job_id()?);
     let path = outputs.join(filename.as_str());
     // Successful create reserves this exact scratch filename. Never remove

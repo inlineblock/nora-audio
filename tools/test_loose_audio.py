@@ -131,6 +131,7 @@ with tempfile.TemporaryDirectory(prefix="nora-loose-audio-") as raw:
     lib(bank,out,"export",live)
     lib(bank,out,"export",live,expected="output must not exist")
     assert sha(out/live)==good_sha and (out/live).stat().st_nlink==1
+    assert sorted(p.name for p in out.iterdir())==[live]
     with (out/live).open("rb") as f:
         assert f.read(12)[:4]==b"RIFF"
         assert f.read(24)[8:]==struct.pack("<HHIIHH",3,2,48000,384000,8,32)

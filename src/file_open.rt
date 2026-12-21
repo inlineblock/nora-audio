@@ -17,6 +17,19 @@ pub(crate) fn wav_name(name: &str) -> bool { scoped_name(name, ".wav") }
 pub(crate) fn flac_name(name: &str) -> bool { scoped_name(name, ".flac") }
 pub(crate) fn source_name(name: &str) -> bool { wav_name(name) || flac_name(name) }
 
+// Only artifact minting can publish WAVs in this namespace. Compare ASCII
+// case independently of the host filesystem's basename comparison policy.
+pub(crate) const RENDER_PREFIX: &str = "nora-render-";
+pub(crate) fn check_non_mint_output(name: &str) -> Result<(), &'static str> {
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if ext.eq_ignore_ascii_case("wav") &&
+            stem.get(..RENDER_PREFIX.len()).map_or(false, |p| p.eq_ignore_ascii_case(RENDER_PREFIX)) {
+            return Err("output uses a reserved render prefix");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn scoped_name(name: &str, extension: &str) -> bool {
     if name.len() > 96 || name.len() <= extension.len() || !name.ends_with(extension) { return false; }
     let bytes = name.as_bytes();
