@@ -105,7 +105,9 @@ impl Biquad {
         self.capture(channel,input)
     }
 
-    fn capture(&mut self, channel: usize, input: f64) -> f64 {
+    pub(crate) fn coefficients(&self) -> ([f64; 3],[f64; 2]) { (self.b,self.a) }
+
+    pub(crate) fn capture(&mut self, channel: usize, input: f64) -> f64 {
         let memory = &mut self.memories[channel];
         let output = fadd(fmul(input, self.b[0]), memory.z1);
         let first = fadd(fsub(fmul(input, self.b[1]), fmul(output, self.a[0])), memory.z2);
@@ -229,6 +231,10 @@ pub(crate) fn drive(drive_db: f64, trim_db: f64, wet_milli: u32) -> Result<Effec
 }
 
 pub fn biquad(sample_rate: u32, b: [f64; 3], a: [f64; 2]) -> Result<Effect, &'static str> {
+    Ok(Effect { stage: Stage::Filter(filter_biquad(sample_rate,b,a)?) })
+}
+
+fn filter_biquad(sample_rate: u32, b: [f64; 3], a: [f64; 2]) -> Result<Biquad, &'static str> {
     validate_rate(sample_rate)?;
     for value in b {
         if !value.is_finite() || value.abs() > 8.0 {
@@ -248,13 +254,19 @@ pub fn biquad(sample_rate: u32, b: [f64; 3], a: [f64; 2]) -> Result<Effect, &'st
     if scaled_a2 >= 1.0 || sum <= scaled_a1.abs() {
         return Err("biquad poles must be stable with a nonzero decay margin");
     }
-    Ok(Effect { stage: Stage::Filter(Biquad { sample_rate, b, a, memories: [REST; 2] }) })
+    Ok(Biquad { sample_rate, b, a, memories: [REST; 2] })
 }
 
 fn normalized_biquad(
     rate: u32, b: [f64; 3], a0: f64, a1: f64, a2: f64,
 ) -> Result<Effect, &'static str> {
-    biquad(rate, [fdiv(b[0], a0), fdiv(b[1], a0), fdiv(b[2], a0)], [fdiv(a1, a0), fdiv(a2, a0)])
+    Ok(Effect { stage: Stage::Filter(normalized_filter(rate,b,a0,a1,a2)?) })
+}
+
+fn normalized_filter(
+    rate: u32, b: [f64; 3], a0: f64, a1: f64, a2: f64,
+) -> Result<Biquad, &'static str> {
+    filter_biquad(rate, [fdiv(b[0], a0), fdiv(b[1], a0), fdiv(b[2], a0)], [fdiv(a1, a0), fdiv(a2, a0)])
 }
 
 fn eq_parameters(rate: u32, frequency_hz: f64, q: f64) -> Result<(f64, f64), &'static str> {
@@ -270,10 +282,14 @@ fn eq_parameters(rate: u32, frequency_hz: f64, q: f64) -> Result<(f64, f64), &'s
 
 // Bilinear-transform filter design per W3C Audio EQ Cookbook.
 pub fn low_pass(rate: u32, frequency_hz: f64, q: f64) -> Result<Effect, &'static str> {
+    Ok(Effect { stage: Stage::Filter(low_pass_biquad(rate,frequency_hz,q)?) })
+}
+
+pub(crate) fn low_pass_biquad(rate: u32, frequency_hz: f64, q: f64) -> Result<Biquad, &'static str> {
     let (cosine, alpha) = eq_parameters(rate, frequency_hz, q)?;
     let middle = fsub(1.0, cosine);
     let edge = fmul(middle, 0.5);
-    normalized_biquad(rate, [edge, middle, edge], fadd(1.0, alpha), fmul(-2.0, cosine), fsub(1.0, alpha))
+    normalized_filter(rate, [edge, middle, edge], fadd(1.0, alpha), fmul(-2.0, cosine), fsub(1.0, alpha))
 }
 
 pub fn high_pass(rate: u32, frequency_hz: f64, q: f64) -> Result<Effect, &'static str> {

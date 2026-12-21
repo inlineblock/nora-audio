@@ -1,6 +1,6 @@
 // Prepared room effects. The caller controls where a named recording may be
 // read. This module handles format-neutral Q20 conversion and work admission.
-use crate::{acoustics, audio, effects, moddelay, phaser};
+use crate::{acoustics, audio, cutoff, effects, moddelay, phaser};
 
 const MAX_IR_RESIDENT_FRAMES: usize = 1_048_576; // 16 MiB normalized taps
 const MAX_BUS_STATE_BYTES: usize = 64 * 1024 * 1024;
@@ -12,6 +12,7 @@ pub(crate) enum Spec {
     Delay { left: f64, right: f64 },
     Modulated(moddelay::Settings),
     Phaser(phaser::Settings),
+    Cutoff(cutoff::Settings),
     Spatial { pan: f64, distance: f64, propagation: bool },
 }
 
@@ -39,6 +40,7 @@ impl Spec {
             }
             Spec::Modulated(settings) => settings.validate(rate)?,
             Spec::Phaser(settings) => settings.validate(rate)?,
+            Spec::Cutoff(settings) => settings.validate(rate)?,
             Spec::Spatial { pan, distance, .. } => {
                 if !pan.is_finite() || *pan < -1.0 || *pan > 1.0 { return Err("spatial pan must be -1..1"); }
                 if !distance.is_finite() || *distance < 1.0 || *distance > 300.0 {
@@ -59,6 +61,7 @@ impl Spec {
             Spec::Delay { left, right } => Ok(Processor::Delay(acoustics::StereoDelay::new(rate, *left, *right)?)),
             Spec::Modulated(settings) => Ok(Processor::Modulated(moddelay::Processor::new(rate, settings)?)),
             Spec::Phaser(settings) => Ok(Processor::Phaser(phaser::Processor::new(rate, settings)?)),
+            Spec::Cutoff(settings) => Ok(Processor::Cutoff(cutoff::Processor::new(rate, settings)?)),
             Spec::Spatial { pan, distance, propagation } => Ok(Processor::Spatial(
                 acoustics::Spatializer::new(rate, *pan, *distance, *propagation)?)),
         }
@@ -71,6 +74,7 @@ pub(crate) enum Processor {
     Delay(acoustics::StereoDelay),
     Modulated(moddelay::Processor),
     Phaser(phaser::Processor),
+    Cutoff(cutoff::Processor),
     Spatial(acoustics::Spatializer),
 }
 
@@ -81,6 +85,7 @@ impl Processor {
             Processor::Delay(filter) => filter.process_frame(sample),
             Processor::Modulated(filter) => filter.process_frame(sample),
             Processor::Phaser(filter) => filter.process_frame(sample),
+            Processor::Cutoff(filter) => filter.process(sample),
             Processor::Spatial(filter) => filter.process_frame(effects::mono_fold(sample)),
         }
     }
@@ -162,6 +167,7 @@ impl Assets {
             }
             Spec::Modulated(settings) => settings.budget(mix_rate, mix_frames)?,
             Spec::Phaser(settings) => settings.budget(mix_rate, mix_frames)?,
+            Spec::Cutoff(settings) => settings.budget(mix_rate, mix_frames)?,
             Spec::Delay { .. } | Spec::Spatial { .. } => ((2 * mix_rate as usize + 2) * 16 + 4096, mix_frames),
         };
         if state > MAX_BUS_STATE_BYTES - *bus_state {

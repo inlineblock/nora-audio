@@ -323,6 +323,15 @@ pub(crate) fn add_effect(
     let arguments = &words[3..];
     let effect = match words[2] {
         "lowpass" if arguments.len() == 2 => EffectSpec::LowPass(real(arguments[0])?, real(arguments[1])?),
+        "lowpass" if arguments.len() == 4 => {
+            let name=arguments[3].strip_prefix("cutoff_curve=").ok_or("expected cutoff_curve=NAME")?;
+            let points=curves.iter().find(|curve|curve.name.as_str()==name)
+                .ok_or("unknown lowpass cutoff curve; define it before use")?;
+            if points.points.iter().any(|p|p.gain_milli>1000) {return Err("lowpass cutoff curve values must be 0..1000");}
+            EffectSpec::Room(room::Spec::Cutoff(crate::cutoff::Settings {
+                low:real(arguments[0])?, high:real(arguments[2])?, q:real(arguments[1])?, points:points.points.clone(),
+            }))
+        },
         "highpass" if arguments.len() == 2 => EffectSpec::HighPass(real(arguments[0])?, real(arguments[1])?),
         "eq" if arguments.len() == 3 => EffectSpec::Peaking(real(arguments[0])?, real(arguments[1])?, real(arguments[2])?),
         "drive" if arguments.len() == 3 => EffectSpec::Drive(real(arguments[0])?, real(arguments[1])?,
@@ -356,7 +365,7 @@ pub(crate) fn add_effect(
         }
         "spatial" => spatial(arguments)?,
         "limiter" if arguments.len() == 2 => EffectSpec::Limiter(real(arguments[0])?, frames(arguments[1])?),
-        _ => return Err("expected lowpass HZ Q, highpass HZ Q, eq HZ Q DB, drive BOOST_DB TRIM_DB WET_MILLI, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME], phaser LOW_HZ HIGH_HZ RATE_MHZ WET_MILLI SPREAD_DEG [wet_curve=NAME], or spatial PAN DISTANCE_M [propagation]"),
+        _ => return Err("expected lowpass HZ Q [HIGH_HZ cutoff_curve=NAME], highpass HZ Q, eq HZ Q DB, drive BOOST_DB TRIM_DB WET_MILLI, gain FRAME:MILLI..., gain_curve NAME [rise|fall START END], compressor DBFS RATIO ATTACK RELEASE MAKEUP [key=BUS], limiter DBFS RELEASE, reverb ASSET.wav DRY WET [out=FRAMES], delay LEFT_FRAMES RIGHT_FRAMES, moddelay CENTER_US DEPTH_US RATE_MHZ FEEDBACK_MILLI WET_MILLI SPREAD_DEG [wet_curve=NAME], phaser LOW_HZ HIGH_HZ RATE_MHZ WET_MILLI SPREAD_DEG [wet_curve=NAME], or spatial PAN DISTANCE_M [propagation]"),
     };
     effects.push(effect);
     Ok(())

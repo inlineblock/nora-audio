@@ -8,6 +8,7 @@ mod sample_root_view;
 mod acoustics;
 mod moddelay;
 mod phaser;
+mod cutoff;
 mod effects;
 mod drive;
 mod graph;
