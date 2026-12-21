@@ -204,6 +204,30 @@ def quiet_lpc(path, frames):
     path.write_bytes(encoded)
 
 
+
+def refill_checks(root):
+    """Decode late PCM after many encoded refills, without trusting earlier output."""
+    assets, outputs = root / "refill-assets", root / "refill-outputs"
+    assets.mkdir()
+    outputs.mkdir()
+    rng = random.Random(8129)
+    frames = 90_121
+    _, flac = encoded_asset(assets, "long", 48_000, 2, 24,
+                            [rng.randrange(-7_500_000, 7_500_000) for _ in range(2 * frames)])
+    encoded = flac.read_bytes()
+    assert len(encoded) > 6 * 65_536
+    (assets / "damaged.flac").write_bytes(encoded[:-1] + bytes([encoded[-1] ^ 1]))
+    def preview(asset, first):
+        return ("nora_preview", {"asset": asset, "start_frame": first,
+                                 "frame_count": 713, "delivery": "artifact"})
+    jobs = [preview(name, start) for start in (0, 16_381, 49_151, frames-713)
+            for name in ("long.flac", "long.wav")]
+    replies = transact(assets, outputs, jobs + [preview("damaged.flac", 0)])
+    for i in range(0, 8, 2):
+        assert stored_bytes(replies[i], outputs) == stored_bytes(replies[i+1], outputs)
+    reported_error(replies[8], "frame data CRC")
+
+
 def work_budget_checks(root):
     assets, outputs = root / "bounded-assets", root / "bounded-outputs"
     assets.mkdir()
@@ -238,6 +262,7 @@ def main():
                       [rng.randrange(-4_000_000, 4_000_000) for _ in range(2 * frames)])
         metadata_checks(root, assets, outputs, mono_flac, frames)
         audio_checks(assets, outputs)
+        refill_checks(root)
         work_budget_checks(root)
     print("FLAC MCP: scoped discovery, metadata-only admission, bounded PCM windows, exact parity and reel provenance passed")
 

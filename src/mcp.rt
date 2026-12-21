@@ -968,11 +968,11 @@ fn read_source(
         if layout.decoded_bytes(count) > resident { return Err("session decoded PCM byte limit exceeded"); }
         let limit = (*flac_work).min(flac::MAX_DECODE_WORK);
         if layout.frames > limit / layout.channels as usize { return Err("FLAC decode work limit exceeded"); }
-        // Use the opened descriptor for both metadata and payload. Never
-        // reopen by pathname or dispatch to an external decoder.
-        let mut data = vec![0u8; length - layout.first_frame];
-        read_flac_at(&mut file, layout.first_frame, &mut data)?;
-        let clip = flac::decode_window(&data, &layout, start, count, resident, flac_work)?;
+        // The same opened descriptor supplies metadata and bounded
+        // decoder blocks. Preserve the existing source-byte, decode-work,
+        // resident PCM and output limits.
+        let clip = flac::decode_source_window(length, &layout, start, count, flac_work,
+            &|| Ok(()), |offset, bytes| read_flac_at(&mut file, offset, bytes))?;
         return Ok((clip, layout.frames));
     }
     let layout = read_layout(&mut file, length, budget)?;
