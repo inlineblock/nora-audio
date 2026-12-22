@@ -1,8 +1,8 @@
 # Install or build the Nora preview
 
 Build current source to use the current MCP tools, editable `.norie`
-projects, and repository examples. The historical download below is not
-the current feature set.
+projects, repository examples and security fixes. Do not use the historical
+v0.1.0 executable for current work; it does not include these fixes.
 
 ## Linux x86-64: build current source
 
@@ -63,21 +63,13 @@ sample-free example. Render it from its editable score using either the
 [streaming CLI or MCP](stream-eval.md). A hosted service and account tokens
 are not needed.
 
-## Historical Linux download: v0.1.0
+## Historical Linux download: v0.1.0 (not recommended)
 
 The [v0.1.0 release](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0)
-offers a static Linux x86-64 executable and its checksum. Verify the checksum
-before running it. Basic runtime use does not require a Rust compiler or external
-codecs. This version predates the current indexed archives and library API.
-
-The binary archive alone does not include the examples. To run its old
-technical demo, also download the **source code archive from the same tag**,
-unpack it, change into that source directory, and point to the extracted binary:
-
-    /absolute/path/to/nora selftest
-    python3 examples/make_demo.py
-    /absolute/path/to/nora eval examples/demo.nora --out demo-v1.wav --channels 1
-
-The script generates original synthetic PCM with Python's standard library.
-Use a fresh output filename: Nora does not overwrite an existing file.
+is retained for historical reproducibility. Its source and Linux executable
+predate the file-access and MCP connection-lifecycle fixes. Do not use that
+executable for current projects or agent sessions. A matching checksum does
+not make the historical executable current or safe. Build the current source
+using the instructions above, and update MCP client configurations to point
+to the new executable.
 

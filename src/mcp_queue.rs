@@ -167,6 +167,12 @@ impl Queue {
     }
 
     
+    // The ingress reader must notice a failed writer even while stdin
+    // remains open. A healthy input EOF still drains accepted work.
+    pub(crate) fn transport_failed(&self) -> bool {
+        self.state.lock().map_or(true, |s| s.failed)
+    }
+
     pub(crate) fn close(&self, failed: bool) {
         let Ok(mut s) = self.state.lock() else { return; };
         s.eof = true;

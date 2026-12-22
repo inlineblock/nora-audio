@@ -23,9 +23,10 @@ with builds for Linux x86-64 and Apple Silicon.
   embedded master when present, not a browser recreation of the native mix.
   The current Studio viewer does not parse typed rack bindings, the keyed gate
   or recorded-transition syntax; use the native CLI or MCP for those projects.
-- **Try the older downloadable binary:** [v0.1.0 for Linux x86-64](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0).
-  That snapshot predates the indexed project format, library MCP/CLI and
-  newer source features below.
+- **Security update:** Build the current source using the [install guide](docs/install.md).
+  The [historical v0.1.0 Linux download](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0)
+  predates file-access and MCP connection-lifecycle fixes and is not recommended.
+  A checksum verifies the old download's integrity, not that it includes these fixes.
 
 ## What current source can do
 

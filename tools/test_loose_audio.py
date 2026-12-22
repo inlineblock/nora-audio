@@ -172,7 +172,7 @@ with tempfile.TemporaryDirectory(prefix="nora-loose-audio-") as raw:
     receipt=materialized[2]["structuredContent"]
     assert sha(bank/pending)==render_sha and (bank/pending).stat().st_nlink==1
     assert (bank/pending).stat().st_ino!=identity.st_ino
-    (out/"Third.wav").hardlink_to(canonical)
+    os.link(canonical, out/"Third.wav")
     lib(bank,out,"create","TryAlias.wav",expected="not a link",artifact=handle)
     (out/"Third.wav").unlink()
     lib(bank,out,"replace",live,expected="stale revision",revision="0"*16,artifact=handle)

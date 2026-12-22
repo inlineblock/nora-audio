@@ -36,3 +36,40 @@ pub(crate) fn scoped_name(name: &str, extension: &str) -> bool {
     bytes[0].is_ascii_alphanumeric()
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
 }
+
+// Ordinary artifacts have one link. Named renders deliberately have two;
+// only admit the second link when both regular names are inside this trusted
+// output directory. This slow path scans directory entries only for nlink=2;
+// ordinary one-name renders need no scan. The existing output-discovery bound
+// also bounds this scan, failing closed for very large output directories.
+pub(crate) fn check_artifact_alias(root: &std::path::Path, name: &str,
+        file: &std::fs::File, before: &std::fs::Metadata) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if before.nlink() == 1 { return Ok(()); }
+    if before.nlink() != 2 { return Err("artifact has unexpected links"); }
+    let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.nlink(), m.len(),
+        m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    let mut found = false;
+    for (i, entry) in std::fs::read_dir(root).map_err(|_| "cannot verify artifact alias")?.enumerate() {
+        if i >= 16_384 { return Err("artifact alias discovery limit exceeded"); }
+        let entry = entry.map_err(|_| "cannot verify artifact alias")?;
+        let label = entry.file_name();
+        let Some(label) = label.to_str() else { continue; };
+        if label.eq_ignore_ascii_case(name) || !wav_name(label) || check_non_mint_output(label).is_err() {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|_| "artifact directory changed")?;
+        if meta.file_type().is_file() && stamp(&meta) == stamp(before) {
+            found = true;
+            break;
+        }
+    }
+    if !found { return Err("artifact alias must be inside output directory"); }
+    let after = file.metadata().map_err(|_| "cannot recheck artifact")?;
+    let path = std::fs::symlink_metadata(root.join(name)).map_err(|_| "artifact changed before processing")?;
+    if !after.file_type().is_file() || !path.file_type().is_file() ||
+       stamp(&after) != stamp(before) || stamp(&path) != stamp(before) {
+        return Err("artifact changed before processing");
+    }
+    Ok(())
+}

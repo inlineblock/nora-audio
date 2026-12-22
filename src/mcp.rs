@@ -407,11 +407,20 @@ pub(crate) fn audio_container_limit(name: &str) -> usize {
 
 
 pub(crate) fn open_source(dir: &Path, name: &str) -> Result<(std::fs::File, usize), &'static str> {
+    open_audio_source(dir, name, false)
+}
+
+// Only an opaque artifact in the trusted output root may have the second
+// hard-link name created by link_stage. Source assets never inherit this
+// exception, even if they have a render-like basename.
+fn open_audio_source(dir: &Path, name: &str, artifact: bool) -> Result<(std::fs::File, usize), &'static str> {
     if !source_name(name) { return Err("WAV or FLAC asset must be a portable basename"); }
+    let private_file = |m: &std::fs::Metadata| m.file_type().is_file() &&
+        (m.nlink() == 1 || (artifact && m.nlink() == 2));
     let limit = audio_container_limit(name) as u64;
     let path = dir.join(name);
     let meta = std::fs::symlink_metadata(path.as_path()).map_err(|_| "cannot read asset")?;
-    if !meta.file_type().is_file() { return Err("asset must be a regular file, not a link"); }
+    if !private_file(&meta) { return Err("asset must be a private regular file, not a link"); }
     if meta.len() > limit {
         return Err(if flac_name(name) { "FLAC input exceeds 16 MiB" } else { "WAV container exceeds byte limit" });
     }
@@ -420,9 +429,10 @@ pub(crate) fn open_source(dir: &Path, name: &str) -> Result<(std::fs::File, usiz
     let file = std::fs::OpenOptions::new().read(true).custom_flags(flags)
         .open(path.as_path()).map_err(|_| "cannot read asset")?;
     let opened = file.metadata().map_err(|_| "cannot read asset metadata")?;
-    if !opened.file_type().is_file() || opened.len() > limit {
-        return Err("opened asset must be a bounded regular file");
+    if !private_file(&opened) || opened.len() > limit || opened.dev() != meta.dev() || opened.ino() != meta.ino() || opened.nlink() != meta.nlink() {
+        return Err("opened asset changed or is not a bounded private regular file");
     }
+    if artifact { file_open::check_artifact_alias(dir, name, &file, &opened)?; }
     Ok((file, opened.len() as usize))
 }
 
@@ -432,14 +442,14 @@ fn load(
 ) -> Result<master::SourceAudio, &'static str> {
     let limit = (*budget).min(MAX_INPUT);
     let mut remaining = limit;
-    let clip = read_source_checked(dir, name, None, &mut remaining, resident, flac_work, false, None, &|| ticket.check());
+    let clip = read_source_checked(dir, name, None, &mut remaining, resident, flac_work, false, false, None, &|| ticket.check());
     *budget -= limit - remaining;
     clip.map(|(clip, _)| clip)
 }
 
 
-fn inspect(dir: &Path, asset: &str, passive: bool) -> Result<String, &'static str> {
-    let (mut file, length) = open_source(dir, asset)?;
+fn inspect(dir: &Path, asset: &str, passive: bool, artifact: bool) -> Result<String, &'static str> {
+    let (mut file, length) = open_audio_source(dir, asset, artifact)?;
     if flac_name(asset) {
         let layout = read_flac_layout(&mut file, length)?;
         let sample_format = master::format_name(&layout.format());
@@ -511,14 +521,14 @@ fn inspect_selection(assets: &Path, outputs: &Path, args: &Json) -> Result<Strin
             if crate::preset::name(name) {
                 return Ok(report(&crate::preset::read(assets, name)?.summary()));
             }
-            inspect(assets, name, false)
+            inspect(assets, name, false, false)
         }
         (None, Some(a)) => {
             if args.get("offset").is_some() || args.get("limit").is_some() || args.get("revision").is_some() {
                 return Err("only instrument inspection accepts zone pages");
             }
             let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
-            inspect(outputs, &name, true)
+            inspect(outputs, &name, true, true)
         }
         _ => Err("provide exactly one of asset or artifact"),
     }
@@ -1444,19 +1454,19 @@ fn source_window(
 fn read_source(
     dir: &Path, name: &str, range: Option<(usize, usize)>,
     budget: &mut usize, resident: usize, flac_work: &mut usize,
-    passive: bool, audition_as_file: Option<bool>,
+    passive: bool, artifact: bool, audition_as_file: Option<bool>,
 ) -> Result<(master::SourceAudio, usize), &'static str> {
-    read_source_checked(dir, name, range, budget, resident, flac_work, passive, audition_as_file, &|| Ok(()))
+    read_source_checked(dir, name, range, budget, resident, flac_work, passive, artifact, audition_as_file, &|| Ok(()))
 }
 
 
 fn read_source_checked(
     dir: &Path, name: &str, range: Option<(usize, usize)>,
     budget: &mut usize, resident: usize, flac_work: &mut usize,
-    passive: bool, audition_as_file: Option<bool>, check: &impl Fn() -> Result<(), &'static str>,
+    passive: bool, artifact: bool, audition_as_file: Option<bool>, check: &impl Fn() -> Result<(), &'static str>,
 ) -> Result<(master::SourceAudio, usize), &'static str> {
     check()?;
-    let (mut file, length) = open_source(dir, name)?;
+    let (mut file, length) = open_audio_source(dir, name, artifact)?;
     if flac_name(name) {
         if length > *budget { return Err("asset or cumulative job input exceeds byte limit"); }
         *budget -= length;
@@ -1519,11 +1529,11 @@ fn store_audition(outputs: &Path, clip: &audio::Audio) -> Result<(String, String
 }
 
 
-fn preview(dir: &Path, outputs: &Path, name: &str, start: usize, count: usize, as_artifact: bool) -> Result<String, &'static str> {
+fn preview(dir: &Path, outputs: &Path, name: &str, start: usize, count: usize, as_artifact: bool, artifact: bool) -> Result<String, &'static str> {
     let mut raw_budget = MAX_INPUT;
     let mut flac_work = flac::MAX_DECODE_WORK;
     let (source, source_frames) = read_source(dir, name, Some((start, count)),
-        &mut raw_budget, MAX_RESIDENT_DECODED, &mut flac_work, true, Some(as_artifact))?;
+        &mut raw_budget, MAX_RESIDENT_DECODED, &mut flac_work, true, artifact, Some(as_artifact))?;
     let format = source.format_name();
     let shift = master::preview_shift(&source);
     let clip = master::preview_pcm16(source, shift);
@@ -1547,10 +1557,10 @@ fn preview_selection(assets: &Path, outputs: &Path, args: &Json) -> Result<Strin
     let count = args.frame("frame_count").ok_or("frame_count must be a positive integer")?;
     let as_artifact = artifact_delivery(args)?;
     match (args.get("asset"), args.get("artifact")) {
-        (Some(a), None) => preview(assets, outputs, a.string().ok_or("expected an asset name")?, start, count, as_artifact),
+        (Some(a), None) => preview(assets, outputs, a.string().ok_or("expected an asset name")?, start, count, as_artifact, false),
         (None, Some(a)) => {
             let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
-            preview(outputs, outputs, &name, start, count, as_artifact)
+            preview(outputs, outputs, &name, start, count, as_artifact, true)
         }
         _ => Err("provide exactly one of asset or artifact"),
     }
@@ -1699,7 +1709,7 @@ fn analysis_window(range: Option<(usize, usize)>, frames: usize, rate: u32, chan
 }
 
 
-fn analyze(dir: &Path, name: &str, args: &Json, ticket: &Ticket) -> Result<String, &'static str> {
+fn analyze(dir: &Path, name: &str, args: &Json, ticket: &Ticket, artifact: bool) -> Result<String, &'static str> {
     let pitch = if let Some(data) = args.get("pitch") {
         if args.get("bins").is_some() || args.get("rail_limit").is_some() || args.get("meters").is_some() {
             return Err("sample pitch cannot be combined with waveform or meter options");
@@ -1724,7 +1734,7 @@ fn analyze(dir: &Path, name: &str, args: &Json, ticket: &Ticket) -> Result<Strin
     };
 
     ticket.check()?;
-    let (mut file, length) = open_source(dir, name)?;
+    let (mut file, length) = open_audio_source(dir, name, artifact)?;
     let version = crate::stream::version(&file)?;
     if flac_name(name) {
         let layout = read_flac_layout(&mut file, length)?;
@@ -1780,10 +1790,10 @@ fn analyze(dir: &Path, name: &str, args: &Json, ticket: &Ticket) -> Result<Strin
 
 fn analyze_selection(assets: &Path, outputs: &Path, args: &Json, ticket: &Ticket) -> Result<String, &'static str> {
     match (args.get("asset"), args.get("artifact")) {
-        (Some(a), None) => analyze(assets, a.string().ok_or("expected an asset name")?, args, ticket),
+        (Some(a), None) => analyze(assets, a.string().ok_or("expected an asset name")?, args, ticket, false),
         (None, Some(a)) => {
             let name = artifact_name(a.string().ok_or("expected an artifact handle")?)?;
-            analyze(outputs, &name, args, ticket)
+            analyze(outputs, &name, args, ticket, true)
         }
         _ => Err("provide exactly one of asset or artifact"),
     }
@@ -1841,9 +1851,9 @@ fn compare(outputs: &Path, args: &Json) -> Result<String, &'static str> {
     let mut raw_budget = MAX_INPUT;
     let mut flac_work = 0; // Compare resolves WAV artifacts only.
     let (a_source, _) = read_source(outputs, &a_name, Some((start, count)),
-        &mut raw_budget, MAX_RESIDENT_DECODED, &mut flac_work, true, Some(as_artifact))?;
+        &mut raw_budget, MAX_RESIDENT_DECODED, &mut flac_work, true, true, Some(as_artifact))?;
     let (b_source, _) = read_source(outputs, &b_name, Some((b_start, count)),
-        &mut raw_budget, MAX_RESIDENT_DECODED - a_source.resident_bytes(), &mut flac_work, true, Some(as_artifact))?;
+        &mut raw_budget, MAX_RESIDENT_DECODED - a_source.resident_bytes(), &mut flac_work, true, true, Some(as_artifact))?;
     if a_source.rate() != b_source.rate() || a_source.channels() != b_source.channels() {
         return Err("comparison requires matching sample rates and channel counts");
     }
@@ -2051,8 +2061,8 @@ fn execute(assets: &Path, outputs: &Path, writable: bool, job: &mcp_queue::Job) 
     // writes can be cancelled until their actual publication point.
     let defer_file=params.field("name")==Some("nora_library") && crate::library::cancellable_instrument_file(args);
     let defer_audio=params.field("name")==Some("nora_library") && crate::library::cancellable_audio(args);
-    let defer_selection=params.field("name")==Some("nora_library") && crate::archive::cancellable_selection(args);
-    if !defer_file && !defer_audio && !defer_selection && matches!(classify(&req), Class::Barrier | Class::PatternWrite) && ticket.commit().is_err() { return String::new(); }
+    let defer_archive=params.field("name")==Some("nora_library") && crate::archive::cancellable_write(args);
+    if !defer_file && !defer_audio && !defer_archive && matches!(classify(&req), Class::Barrier | Class::PatternWrite) && ticket.commit().is_err() { return String::new(); }
     let r = match params.field("name") {
         Some("nora_spec") if args.only(&[]) => Ok(text(&format!("{}\nMCP: input paths are asset basenames under the configured root. Omit output for a unique render. Use the returned handle as artifact in nora_inspect or nora_preview. Inline preview limit: 192000 PCM bytes; file auditions up to four seconds per clip.\n", cli::SPEC), false)),
         Some("nora_inspect") if args.only(&["asset", "artifact", "offset", "limit", "revision"]) => {
@@ -2170,14 +2180,142 @@ pub fn run(assets: &str, outputs: &str, writable: bool, command: Option<(LocalOp
 }
 
 
-fn read_frames(queue: &Queue, writer: &mpsc::SyncSender<String>) -> Result<(), &'static str> {
-    let mut stdin = std::io::stdin();
+// MCP is the only CLI mode with a two-way, long-lived transport. Do not
+// buffer its output in Stdout's LineWriter: an interrupted/nonblocking
+// partial write must have exactly one owner and never be retried wholesale.
+// A stalled consumer gets five seconds without any byte of progress, not
+// a deadline for the entire response. A healthy slow reader is still legal.
+mod stdio_transport {
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+    use std::time::{Duration, Instant};
+
+    const INTERVAL_MS: i32 = 200;
+    const STALL: Duration = Duration::from_secs(5);
+    // These POSIX ABI values are shared by the Linux x86_64 and Darwin
+    // architectures already admitted by file_open::read_flags; other
+    // architectures fail before creating or changing any descriptor.
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const POLLIN: i16 = 0x01;
+    const POLLOUT: i16 = 0x04;
+    const POLLERR: i16 = 0x08;
+    const POLLHUP: i16 = 0x10;
+    const POLLNVAL: i16 = 0x20;
+    const BAD: i16 = POLLERR | POLLHUP | POLLNVAL;
+    #[cfg(target_os="linux")]
+    type PollCount = usize;
+    #[cfg(not(target_os="linux"))]
+    type PollCount = u32;
+
+    #[repr(C)]
+    struct PollFd { fd: RawFd, events: i16, revents: i16 }
+    unsafe extern "C" {
+        fn fcntl(fd: RawFd, cmd: i32, ...) -> i32;
+        fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
+    }
+
+    fn poll_fd(fd: RawFd, events: i16, ms: i32) -> io::Result<i16> {
+        let mut item = PollFd { fd, events, revents: 0 };
+        // SAFETY: exactly one initialized repr(C) pollfd for the supported
+        // ABI; poll borrows it only for the call. The owning File lives
+        // throughout. A signal can interrupt the wait without consuming IO.
+        let n = unsafe { poll(&mut item, 1, ms) };
+        if n >= 0 { return Ok(item.revents); }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted { Ok(0) } else { Err(err) }
+    }
+
+    fn broken() -> io::Error { io::Error::new(io::ErrorKind::BrokenPipe, "MCP pipe closed") }
+    fn stalled() -> io::Error { io::Error::new(io::ErrorKind::TimedOut, "MCP output made no progress") }
+
+    pub(super) struct Pipe { file: File, nonblock: i32, changed: bool }
+    impl Pipe {
+        fn new(source: BorrowedFd<'_>) -> io::Result<Self> {
+            let nonblock = crate::file_open::read_flags(true)
+                .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?;
+            let file = File::from(source.try_clone_to_owned()?);
+            let fd = file.as_raw_fd();
+            // SAFETY: fcntl takes a live owned descriptor and command with
+            // no extra argument (GETFL) or one promoted int (SETFL). This
+            // changes only the dedicated MCP endpoint's status flags.
+            let flags = unsafe { fcntl(fd, F_GETFL) };
+            if flags < 0 { return Err(io::Error::last_os_error()); }
+            let changed = flags & nonblock == 0;
+            if changed && unsafe { fcntl(fd, F_SETFL, flags | nonblock) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { file, nonblock, changed })
+        }
+        pub(super) fn input() -> io::Result<Self> { Self::new(io::stdin().as_fd()) }
+        pub(super) fn output() -> io::Result<Self> { Self::new(io::stdout().as_fd()) }
+
+        // Keep the main ingress reader interruptible after an output failure,
+        // without closing its descriptor from another thread or altering EOF.
+        pub(super) fn read_ready(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+            let flags = poll_fd(self.file.as_raw_fd(), POLLIN, INTERVAL_MS)?;
+            if flags & (POLLERR | POLLNVAL) != 0 { return Err(broken()); }
+            if flags & (POLLIN | POLLHUP) == 0 { return Ok(None); }
+            match self.file.read(buf) {
+                Ok(n) => Ok(Some(n)),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        // Probe readiness without writing a heartbeat. Darwin reports a
+        // closed pipe write end only when POLLOUT or POLLHUP is requested.
+        // The caller polls at idle intervals, never spinning on writability.
+        pub(super) fn probe(&mut self) -> io::Result<()> {
+            if poll_fd(self.file.as_raw_fd(), POLLOUT, 0)? & BAD != 0 { return Err(broken()); }
+            Ok(())
+        }
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if data.is_empty() { return Ok(0); }
+            let deadline = Instant::now() + STALL;
+            loop {
+                match self.file.write(data) {
+                    // write_all invokes us again only for the remaining
+                    // bytes. Real progress renews the stall allowance.
+                    Ok(n) => return Ok(n),
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {},
+                    Err(e) => return Err(e),
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { return Err(stalled()); }
+                let ms = (left.as_millis().min(STALL.as_millis()) as i32).max(1);
+                let flags = poll_fd(self.file.as_raw_fd(), POLLOUT, ms)?;
+                if flags & BAD != 0 { return Err(broken()); }
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> { self.file.flush() }
+    }
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            if self.changed {
+                // Restore only the status bit we added, not unrelated flags.
+                // SAFETY: same live owned descriptor and commands as new().
+                let fd = self.file.as_raw_fd();
+                let flags = unsafe { fcntl(fd, F_GETFL) };
+                if flags >= 0 { let _ = unsafe { fcntl(fd, F_SETFL, flags & !self.nonblock) }; }
+            }
+        }
+    }
+}
+
+fn read_frames(queue: &Queue, writer: &mpsc::SyncSender<String>,
+    stdin: &mut stdio_transport::Pipe) -> Result<(), &'static str> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut initialized = false;
     let mut over = false;
     loop {
-        let n = stdin.read(&mut chunk).map_err(|_| "MCP stdin failed")?;
+        if queue.transport_failed() { return Err("MCP transport failed"); }
+        let Some(n) = stdin.read_ready(&mut chunk).map_err(|_| "MCP stdin failed")? else { continue; };
         if n == 0 { return Ok(()); }
         for b in &chunk[..n] {
             if *b == b'\n' {
@@ -2209,6 +2347,8 @@ fn run_worker(queue: &Queue, writer: &mpsc::SyncSender<String>, assets: &Path, o
 
 
 fn serve(assets: &Path, outputs: &Path, writable: bool) -> Result<(), &'static str> {
+    let mut stdin = stdio_transport::Pipe::input().map_err(|_| "MCP stdin setup failed")?;
+    let mut stdout = stdio_transport::Pipe::output().map_err(|_| "MCP stdout setup failed")?;
     let queue = Queue::new();
     // One control worker and at most two render workers per stdio server.
     // A swarm host must cap the total number of servers as well.
@@ -2217,12 +2357,22 @@ fn serve(assets: &Path, outputs: &Path, writable: bool) -> Result<(), &'static s
         let (sender, receiver) = mpsc::sync_channel::<String>(mcp_queue::RESPONSE_QUEUE);
         let q = &queue;
         let write = scope.spawn(move || {
-            let mut stdout = std::io::stdout().lock();
-            while let Ok(reply) = receiver.recv() {
-                if stdout.write_all(reply.as_bytes()).and_then(|_| stdout.flush()).is_err() {
-                    q.close(true);
-                    return Err("MCP stdout failed");
+            loop {
+                match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(reply) => {
+                        if stdout.write_all(reply.as_bytes()).and_then(|_| stdout.flush()).is_ok() {
+                            continue;
+                        }
+                    },
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if stdout.probe().is_ok() { continue; }
+                    },
                 }
+                // Stop admission and cancel reversible work, but do not
+                // replay or revoke committed work on a lost reply.
+                q.close(true);
+                return Err("MCP stdout failed");
             }
             Ok(())
         });
@@ -2231,10 +2381,14 @@ fn serve(assets: &Path, outputs: &Path, writable: bool) -> Result<(), &'static s
             let metadata = worker == 0;
             scope.spawn(move || run_worker(q, &sender, assets, outputs, writable, metadata));
         }
-        let result = read_frames(q, &sender);
+        let result = read_frames(q, &sender, &mut stdin);
         q.close(result.is_err());
         drop(sender);
         let written = write.join().map_err(|_| "MCP response writer failed")?;
-        result.and(written)
+        // A full response queue can fail after clean request EOF. Do not
+        // claim a successful session when the old queue discarded replies.
+        result.and(written).and_then(|_| if q.transport_failed() {
+            Err("MCP response was not fully delivered")
+        } else { Ok(()) })
     })
 }

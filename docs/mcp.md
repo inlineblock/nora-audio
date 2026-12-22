@@ -8,7 +8,10 @@ Do not give an untrusted local process write access to either directory or
 their parents. MCP callers cannot choose a filesystem root. Paths in tools
 and layer lines use scoped Nora-resource or audio basenames with ASCII letters, digits,
 dots, underscores and hyphens. The first character must be alphanumeric.
-Assets must be regular files, not symlinks; output files are create-only.
+Audio inputs must be private regular files, not symbolic or hard links.
+Nora permits its own validated output aliases; output files are create-only.
+Nora is not an OS sandbox. Use dedicated trusted roots and enforce storage,
+process and access limits at the host.
 Successful renders return measured metadata and scoped handles. Preview requests return bounded, sample-exact WAV audio content separately from text metadata.
 
 - nora_spec(): running CLI recipe reference and MCP-specific limits.

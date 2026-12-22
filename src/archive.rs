@@ -148,10 +148,11 @@ fn read(file: &mut File, b: &mut [u8]) -> Check<()> {
     file.read_exact(b).map_err(|_| "archive or source was truncated")
 }
 
-fn transfer(input: &mut File, dst: &mut File, n: u64, buffer: &mut [u8]) -> Check<u64> {
+fn transfer(input: &mut File, dst: &mut File, n: u64, buffer: &mut [u8], ticket: Option<&Ticket>) -> Check<u64> {
     let mut left = n;
     let mut hash = FNV_INIT;
     while left > 0 {
+        archive_check(ticket)?;
         let size = left.min(buffer.len() as u64) as usize;
         let block = &mut buffer[..size];
         read(input, block)?;
@@ -504,7 +505,7 @@ fn read_instrument_member(file: &mut File,e: &Entry,ticket: Option<&Ticket>) -> 
     let mut buf=Vec::new();
     let mut checksum=FNV_INIT;
     while code.next(file,&mut buf,crate::instrument::LINE_BYTES)? {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         checksum=sum(checksum,&buf);
         parser.line(&buf)?;
     }
@@ -530,7 +531,7 @@ fn take_pattern_body(file:&mut File,index:&Index,name:&str,cap:usize) -> Check<V
 // Text sizes follow the existing *resource parser* budgets; binary member
 // sizes follow only the archive's configured total bytes. No audio decode.
 
-fn check_metadata(file: &mut File, index: &Index, name: &str) -> Check<String> {
+fn check_metadata(file: &mut File, index: &Index, name: &str, ticket: Option<&Ticket>) -> Check<String> {
     let mut text = Vec::new();
     let (info,notes) = header_info(file,index,name,&mut text)?;
     let mut cursor = Cursor::new(index.manifest,index.manifest_bytes);
@@ -543,6 +544,7 @@ fn check_metadata(file: &mut File, index: &Index, name: &str) -> Check<String> {
     let playback = title.master.map(|m|m.to_string());
     if expected_header.as_bytes() != text.as_slice() { return Err("archive manifest is not canonical"); }
     for i in 0..index.count {
+        archive_check(ticket)?;
         if !cursor.next(file,&mut text,TEXT_LINE)? { return Err("archive manifest is missing rows"); }
         let r = row(library::source(&text)?)?;
         let e = entry(file,index,i)?;
@@ -570,6 +572,7 @@ fn check_metadata(file: &mut File, index: &Index, name: &str) -> Check<String> {
             let mut hash = FNV_INIT;
             let mut takes=crate::recipe::TakeMetadata::new();
             while code.next(file,&mut row,RECIPE_LINE)? {
+                archive_check(ticket)?;
                 hash = sum(hash,&row);
                 let authored=library::source(&row)?;
                 let line=authored.strip_suffix('\n').unwrap_or(authored);
@@ -583,7 +586,7 @@ fn check_metadata(file: &mut File, index: &Index, name: &str) -> Check<String> {
             takes.finish(&mut take_remaining,|path,cap|take_pattern_body(file,index,path,cap))?;
         }
         else if tag == "instrument" {
-            let bank=read_instrument_member(file,&e,None)?;
+            let bank=read_instrument_member(file,&e,ticket)?;
             for source in bank.sources() { let _=look(file,index,source)?; }
         }
         else {
@@ -651,7 +654,7 @@ enum Edition<'a> {
 
 
 fn stage_bundle(root: &Path, scratch: &Path, name: &str, raw: &mut impl BufRead, lim: &Limits,
-    edition: Edition<'_>) -> Check<(File, u64, String)> {
+    edition: Edition<'_>, ticket: Option<&Ticket>) -> Check<(File, u64, String)> {
     let mut text = Vec::new();
     if !line(raw,&mut text)? { return Err("empty archive manifest"); }
     let mut title = header(library::source(&text)?)?;
@@ -697,6 +700,7 @@ fn stage_bundle(root: &Path, scratch: &Path, name: &str, raw: &mut impl BufRead,
     let mut previous = String::new();
     let mut buf = vec![0u8;WIDTH];
     while line(raw,&mut text)? {
+        archive_check(ticket)?;
         let t = library::source(&text)?.trim();
         if t.is_empty() || t.starts_with("#") { continue; }
         let mut fields=t.split_whitespace();
@@ -724,7 +728,7 @@ fn stage_bundle(root: &Path, scratch: &Path, name: &str, raw: &mut impl BufRead,
         let record_bytes = (count+1).checked_mul(RECORD).ok_or("archive index exceeds configured bound")?;
         grow(grow(end,manifest_bytes,lim.bytes)?,grow(record_bytes,FOOTER,lim.bytes)?,lim.bytes)?;
         let mut e = Entry { name:r.name.to_string(),offset,bytes,hash:0 };
-        e.hash = transfer(&mut member,&mut archive,bytes,&mut buf)?;
+        e.hash = transfer(&mut member,&mut archive,bytes,&mut buf,ticket)?;
         if claimed.as_ref().map_or(false,|c|c.bytes!=bytes || c.checksum!=e.hash) {
             return Err("retained rights are stale for the current resource bytes");
         }
@@ -738,9 +742,9 @@ fn stage_bundle(root: &Path, scratch: &Path, name: &str, raw: &mut impl BufRead,
     if count == 0 || (selected != PACK) != entry_name.is_some() { return Err("empty archive or missing project entry"); }
     let index_offset = offset + manifest_bytes;
     seek(&mut manifest_file,0)?;
-    transfer(&mut manifest_file,&mut archive,manifest_bytes,&mut buf)?;
+    transfer(&mut manifest_file,&mut archive,manifest_bytes,&mut buf,ticket)?;
     seek(&mut index_file,0)?;
-    transfer(&mut index_file,&mut archive,count*RECORD,&mut buf)?;
+    transfer(&mut index_file,&mut archive,count*RECORD,&mut buf,ticket)?;
     let mut footer = [0u8;48];
     footer[..8].copy_from_slice(END);
     for (i,value) in [index_offset,count,offset,manifest_bytes,selected].iter().enumerate() {
@@ -753,34 +757,36 @@ fn stage_bundle(root: &Path, scratch: &Path, name: &str, raw: &mut impl BufRead,
 
 
 fn archive_create(root: &Path, scratch: &Path, name: &str, args: &Json, lim: &Limits,
-    edition: Edition<'_>) -> Check<String> {
+    edition: Edition<'_>, ticket: Option<&Ticket>) -> Check<String> {
     let (mut staged,size,target) = match (args.get("manifest"),args.get("text")) {
         (Some(_),None) => {
             let manifest = args.field("manifest").ok_or("expected manifest basename")?;
             if !file_open::scoped_name(manifest,".txt") { return Err("archive manifest must be a scoped .txt resource"); }
             let (source,n) = open_file(root,manifest,lim.manifest)?;
-            stage_bundle(root,scratch,name,&mut BufReader::new(source.take(n)),lim,edition)?
+            stage_bundle(root,scratch,name,&mut BufReader::new(source.take(n)),lim,edition,ticket)?
         },
         (None,Some(_)) => {
             let src = args.field("text").ok_or("expected inline archive manifest text")?;
             if src.is_empty() { return Err("empty archive manifest"); }
             if src.len() as u64 > lim.manifest { return Err("archive manifest exceeds configured byte limit"); }
-            stage_bundle(root,scratch,name,&mut src.as_bytes(),lim,edition)?
+            stage_bundle(root,scratch,name,&mut src.as_bytes(),lim,edition,ticket)?
         },
         _ => return Err("supply exactly one of manifest (.txt basename) or text (inline manifest)"),
     };
     let index = read_index(&mut staged,size,lim)?;
-    let info = check_metadata(&mut staged,&index,&target)?;
+    let info = check_metadata(&mut staged,&index,&target,ticket)?;
     staged.sync_all().map_err(|_| "cannot sync archive file")?;
     drop(staged);
+    archive_commit(ticket)?;
     std::fs::hard_link(scratch.join("archive").as_path(),root.join(target.as_str()).as_path())
         .map_err(|_| "cannot create archive; resource must not exist")?;
     Ok(format!("{{{},\"bytes\":{},\"archive\":{}}}",info,size,quoted(&target)))
 }
 
 
-fn publish_file(outputs: &Path, name: &str, build: impl FnOnce(&mut File) -> Check<()>) -> Check<()> {
+fn publish_file(outputs: &Path, name: &str, ticket: Option<&Ticket>, build: impl FnOnce(&mut File) -> Check<()>) -> Check<()> {
     file_open::check_non_mint_output(name)?;
+    archive_check(ticket)?;
     let filename = format!(".nora-archive-{}",mcp::job_id()?);
     let path = outputs.join(filename.as_str());
     // Successful create reserves this exact scratch filename. Never remove
@@ -789,6 +795,7 @@ fn publish_file(outputs: &Path, name: &str, build: impl FnOnce(&mut File) -> Che
     let result = build(&mut file).and_then(|_| file.sync_all().map_err(|_| "cannot sync archive output"));
     drop(file);
     let result = result.and_then(|_| {
+        archive_commit(ticket)?;
         std::fs::hard_link(path.as_path(),outputs.join(name).as_path()).map_err(|_| "cannot publish archive output; file must not exist")
     });
     let _ = std::fs::remove_file(path.as_path());
@@ -796,8 +803,8 @@ fn publish_file(outputs: &Path, name: &str, build: impl FnOnce(&mut File) -> Che
 }
 
 
-fn install(root: &Path, scratch: &Path, file: &mut File, index: &Index, name: &str) -> Check<String> {
-    let info = check_metadata(file,index,name)?;
+fn install(root: &Path, scratch: &Path, file: &mut File, index: &Index, name: &str, ticket: Option<&Ticket>) -> Check<String> {
+    let info = check_metadata(file,index,name,ticket)?;
     let mut raw = Vec::new();
     let mut cursor = Cursor::new(index.manifest,index.manifest_bytes);
     cursor.next(file,&mut raw,TEXT_LINE)?;
@@ -810,12 +817,12 @@ fn install(root: &Path, scratch: &Path, file: &mut File, index: &Index, name: &s
         let e = entry(file,index,i)?;
         let mut dest = create_file(staging.as_path(),&e.name)?;
         seek(file,e.offset)?;
-        if transfer(file,&mut dest,e.bytes,&mut work)? != e.hash { return Err("archive payload checksum mismatch"); }
+        if transfer(file,&mut dest,e.bytes,&mut work,ticket)? != e.hash { return Err("archive payload checksum mismatch"); }
         dest.sync_all().map_err(|_| "cannot sync archive member")?;
     }
     let mut manifest = create_file(staging.as_path(),"MANIFEST.txt")?;
     seek(file,index.manifest)?;
-    transfer(file,&mut manifest,index.manifest_bytes,&mut work)?;
+    transfer(file,&mut manifest,index.manifest_bytes,&mut work,ticket)?;
     manifest.sync_all().map_err(|_| "cannot sync archive manifest")?;
     drop(manifest);
     let path = root.join(folder.as_str());
@@ -825,6 +832,7 @@ fn install(root: &Path, scratch: &Path, file: &mut File, index: &Index, name: &s
     }
     // Same root as the cooperative global library gate; all installers
     // honor that gate. File publications above additionally use no-replace.
+    archive_commit(ticket)?;
     std::fs::rename(staging.as_path(),path.as_path()).map_err(|_| "cannot install archive directory")?;
     Ok(format!("{{{},\"directory\":{}}}",info,quoted(&folder)))
 }
@@ -895,12 +903,17 @@ struct Chosen {
 
 struct Selection { roots: Vec<String>, items: Vec<Chosen>, bytes: u64 }
 
-pub(crate) fn cancellable_selection(args: &Json) -> bool {
-    args.field("action")==Some("archive_import") && args.get("members").is_some()
+pub(crate) fn cancellable_write(args: &Json) -> bool {
+    matches!(args.field("action"), Some("archive_create"|"archive_replace"|"archive_import"|"archive_export"|"archive_extract"))
 }
 
-fn selection_check(ticket: Option<&Ticket>) -> Check<()> {
+fn archive_check(ticket: Option<&Ticket>) -> Check<()> {
     if let Some(t)=ticket { t.check()?; }
+    Ok(())
+}
+
+fn archive_commit(ticket: Option<&Ticket>) -> Check<()> {
+    if let Some(t)=ticket { t.commit()?; }
     Ok(())
 }
 
@@ -919,7 +932,7 @@ fn selected_members(file: &mut File, index: &Index, head: &[u8], args: &Json, ti
     let mut names=std::collections::BTreeMap::new();
     let mut roots=Vec::with_capacity(values.len());
     for value in values {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         let Json::String(key)=value else { return Err("selection members must be basenames"); };
         let key=key.as_str();
         let tag=library::kind(key)?;
@@ -938,7 +951,7 @@ fn selected_members(file: &mut File, index: &Index, head: &[u8], args: &Json, ti
     // is silently rewritten. An unexpected dependency type fails closed.
     let mut sources=std::collections::BTreeSet::new();
     for key in &roots {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         let (e,tag)=names.get(&key.to_ascii_lowercase()).ok_or("missing selected member")?;
         let _=canonical_selected(file,index,head,e)?;
         if *tag=="audio" {
@@ -949,7 +962,7 @@ fn selected_members(file: &mut File, index: &Index, head: &[u8], args: &Json, ti
         if *tag=="instrument" {
             let bank=read_instrument_member(file,e,ticket)?;
             for dep in bank.sources() {
-                selection_check(ticket)?;
+                archive_check(ticket)?;
                 sources.insert(dep.to_string());
             }
             continue;
@@ -965,7 +978,7 @@ fn selected_members(file: &mut File, index: &Index, head: &[u8], args: &Json, ti
         }
     }
     for dep in sources {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         let lower=dep.to_ascii_lowercase();
         if let Some((e,_))=names.get(&lower) {
             if e.name!=dep { return Err("selection names must match exact case"); }
@@ -1001,7 +1014,7 @@ fn verify_working_manifest(root: &Path, filename: &str, lim: &Limits, file: &mut
         .map(|item|(item.member.name.to_ascii_lowercase(),&item.member)).collect();
     let mut seen=std::collections::BTreeSet::new();
     while line(&mut scan,&mut buf)? {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         let body=library::source(&buf)?.trim();
         if body.is_empty() || body.starts_with('#') { continue; }
         let r=row(body)?;
@@ -1094,7 +1107,7 @@ fn same_existing(root: &Path, file: &mut File, e: &Entry, ticket: Option<&Ticket
     let mut old=vec![0u8;WIDTH];
     let mut checksum=FNV_INIT;
     while left>0 {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         let n=left.min(WIDTH as u64) as usize;
         read(file,&mut input[..n])?;
         read(&mut src,&mut old[..n])?;
@@ -1116,7 +1129,7 @@ fn prepare_selection(root: &Path, file: &mut File, index: &Index, head: &[u8], a
         .map(|(i,item)|(item.member.name.to_ascii_lowercase(),i)).collect();
     let mut exists=std::collections::BTreeSet::new();
     for current in std::fs::read_dir(root).map_err(|_|"cannot inspect selection destination")? {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         let entry=current.map_err(|_|"cannot read selection destination")?;
         let raw=entry.file_name();
         if let Some(name)=raw.to_str() {
@@ -1131,7 +1144,7 @@ fn prepare_selection(root: &Path, file: &mut File, index: &Index, head: &[u8], a
     let custody=root.join(SOURCE_RIGHTS);
     let claims=rights_registry(custody.as_path(),false)?;
     for (i,item) in result.items.iter_mut().enumerate() {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         if claims {
             let row=canonical_selected(file,index,head,&item.member)?;
             item.known_rights=existing_source_rights(custody.as_path(),&item.member.name.to_ascii_lowercase(),
@@ -1170,7 +1183,7 @@ fn transfer_selection(file: &mut File, e:&Entry, out:&mut File, ticket: Option<&
     let mut bytes=vec![0u8;WIDTH];
     let mut checksum=FNV_INIT;
     while left>0 {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         let n=left.min(WIDTH as u64) as usize;
         read(file,&mut bytes[..n])?;
         write(out,&bytes[..n])?;
@@ -1226,7 +1239,7 @@ fn select_install(root: &Path, scratch: &Path, file: &mut File, index: &Index, h
         std::fs::DirBuilder::new().mode(0o700).create(p).map_err(|_|"cannot create private selection stage")?;
     }
     for item in &plan.items {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         if item.existing.is_none() {
             let mut dest=create_file(data.as_path(),&item.member.name)?;
             transfer_selection(file,&item.member,&mut dest,ticket)?;
@@ -1242,7 +1255,7 @@ fn select_install(root: &Path, scratch: &Path, file: &mut File, index: &Index, h
     // Recheck all existing leaves after staging. Nothing visible has been
     // written yet, including the rights directory.
     for item in &plan.items {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         match &item.existing {
             Some(expected) => {
                 let (mut live,_)=open_file(root,&item.member.name,item.member.bytes)?;
@@ -1271,7 +1284,7 @@ fn select_install(root: &Path, scratch: &Path, file: &mut File, index: &Index, h
     verify_working_manifest(root,"PACK.txt",lim,file,index,head,&plan,ticket)?;
     let previous=rights_registry(custody.as_path(),false)?;
     for item in &plan.items {
-        selection_check(ticket)?;
+        archive_check(ticket)?;
         if item.known_rights {
             let canonical=canonical_selected(file,index,head,&item.member)?;
             if !previous || !existing_source_rights(custody.as_path(),&item.member.name.to_ascii_lowercase(),
@@ -1281,8 +1294,8 @@ fn select_install(root: &Path, scratch: &Path, file: &mut File, index: &Index, h
         }
     }
     guard_revision(file,name,args)?;
-    selection_check(ticket)?;
-    if let Some(t)=ticket { t.commit()?; }
+    archive_check(ticket)?;
+    archive_commit(ticket)?;
 
     let mut ours=Vec::new();
     let result=(|| -> Check<()> {
@@ -1316,6 +1329,7 @@ fn select_install(root: &Path, scratch: &Path, file: &mut File, index: &Index, h
 pub(crate) fn run(root: &Path, outputs: &Path, scratch: Option<&Path>, args: &Json,
     action: &str, name: &str, ticket: Option<&Ticket>,
 ) -> Check<String> {
+    archive_check(ticket)?;
     let _ = suffix(name)?;
     let lim = limits()?;
     if action == "archive_create" {
@@ -1327,7 +1341,7 @@ pub(crate) fn run(root: &Path, outputs: &Path, scratch: Option<&Path>, args: &Js
                 }
                 Edition::Promote(args.field("version").ok_or("expected new archive version string")?)
             };
-        return archive_create(root,scratch.ok_or("archive create requires write access")?,name,args,&lim,edition);
+        return archive_create(root,scratch.ok_or("archive create requires write access")?,name,args,&lim,edition,ticket);
     }
     if matches!(action,"archive_retire"|"archive_restore") {
         let _=scratch.ok_or("archive move requires write access")?;
@@ -1353,7 +1367,7 @@ pub(crate) fn run(root: &Path, outputs: &Path, scratch: Option<&Path>, args: &Js
             let stage=scratch.ok_or("archive replace requires write access")?;
             guard_revision(&file,name,args)?;
             let prior=header(library::source(&head)?)?;
-            archive_create(root,stage,name,args,&lim,Edition::Replace(prior.name,version_numbers(prior.version)?))
+            archive_create(root,stage,name,args,&lim,Edition::Replace(prior.name,version_numbers(prior.version)?),ticket)
         },
         "archive_inspect" => {
             if args.get("members").is_some() {
@@ -1423,29 +1437,29 @@ pub(crate) fn run(root: &Path, outputs: &Path, scratch: Option<&Path>, args: &Js
             let e = look(&mut file,&index,key)?;
             let mut rows = manifest_rows(&mut file,&index,&head,key)?;
             let receipt = item(&mut file,&mut rows,&head,&e,&mut Vec::new())?;
-            publish_file(outputs,&e.name,|out| {
+            publish_file(outputs,&e.name,ticket,|out| {
                 seek(&mut file,e.offset)?;
                 let mut work=vec![0u8;WIDTH];
-                if transfer(&mut file,out,e.bytes,&mut work)? != e.hash { return Err("archive payload checksum mismatch"); }
+                if transfer(&mut file,out,e.bytes,&mut work,ticket)? != e.hash { return Err("archive payload checksum mismatch"); }
                 Ok(())
             })?;
             Ok(receipt)
         },
         "archive_export" => {
             if !args.only(&["action","name"]) { return Err("unexpected archive_export option"); }
-            let _ = check_metadata(&mut file,&index,name)?;
+            let _ = check_metadata(&mut file,&index,name,ticket)?;
             // Validate in the same streaming pass that writes the copy.
             // Entries are contiguous because check_metadata verified them.
-            publish_file(outputs,name,|out| {
+            publish_file(outputs,name,ticket,|out| {
                 write(out,MAGIC)?;
                 let mut buf=vec![0u8;WIDTH];
                 for i in 0..index.count {
                     let e=entry(&mut file,&index,i)?;
                     seek(&mut file,e.offset)?;
-                    if transfer(&mut file,out,e.bytes,&mut buf)? != e.hash { return Err("archive payload checksum mismatch"); }
+                    if transfer(&mut file,out,e.bytes,&mut buf,ticket)? != e.hash { return Err("archive payload checksum mismatch"); }
                 }
                 seek(&mut file,index.manifest)?;
-                transfer(&mut file,out,size-index.manifest,&mut buf)?;
+                transfer(&mut file,out,size-index.manifest,&mut buf,ticket)?;
                 Ok(())
             })?;
             Ok(format!("{{{},\"bytes\":{},\"archive\":{}}}",info,size,quoted(name)))
@@ -1457,8 +1471,81 @@ pub(crate) fn run(root: &Path, outputs: &Path, scratch: Option<&Path>, args: &Js
                 return select_install(root,stage,&mut file,&index,&head,name,args,&lim,ticket);
             }
             if !args.only(&["action","name"]) { return Err("unexpected archive_import option"); }
-            install(root,stage,&mut file,&index,name)
+            install(root,stage,&mut file,&index,name,ticket)
         },
         _ => Err("unknown archive action"),
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use crate::mcp_queue::{Class, Queue, Submit};
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let path=std::env::temp_dir().join(format!("nora-archive-cancel-{}",mcp::job_id().unwrap()));
+            std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn cancellation_after_staging_cannot_publish_output() {
+        let root=TempDir::new();
+        let queue=Queue::new();
+        assert!(matches!(queue.submit("1",b"",Class::Barrier),Submit::Accepted));
+        let job=queue.take(false).unwrap();
+        let result=publish_file(&root.0,"example.norp",Some(&job.ticket),|out| {
+            write(out,b"staged bytes")?;
+            queue.cancel("1");
+            Ok(())
+        });
+        assert_eq!(result,Err(crate::mcp_queue::CANCELLED));
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(),0);
+    }
+
+    #[test]
+    fn cancellation_before_transfer_cannot_write_blocks() {
+        let root=TempDir::new();
+        std::fs::write(root.0.join("source"),[42;1024]).unwrap();
+        let mut input=File::open(root.0.join("source")).unwrap();
+        let mut dest=create_file(&root.0,"stage").unwrap();
+        let queue=Queue::new();
+        assert!(matches!(queue.submit("1",b"",Class::Barrier),Submit::Accepted));
+        let job=queue.take(false).unwrap();
+        queue.cancel("1");
+        assert_eq!(transfer(&mut input,&mut dest,1024,&mut [0;64],Some(&job.ticket)),
+            Err(crate::mcp_queue::CANCELLED));
+        assert_eq!(dest.metadata().unwrap().len(),0);
+    }
+
+    #[test]
+    fn cancellation_after_publication_keeps_committed_output() {
+        let root=TempDir::new();
+        let queue=Queue::new();
+        assert!(matches!(queue.submit("1",b"",Class::Barrier),Submit::Accepted));
+        let job=queue.take(false).unwrap();
+        publish_file(&root.0,"example.norp",Some(&job.ticket),|out|write(out,b"committed")).unwrap();
+        queue.cancel("1");
+        assert!(job.ticket.check().is_ok());
+        assert_eq!(std::fs::read(root.0.join("example.norp")).unwrap(),b"committed");
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(),1);
+    }
+
+    #[test]
+    fn all_streamed_writes_defer_the_initial_commit() {
+        for action in ["archive_create","archive_replace","archive_import","archive_export","archive_extract"] {
+            let args=Json::Object(vec![("action".into(),Json::String(action.into()))]);
+            assert!(cancellable_write(&args),"{action}");
+        }
+        for action in ["archive_retire","archive_restore","archive_inspect","archive_members","archive_get_notes"] {
+            let args=Json::Object(vec![("action".into(),Json::String(action.into()))]);
+            assert!(!cancellable_write(&args),"{action}");
+        }
     }
 }

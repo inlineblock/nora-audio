@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix="nora-mcp-") as work:
         assert i["result"]["protocolVersion"] == "2025-11-25"
         send(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
         tools = rpc(1,"tools/list")["result"]["tools"]
-        assert [t["name"] for t in tools] == ["nora_spec","nora_inspect","nora_preflight","nora_eval","nora_preview","nora_compare","nora_batch","nora_assets","nora_output_status","nora_sweep","nora_analyze","nora_library"]
+        assert [t["name"] for t in tools] == ["nora_diagnose","nora_spec","nora_inspect","nora_preflight","nora_eval","nora_preview","nora_compare","nora_batch","nora_assets","nora_output_status","nora_sweep","nora_analyze","nora_library"]
         spec = tool(2,"nora_spec")["content"][0]["text"]
         assert "mix RATE FRAMES" in spec
         info = tool(3,"nora_inspect",{"asset":"hit.wav"})["structuredContent"]

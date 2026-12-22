@@ -71,7 +71,17 @@ def verify(root):
         fail(good.replace("out=8", "out=300", 1), 6, "in/out", "source range outside recording or empty")
         fail(good.replace(" out=8 resample", " out=8", 1), 6, "resample", "sample-rate mismatch; add resample to the layer")
         fail(good.replace("Bowl_Loop.wav", "../private.wav", 1), 6, "asset", "WAV or FLAC asset must be a portable basename")
-        fail(good.replace("Bowl_Loop.wav", "alias.wav", 1), 6, "asset", "asset must be a regular file, not a link")
+        private_file = "asset must be a private regular file, not a link"
+        fail(good.replace("Bowl_Loop.wav", "alias.wav", 1), 6, "asset", private_file)
+        linked = assets / "linked.wav"
+        os.link(assets / "Bowl_Loop.wav", linked)
+        try:
+            fail(good.replace("Bowl_Loop.wav", linked.name, 1), 6, "asset", private_file)
+            fail(good, 6, "asset", private_file)
+        finally:
+            linked.unlink()
+        restored = call("nora_preflight", good, channels=1, format="pcm24")
+        assert not restored["isError"] and restored["structuredContent"] == estimates, restored
         fail(good.replace("Bowl_Loop.wav", "absent.wav", 1), 6, "asset", "cannot read asset",resource="absent.wav")
         fail(good.replace("Wide master", "Wide Nonexistent"), None, "graph", "bus routes to an unknown output bus")
         fail(intro+"effect Wide reverb Bowl_Loop.wav 1 .5", None, "reverb", "reverb impulse rate must match the mix; resample it first")

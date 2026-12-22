@@ -67,6 +67,7 @@ fn open_resource(root: &Path, name: &str, cap: usize, artifact: bool) -> Check<(
     let info = file.metadata().map_err(|_| "cannot read library metadata")?;
     if audio_stamp(&info,artifact)?!=identity { return Err("resource changed before processing"); }
     if info.len()==0 || info.len()>cap as u64 { return Err("empty, linked or oversized library resource"); }
+    if artifact { file_open::check_artifact_alias(root,name,&file,&info)?; }
     Ok((file,info.len()))
 }
 

@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -278,10 +279,10 @@ with tempfile.TemporaryDirectory(prefix="nora-batch-") as work:
     assert partial["structuredContent"]["cache_hits"] == 1
     assert not list(outputs.glob(".nora-*.tmp"))
 
-    # Reuse is only by validated basename inside the session; five distinct
-    # filenames conservatively charge five inputs even on shared inodes.
+    # Reuse is only by validated basename inside the session. Five independent
+    # private files conservatively charge five inputs, even with identical bytes.
     for i in range(5):
-        os.link(assets / "field.wav", assets / f"field-{i}.wav")
+        shutil.copyfile(assets / "field.wav", assets / f"field-{i}.wav")
     [budgeted] = run_tools(assets, outputs, ("nora_batch", {"recipes": [
         variants[0].replace("field.wav", f"field-{i}.wav") for i in range(5)
     ]}))
