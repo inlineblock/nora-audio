@@ -20,6 +20,10 @@ by the engine.
 > predates local file-access and MCP lifecycle fixes. See [Security](SECURITY.md)
 > and [the install guide](docs/install.md).
 
+[![Nora Studio browser demo showing the After the Ferry arrangement, seven tracks, master waveform and inspector](docs/images/nora-studio.png)](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry)
+
+*Nora Studio: After the Ferry. Read-only browser demo; click to open it.*
+
 ## What makes Nora agent-first
 
 - **Edit the change, not the whole song.** Read and patch selected notes by
