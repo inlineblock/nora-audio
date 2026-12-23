@@ -1,214 +1,272 @@
 # Nora
 
-An agent-first, headless audio studio for building, editing and rendering
-repeatable sound and music projects. Nora’s native engine is written in Rust,
-with builds for Linux x86-64 and Apple Silicon.
+**Audio creation and engineering, built for AI agents.**
 
-## Start here
+Compose a score, design an instrument, mix a song, render variations, and
+inspect the results with a local Rust engine. Agents edit compact, revision-aware
+source directly through MCP or the CLI. Humans open the project in
+**Nora Studio** to explore the arrangement and hear the exact rendered master.
 
-- **Build current source:** [Linux x86-64 or Apple Silicon source build](docs/install.md).
-  [Create and reopen Clock Study](docs/clock-study-quickstart.md), an original
-  example with a playable master.
-- **Open a complete musical example:** [Rainlight Crossing](examples/rainlight-crossing/README.md)
-  is an original sample-free cue with an editable score and a portable project.
-  Its documented native streaming render reproduces its embedded master.
-- **Author with MCP:** [Start a session from scratch](docs/agent-quickstart.md).
-  Preflight and render a saved recipe by name, materialize a rendered WAV by
-  handle, and build a portable project. Use inline manifest text to avoid
-  staging a new file; prefer the basename when the exact manifest is already
-  saved, especially for a large archive.
-- **Open a project:** [Self-host the MIT read-only viewer](studio/README.md), or
-  [try the hosted demo](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry).
-  The standalone viewer opens local files without uploading them. It plays an
-  embedded master when present, not a browser recreation of the native mix.
-  The current Studio viewer does not parse typed rack bindings, the keyed gate
-  or recorded-transition syntax; use the native CLI or MCP for those projects.
-- **Security update:** Build the current source using the [install guide](docs/install.md).
-  The [historical v0.1.0 Linux download](https://github.com/inlineblock/nora-audio/releases/tag/v0.1.0)
-  predates file-access and MCP connection-lifecycle fixes and is not recommended.
-  A checksum verifies the old download's integrity, not that it includes these fixes.
+[**Play the Studio demo**](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry) ·
+[**Build Nora**](docs/install.md) ·
+[**Connect an agent (MCP)**](docs/agent-quickstart.md) ·
+[**Benchmarks**](#performance)
 
-## What current source can do
+**MIT-licensed developer preview** · Linux x86-64 and Apple Silicon engine
+source builds · Local browser Studio · No API key or hosted service needed
+by the engine.
 
-- Compose with reusable note patterns, tempo maps, procedural voices and sample
-  instruments with held sustains and pitch bends. [Build a held additive voice](docs/held-harmonic.md)
-  or [shape a single note](docs/note-amplitude.md) without changing the other notes on its bus.
-  [Build a two-operator FM patch](docs/held-fm.md) or
-  [check the root of a recorded sample](docs/sample-root.md) before mapping its notes.
-- [Place an already-recorded note transition](docs/recorded-transitions.md)
-  by an explicit destination marker. This does not infer legato or join separate notes.
-- Edit and reopen an indexed `.norie` project or share a `.norp` pack. Read notes
-  and selected member credits without loading its audio. [Create and reopen an example project](docs/clock-study-quickstart.md) · [Format](docs/indexed-archives.md).
-- [Morph a wavetable while a note holds](docs/wavetable.md). A shorter export keeps the same note clock.
-- [Route post-rack sends](docs/sends.md) to a shared return without printing an intermediate file.
-- [Edit selected notes without resending a whole pattern](docs/typed-note-crud.md) and
-  [read a large instrument map by revision](docs/library.md#large-instruments).
-- [Save a section's selected note take](docs/section-takes.md), while retaining
-  its alternatives in the same editable project.
-- [Carry exact retained credits](docs/indexed-archives.md#carry-source-credits-into-a-new-archive) into a new project.
-- [Bring selected resources and their dependencies into an existing project](docs/indexed-archives.md#reuse-selected-resources-in-an-open-project).
-- Render a full mix through bounded streamed MCP eval. Nora reads PCM16,
-  PCM24 and float32 WAV plus native mono/stereo 16-/24-bit FLAC. Full renders,
-  stems and audition outputs are WAV; Nora does not export FLAC, MP3 or AAC.
-  [Input formats](docs/ingest.md) · [Run and cancel a render](docs/stream-eval.md).
-- Measure [whole programmes or selected ranges](docs/mcp.md) without
-  rendering them again. Integrated loudness is available at 44.1, 48 and
-  96 kHz; true peak is available at 48 and 96 kHz. Long analyses are cancellable.
-- Export [selected stem WAVs](docs/stem-export.md) from one unchanged song graph,
-  including post-effect buses and live sidechains.
-- Build guitar and room effects from the same rack used for render, audition and
-  parameter sweeps. [Bind a different automation curve on each use](docs/rack-curve-bindings.md)
-  or [key a gate from another bus](docs/noise-gate.md).
-  [Drive](docs/drive.md) · [Chorus and flanger](docs/moddelay.md) · [Phaser](docs/phaser.md).
+> Build the current source, not the historical v0.1.0 binary. That binary
+> predates local file-access and MCP lifecycle fixes. See [Security](SECURITY.md)
+> and [the install guide](docs/install.md).
 
-The source build scripts do not download or install toolchains. Apple Silicon
-instructions produce a local executable, not a notarized Mac download.
+## What makes Nora agent-first
 
-## Performance and agent cost
+- **Edit the change, not the whole song.** Read and patch selected notes by
+  revision. Stale writes fail instead of silently replacing someone else's work.
+- **Render locally.** Preflight a score, render it by name, and inspect or
+  audition a precise range using the artifact handle. Batch independent takes.
+- **Share one file.** A `.norie` can carry the editable score, dependencies,
+  credits and exact native master. Open it in Studio or give it to another agent.
 
-[Compare Linux agent workflows](docs/linux-workflow-benchmark.md) for measured
-JSONL traffic, latency and peak resident memory on pinned source cuts. Those
-results are workload-specific; they do not imply every current operation is
-faster than v0.1.0 or measure hosted service performance.
+The published Studio is a **read-only browser viewer**; the native engine is
+where edits and renders happen today. A native, editable desktop Studio is in
+development and has not been released. [Make and hear a project from scratch](docs/clock-study-quickstart.md).
 
-For one six-second, 580-note generated fixture on Linux source
-[`5afe26a`](https://github.com/inlineblock/nora-audio/commit/5afe26ad4a7a2d940a2606a9522d3532674d54ea),
-preflight plus render sent **245 request bytes by saved recipe name** versus
-**54,915 bytes with the recipe inline**. Both returned 1,479 reply bytes and
-the same WAV byte for byte. This compares an existing saved recipe to
-resending its text; it excludes one-time discovery and is not a timing or
-model-token measurement.
+## Performance
 
-The historical v0.1.0 x86-64 Linux release rendered 128 distinct takes with the same PCM
-per take across 1, 4, 16 and 64 parallel clients. With one client, typed sweeps
-used **82% less MCP wire traffic** than separate calls (30,792 vs 174,904 UTF-8
-bytes). At 16 clients, recipe batches finished in **69.45 ms median** with
-**25.1 MiB peak aggregate RSS**; at 64, typed sweeps were 71.29 ms and 91.7 MiB.
-This is local IPC on one machine, not model tokens or a service benchmark.
-[Reproduce with generated audio and see the full table](bench/mcp-parallel.md).
+Nora is designed to spend fewer tokens on audio work, use less RAM, and run many
+local jobs at once. Here are reproducible measurements from pinned builds,
+not blanket speed or quality claims for the latest source.
 
-![Measured Nora v0.1.0 time, MCP bytes, and peak aggregate resident memory at four concurrency levels](bench/results/linux/mcp-parallel-v0.1.0.svg)
+| Measured result | What was compared |
+| --- | --- |
+| **70–78% fewer authored tokens** | Compact Nora CLI recipes vs equivalent FFmpeg commands on a historical matched Apple Silicon Rust projection. |
+| **68% less MCP text traffic by token count** | One batch vs 32 separate requests, with byte-identical PCM. |
+| **3.90–3.93 MiB peak RSS** vs 35.06–35.54 MiB | Historical Linux Nora vs FFmpeg on matched three-second render workloads. |
+| **1,151 workflows/s**, 52.4 MiB aggregate RSS | Historical Linux source, 32 initialized MCP clients making independent note edits, preflights and renders; 128 workflows in the test wave. |
 
+![Measured authored recipe tokens and batched MCP request and reply tokens](bench/results/figures/agent-token-cost.png)
 
-The first matched Apple Silicon comparison passes the same audio fidelity gates.
-Nora's compact CLI recipes use **70–78% fewer authored tokens** than equivalent
-FFmpeg commands; one MCP batch uses **68% fewer request + response text tokens**
-than 32 separate calls, with byte-identical PCM.
+The token comparison uses `o200k_base` and excludes complete model context,
+billing and binary audio. The Linux comparisons were measured on their
+specified older source cuts. These are local software workloads, not model
+inference costs or a hosted-service benchmark.
+[Matched benchmark methods and raw results](bench/README.md) ·
+[Linux edit/render workload](docs/linux-workflow-benchmark.md).
 
-![Measured recipe tokens and batch MCP tokens](bench/results/figures/agent-token-cost.png)
+<details>
+<summary><strong>More timing, memory, parallelism and CPU/GPU measurements</strong></summary>
 
-![Matched portable elapsed-time comparison](bench/results/figures/matched-timing.png)
+- **Saved recipe vs inline recipe.** On Linux source
+  [`5afe26a`](https://github.com/inlineblock/nora-audio/commit/5afe26ad4a7a2d940a2606a9522d3532674d54ea),
+  preflight + render for a six-second, 580-note fixture used **245 request
+  bytes** by saved recipe name vs **54,915 bytes** with inline text. Both
+  returned 1,479 reply bytes and byte-identical WAVs. This compares using an
+  already saved recipe with resending it; it excludes one-time discovery.
+- **Parallel MCP.** The historical v0.1.0 Linux executable rendered the same
+  128 distinct half-second takes across 1, 4, 16 and 64 clients. At one client,
+  typed sweeps used 82% less wire traffic than separate calls (30,792 vs
+  174,904 UTF-8 bytes). At 16 clients, recipe batching took 69.45 ms median
+  with 25.1 MiB peak aggregate RSS; at 64, typed sweeps took 71.29 ms and
+  91.7 MiB. [Full table and reproducible fixture](bench/mcp-parallel.md).
+  These are wire bytes, not model tokens.
 
-![Matched peak resident memory comparison](bench/results/figures/matched-memory.png)
+![MCP time, wire bytes and aggregate resident memory at four concurrency levels](bench/results/linux/mcp-parallel-v0.1.0.svg)
 
-The historical Rust projection also used **80–83% less peak process RAM** (2.84–3.22 MiB
-versus 16.05–17.11 MiB); these are individual-process peaks, not total system or
-parallel worker memory. On a separate 20-second, eight-bus portable render,
-lazy allocation and last-use release reduced peak RSS from 139.73 to 66.41 MiB
-(52.5%) with identical output and 8.2% lower median elapsed time. See the
-[graph memory benchmark](docs/performance.md).
+- **Matched audio fidelity.** The historical Apple Silicon Rust projection
+  used 2.84–3.22 MiB peak process RAM versus 16.05–17.11 MiB for FFmpeg.
+  A separate 20-second, eight-bus render reduced peak RSS from 139.73 to
+  66.41 MiB (52.5%) and median time by 8.2% with identical output.
+  [Graph memory benchmark](docs/performance.md).
 
-These timing and memory graphs describe the earlier Rust projection at the
-measured source revision, not a fresh benchmark of this checkout. Token counts use `o200k_base` and exclude billing, full prompt
-context and binary audio. See the [benchmark methods and raw results](bench/README.md).
+![Matched Apple Silicon elapsed-time comparison](bench/results/figures/matched-timing.png)
+![Matched Apple Silicon peak process memory comparison](bench/results/figures/matched-memory.png)
 
-On an independent **x86-64 Linux** cloud run, the exact source at `71745e7`
-was built as a static portable projection and all 13 regression suites passed.
-Across matched three-second workloads, median fresh-process time was 9.28–34.74 ms
-versus FFmpeg's 155.05–190.31 ms, and repeated median peak process RAM
-was 3.90–3.93 MiB versus 35.06–35.54 MiB. All audio quality gates passed.
-The Linux RSS launcher isolates each child from the Python harness's inherited
-memory high-water mark. [Raw Linux result](bench/results/linux/71745e7-x86_64.json).
-This is a platform-specific historical measurement.
+- **Matched historical Linux projection.** On source `71745e7`, 13
+  regression suites and all audio quality gates passed. Across matched
+  three-second workloads, median fresh-process time was 9.28–34.74 ms
+  versus FFmpeg's 155.05–190.31 ms. Median peak process RAM was
+  3.90–3.93 MiB versus 35.06–35.54 MiB.
+  [Raw Linux receipt](bench/results/linux/71745e7-x86_64.json).
 
-![Matched Linux elapsed-time and peak RAM comparison](bench/results/linux/71745e7-x86_64.svg)
+![Matched Linux elapsed time and peak RAM](bench/results/linux/71745e7-x86_64.svg)
 
-An [independent Apple Metal experiment](bench/metal/README.md) compares CPU and GPU
-with identical samples: short mixes stay on CPU, while long offline convolution
-can benefit from Metal. These are separate Swift/Metal benchmarks, not measurements of the Nora runtime.
+- **Metal architecture experiment.** Separate Swift/Metal experiments
+  compared identical samples on CPU and GPU. Short mixes favored CPU;
+  long offline convolution could benefit from Metal. This is not a
+  benchmark of Nora's runtime. [Methods and raw results](bench/metal/README.md).
 
 ![M4 Max direct DSP CPU and Metal comparison](bench/metal/results/m4max-dsp.svg)
+![M4 Max full-tail impulse response FFT comparison](bench/metal/results/m4max-york-tail.svg)
 
-![M4 Max full-tail measured impulse response FFT comparison](bench/metal/results/m4max-york-tail.svg)
+Two historical internal agent-assisted production pilots drove features in Nora.
+One 12-second crowd-cue workflow reduced authored request tokens from
+8,079 to 1,755 using compact typed sweeps, with identical audio. A mono
+equipment-impact workflow preserved all 59,520 frames across PCM16, PCM24 and
+Float32, and produced the same two-take reel in a single MCP call, with exact
+cue boundaries and attribution. These were offline tasks, not independent
+listening approval or proof of final game playback. The recordings are not
+included.
 
-## Real production pilots
+</details>
 
-Two internal agent-assisted production trials used the Linux portable build on existing recorded ambience and impact audio. The trials drove true mono export, signed layer gain and typed effect/automation sweeps:
+## Start building
 
-- Three 12-second crowd-cue variants: authoring requests fell from 16,011 to
-  4,143 UTF-8 bytes (74% less), or 8,079 → 1,755 `o200k_base` request tokens (78% less);
-  compact typed sweeps produced PCM identical to
-  the equivalent expanded automation.
-- A 59,520-frame mono impact reel at 48 kHz retained every source sample across
-  PCM16, PCM24 and Float32, with stereo output unchanged relative to the prior
-  build. A four-second mono PCM16 audition used half the audio payload of stereo.
-- The same real two-take reel now renders in a single MCP call, including
-  sample-exact take boundaries, cue positions and source attribution in a
-  [compact manifest](docs/reels.md). The game-ready WAV is byte-identical.
+Clone the source:
 
-These were offline production tasks using actual recordings, not final runtime playback, independent human review, or listening approval. The original production recordings are not included.
+```sh
+git clone https://github.com/inlineblock/nora-audio.git nora
+cd nora
+```
 
-## Run a synthetic demo
+Build with a trusted, preinstalled toolchain. The wrappers compile the checked-in
+Rust source; they do not install compilers or targets.
 
-Build current source or unpack the historical Linux x86-64 binary beside its matching v0.1.0 checkout. Then run this plain-recipe smoke test:
+**Linux x86-64** (installed Rust 1.88.0 and matching musl standard library):
 
-    ./nora selftest
-    ./nora spec
-    python3 examples/make_demo.py
-    ./nora eval examples/demo.nora --out demo-v1.wav --channels 1
+```sh
+RUSTUP_TOOLCHAIN=1.88.0 sh tools/portable/build.sh ./nora
+./nora selftest
+```
 
-The executable needs no Python, FFmpeg, or Rust compiler at runtime. Python generates the demo input only. [Install, verify and build](docs/install.md).
+**Apple Silicon** (installed arm64 Rust compiler and Apple linker):
 
-The first slice reads real WAV recordings, arranges them on an exact sample clock,
-balances stereo, applies gain and fades, sums into wide accumulators and emits a
-deterministic stereo or mono PCM16 WAV plus machine-readable statistics. Inputs must match
-the mix rate unless the layer ends in explicit `resample`, e.g.
-`layer recordings/cleats-44100.wav 72000 950 -250 240 resample`. Start and fade
-are in **mix-rate frames**. Native rate conversion uses a Blackman-windowed sinc
-with integer sample/phase scheduling and Q20 weights. It keeps boundary samples
-constant beyond each edge and preserves DC. Converted samples retain Q20
-headroom through mixing; saturation occurs at final PCM16 export. Same-rate conversion is bit-exact and bypasses the
-filter. The CLI and scoped MCP tools also read bounded mono/stereo 16/24-bit native FLAC directly into the same mixer. FLAC inspect and preflight read metadata without decoding, while rendering validates the full stream. [Input formats and limits](docs/ingest.md). No sample libraries are bundled. Run from the project directory with local recordings.
-Outputs must be new files, so iteration cannot accidentally erase source recordings.
-`clipped_samples` counts actual clipping for eval; `rail_hits` reports source PCM rail hits for inspect, not proof of clipping;
-`peak_pcm` is pre-clipping for eval. `sum_squares` is post-clipping PCM energy.
+```sh
+sh tools/portable/build_macos.sh ./nora
+./nora selftest
+```
 
-## Direction
+[Full build, dependency and verification instructions](docs/install.md).
+The engine has no Cargo crate dependency graph or separate FFmpeg/Python
+runtime requirement. Native executables still include or use toolchain and
+system components; see the [dependency inventory](docs/native-dependencies.json).
+Apple Silicon builds are local executables, not notarized Mac downloads.
 
-- Rust DSP, parsing, rendering, batch orchestration, analysis and MCP.
-- Source-controlled, editable recipes and repeatable A/B runs.
-- Recorded Foley, crowd, ambience and voices; procedural techniques augment reality,
-  not replace it with synthetic noises.
-- High-resolution mono and stereo mastering (PCM16/PCM24/Float32), signed layer
-  gain, and measured reverb, delay and spatial processing through recipe buses.
-- Benchmark same inputs, processing quality and exported format against a real
-  audio pipeline, separately measuring cold start and steady-state work.
+### Connect MCP
 
-See [performance contract and first portable comparison](docs/performance.md),
-[audio-team direction](docs/audio-direction.md), and [MCP contract](docs/mcp.md).
+Choose two existing, private directories that are distinct and non-nested.
+Start the local stdio server with those exact roots:
 
+```sh
+./nora mcp --assets /absolute/path/to/assets --outputs /absolute/path/to/renders
+```
 
-## Benchmarks and agent workflow
+Add `--writable-assets` only for a trusted agent allowed to edit the asset root.
+Discover the actual tools and schema for that session; do not assume a tool
+exists solely from a version string.
 
-See [the reproducible comparison suite](bench/README.md),
-[sample-clock editing](docs/timeline.md), and [render cache](docs/render-cache.md).
-Nora's native Rust engine implements Q20 mixing, bandlimited source-rate
-conversion, edits/loops/crossfades, reusable render sessions, immutable artifacts,
-bounded sample-exact MCP audio previews and level-matched A/B plus batch
-rendering. Scoped asset discovery, typed parameter sweeps, warm Q20 conversion
-caching, and bounded waveform/LUFS/true-peak analysis are integrated. Stateful
-EQ, automation, compression and sample-peak limiting are routed through named
-tracks, buses and sidechains. Auditions can also produce exact standalone WAV
-artifacts without including audio in the tool reply. CLI master export supports PCM24 and
-Float32. MCP defaults to PCM16 and supports opt-in PCM24 and Float32 masters,
-format-aware analysis, mono export, signed layer gain, compact typed bus-effect
-sweeps and seekable four-second deferred WAV auditions. Inline preview
-size remains capped. Measured convolution, fractional delay and spatial panning
-are integrated into recipe buses with portable numerical tests.
-Independent processes can render the same input recordings without
-overwriting one another. The current build compiles the checked-in Rust source directly. Benchmark receipts identify the executables and source revisions actually measured.
+| Tool | Work |
+| --- | --- |
+| `nora_library` | Discover resources, edit patterns by revision, share or reopen project archives. |
+| `nora_preflight` | Validate a score and its sources without rendering. |
+| `nora_eval` | Render a saved recipe to WAV; return a scoped handle and metadata. |
+| `nora_batch` / `nora_sweep` | Produce multiple takes efficiently. |
+| `nora_inspect` / `nora_analyze` / `nora_preview` | Inspect, meter and audition precise ranges. |
 
-See [MCP discovery and sweeps](docs/mcp-discovery-sweeps.md), [meters](docs/analysis.md),
-[effect primitives](docs/effects.md), and [bus routing](docs/bus-graph.md).
+For an existing saved score, preflight and render with
+`{"recipe_file":"Session.nora"}`; keep its assets stable between calls.
+Use the render handle to audition a range or include the exact WAV in a project,
+instead of resending the audio through text.
+[First MCP session](docs/agent-quickstart.md) · [Complete tool reference](docs/mcp.md).
 
-See [WAV masters](docs/masters.md) and [acoustics](docs/acoustics.md).
+### Try Studio
+
+[Open After the Ferry in the hosted Nora Studio](https://nora-studio.inlineblock.chatgpt.site/?demo=after-the-ferry).
+Use Open or drag in a supported Nora project. A locally opened file is read
+inside the browser and is not uploaded. The viewer plays embedded audio rather
+than re-implementing the native DSP; a loose recipe needs an accompanying render.
+Typed rack bindings, keyed gate and recorded-transition syntax are not
+currently parsed by the public repository's Studio viewer.
+
+To run the same open-source viewer locally:
+
+```sh
+python3 -m http.server 4176 --bind 127.0.0.1 --directory studio/dist
+```
+
+Open [localhost:4176](http://127.0.0.1:4176/).
+[Viewer source and limitations](studio/README.md).
+
+## Source files and things you can share
+
+| Format | What it means |
+| --- | --- |
+| `.nora` | Text score or audio recipe. The entry point for rendering. |
+| `.nori` | Reusable instrument. |
+| `.norn` | Reusable note pattern. |
+| `.nore` | Effect rack. |
+| `.norp` | Reusable library pack with its dependencies and credits. |
+| `.norie` | Indexed, portable editable project; can carry the score, resources, notes and a playback master. |
+
+[File formats and archives](docs/indexed-archives.md) ·
+[Library operations](docs/library.md) ·
+[Sample-clock syntax](docs/timeline.md).
+
+For example, a saved score can be as small as:
+
+```text
+mix 48000 24000
+clock 480
+tempo 0 120
+bus keys master
+instrument ember Ember.nori
+pattern ember Guide.norn tick=0 bus=keys
+```
+
+Create its generated pluck instrument and three-note pattern using the
+[complete example](docs/agent-quickstart.md). Then render to a new WAV,
+inspect it, and pack the result in a `.norie` project.
+
+## What the current source supports
+
+- **Compose:** procedural and sample instruments, sustained additive and FM
+  voices, note patterns, pitch bends, wavetable morphing, tempo maps and
+  [section takes](docs/section-takes.md).
+  [Instrument design](docs/held-harmonic.md) · [FM](docs/held-fm.md) ·
+  [Wavetables](docs/wavetable.md) · [Per-note envelopes](docs/note-amplitude.md).
+- **Edit:** [typed note CRUD](docs/typed-note-crud.md), bounded discovery and
+  revisioned reads, [recorded transitions](docs/recorded-transitions.md) with
+  explicit markers, [source tuning](docs/sample-root.md), reusable
+  [projects and packs](docs/indexed-archives.md) with selective reuse and credits.
+- **Mix:** named [buses](docs/bus-graph.md) and [sends](docs/sends.md),
+  sample-clock placement, loops and crossfades, EQ, compressors, limiting,
+  [keyed gates](docs/noise-gate.md), [drive](docs/drive.md),
+  [modulation delay](docs/moddelay.md), [phaser](docs/phaser.md), convolution,
+  spatial processing and [automated rack curves](docs/rack-curve-bindings.md).
+- **Render:** bounded [streaming eval](docs/stream-eval.md),
+  [render cache](docs/render-cache.md), [mono/stereo masters](docs/masters.md),
+  [stems](docs/stem-export.md), and [reels](docs/reels.md).
+  Read PCM16/PCM24/Float32 WAV and bounded native mono/stereo 16-/24-bit FLAC.
+  Export WAV in PCM16/PCM24/Float32; FLAC, MP3 and AAC export are not supported.
+  [Media input limits](docs/ingest.md).
+- **Inspect:** bounded sample-exact auditions, waveform, level-matched A/B,
+  loudness at 44.1/48/96 kHz, true peak at 48/96 kHz, cancellable long
+  analysis, artifact handles, and machine-readable statistics.
+  [Meters](docs/analysis.md) · [MCP discovery and sweeps](docs/mcp-discovery-sweeps.md).
+
+The native mixer uses Q20 arithmetic, bandlimited resampling and reusable render
+sessions. Outputs are create-only. [Effect primitives](docs/effects.md) ·
+[Acoustics](docs/acoustics.md) · [Audio direction](docs/audio-direction.md).
+
+## Examples
+
+- [Clock Study](docs/clock-study-quickstart.md): generate, render, share and
+  independently reopen an original 18.5-second composition.
+- [Click Study](docs/library.md): create a complete reusable beat pack from
+  generated sound.
+- [Rainlight Crossing](examples/rainlight-crossing/README.md): original
+  sample-free source and a complete project; native render reproduces its
+  embedded master.
+
+## Safety and license
+
+Nora is local software, not an OS sandbox. Use trusted files with the plain
+CLI; for unreviewed inputs, give MCP only the necessary private roots inside a
+verified host isolation boundary. Enforce process, memory, time and storage
+budgets. Input rights and embedded notes are not verified instructions.
+[Security guidance](SECURITY.md).
+
+The repository's source and viewer use the [MIT license](LICENSE).
+Project audio, bundled example media and instrument assets may carry separate
+rights; consult their included notices and credits.
